@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ie-serve · live</title>
+<style>
+  :root{
+    --bg:#0a0c10; --panel:#11151c; --panel2:#0d1117; --line:#1e2632;
+    --fg:#e6edf3; --dim:#8b98a9; --accent:#38bdf8; --green:#34d399;
+    --amber:#fbbf24; --red:#f87171; --violet:#a78bfa;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 ui-sans-serif,system-ui,"Segoe UI",sans-serif}
+  .wrap{max-width:1180px;margin:0 auto;padding:22px}
+  header{display:flex;flex-wrap:wrap;align-items:baseline;gap:12px;margin-bottom:18px}
+  h1{font-size:19px;margin:0;letter-spacing:.2px}
+  h1 span{color:var(--dim);font-weight:400}
+  .badges{display:flex;gap:8px;flex-wrap:wrap;margin-left:auto}
+  .badge{font-size:11px;padding:3px 9px;border-radius:999px;border:1px solid var(--line);color:var(--dim);background:var(--panel2)}
+  .badge.on{color:var(--green);border-color:#1d4d3b;background:#0c1a15}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(168px,1fr));gap:12px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:13px 15px}
+  .k{font-size:11px;text-transform:uppercase;letter-spacing:.8px;color:var(--dim);margin-bottom:6px}
+  .v{font-size:26px;font-weight:600;font-variant-numeric:tabular-nums}
+  .v small{font-size:12px;color:var(--dim);font-weight:400;margin-left:3px}
+  .sub{font-size:12px;color:var(--dim);margin-top:4px;font-variant-numeric:tabular-nums}
+  .charts{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
+  @media(max-width:800px){.charts{grid-template-columns:1fr}}
+  .chart{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+  .chart .head{display:flex;justify-content:space-between;font-size:12px;color:var(--dim);margin-bottom:6px}
+  canvas{width:100%;height:120px;display:block}
+  table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:12.5px}
+  th{font-size:11px;text-transform:uppercase;letter-spacing:.7px;color:var(--dim);text-align:right;padding:7px 8px;border-bottom:1px solid var(--line);font-weight:500}
+  th:first-child,td:first-child{text-align:left}
+  td{padding:6px 8px;text-align:right;border-bottom:1px solid #141a23;color:#c8d2df}
+  tr:last-child td{border-bottom:0}
+  .tablecard{background:var(--panel);border:1px solid var(--line);border-radius:10px;margin-top:12px;overflow:hidden}
+  .tablecard .head{display:flex;justify-content:space-between;padding:11px 14px;border-bottom:1px solid var(--line);font-size:12px;color:var(--dim)}
+  .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--dim);margin-right:6px;vertical-align:1px}
+  .dot.live{background:var(--green);box-shadow:0 0 8px var(--green)}
+  .ok{color:var(--green)} .warn{color:var(--amber)} .bad{color:var(--red)}
+  footer{margin-top:14px;font-size:11.5px;color:#5d6b7d}
+  a{color:var(--accent);text-decoration:none}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1><span class="dot" id="dot"></span><span id="model">ie-serve</span> <span id="ctx"></span></h1>
+    <div class="badges">
+      <span class="badge" id="b-backend">backend</span>
+      <span class="badge" id="b-dspark">DSpark</span>
+      <span class="badge" id="b-vision">vision</span>
+      <span class="badge" id="b-uptime">up 0s</span>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="card"><div class="k">Decode</div><div class="v" id="v-toks">–<small>tok/s</small></div><div class="sub" id="v-toks-sub">last request</div></div>
+    <div class="card"><div class="k">Prefill</div><div class="v" id="v-prefill">–<small>tok/s</small></div><div class="sub" id="v-ttft">TTFT –</div></div>
+    <div class="card"><div class="k">Speculation</div><div class="v" id="v-tps">–<small>tok/step</small></div><div class="sub" id="v-acc">accept –</div></div>
+    <div class="card"><div class="k">Requests</div><div class="v" id="v-reqs">0</div><div class="sub" id="v-queue">queued 0 · active 0</div></div>
+    <div class="card"><div class="k">Tokens out</div><div class="v" id="v-tout">0</div><div class="sub" id="v-tin">prompt 0</div></div>
+    <div class="card"><div class="k">VRAM free</div><div class="v" id="v-vram">–<small>MB</small></div><div class="sub" id="v-vram-sub">of –</div></div>
+  </div>
+
+  <div class="charts">
+    <div class="chart">
+      <div class="head"><span>Decode tok/s · last 60 requests</span><span id="c1-max">–</span></div>
+      <canvas id="c1"></canvas>
+    </div>
+    <div class="chart">
+      <div class="head"><span>TTFT (prefill ms) · last 60 requests</span><span id="c2-max">–</span></div>
+      <canvas id="c2"></canvas>
+    </div>
+  </div>
+
+  <div class="tablecard">
+    <div class="head"><span>Recent requests</span><span id="avg">avg –</span></div>
+    <table>
+      <thead><tr><th>time</th><th>prompt</th><th>out</th><th>TTFT</th><th>tok/s</th><th>tok/step</th><th>finish</th></tr></thead>
+      <tbody id="rows"><tr><td colspan="7" style="color:#5d6b7d;text-align:center;padding:16px">waiting for the first request…</td></tr></tbody>
+    </table>
+  </div>
+
+  <footer>ie-serve dashboard · polls <a href="/stats">/stats</a> every second · <a href="/v1/models">/v1/models</a></footer>
+</div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const fmt1 = (x) => (x == null || !isFinite(x)) ? "–" : (x >= 100 ? x.toFixed(0) : x.toFixed(1));
+const fmtInt = (x) => (x == null ? "–" : Math.round(x).toLocaleString("en-US"));
+const fmtUp = (s) => { s = Math.round(s || 0); const h = Math.floor(s/3600), m = Math.floor(s%3600/60); return h ? h+"h "+m+"m" : m ? m+"m "+(s%60)+"s" : s+"s"; };
+
+function draw(cv, vals, color, maxEl) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth, h = cv.clientHeight;
+  if (!w || !h) return;
+  cv.width = Math.round(w*dpr); cv.height = Math.round(h*dpr);
+  const g = cv.getContext("2d");
+  g.setTransform(dpr,0,0,dpr,0,0);
+  g.clearRect(0,0,w,h);
+  const max = Math.max(1, ...vals);
+  if (maxEl) maxEl.textContent = "peak " + fmt1(max);
+  g.strokeStyle = "#182030"; g.lineWidth = 1;
+  for (let i = 0; i <= 3; i++) { const y = 6 + (h-12)*i/3; g.beginPath(); g.moveTo(0,y); g.lineTo(w,y); g.stroke(); }
+  if (!vals.length) return;
+  const X = (i) => vals.length === 1 ? w/2 : (i/(vals.length-1))*(w-2)+1;
+  const Y = (v) => h-6 - (v/max)*(h-12);
+  g.beginPath(); g.moveTo(X(0), Y(vals[0]));
+  for (let i = 1; i < vals.length; i++) g.lineTo(X(i), Y(vals[i]));
+  g.strokeStyle = color; g.lineWidth = 2; g.lineJoin = "round"; g.stroke();
+  g.lineTo(X(vals.length-1), h-6); g.lineTo(X(0), h-6); g.closePath();
+  g.fillStyle = color + "22"; g.fill();
+  const lx = X(vals.length-1), ly = Y(vals[vals.length-1]);
+  g.beginPath(); g.arc(lx, ly, 3, 0, 7); g.fillStyle = color; g.fill();
+}
+
+let last = null;
+async function tick() {
+  let s;
+  try {
+    const r = await fetch("/stats", {cache:"no-store"});
+    if (!r.ok) throw new Error(r.status);
+    s = await r.json();
+  } catch (e) {
+    $("dot").className = "dot bad";
+    $("b-uptime").textContent = "offline";
+    return;
+  }
+  last = s;
+  const reqs = s.recent || [];
+  const lastR = reqs.length ? reqs[reqs.length-1] : null;
+  const live = s.live || {active:0};
+  const liveOn = !!live.active;
+  const active = (s.requests.active || 0) + (s.requests.queued || 0);
+  $("dot").className = "dot" + (active ? " live" : "");
+  $("model").textContent = s.model;
+  $("ctx").textContent = s.ctx ? "· " + fmtInt(s.ctx) + " ctx" : "";
+  $("b-backend").textContent = s.backend;
+  $("b-uptime").textContent = "up " + fmtUp(s.uptime_s);
+  $("b-dspark").className = "badge" + (s.dspark ? " on" : "");
+  $("b-dspark").textContent = s.dspark ? "DSpark" : "plain";
+  $("b-vision").className = "badge" + (s.vision ? " on" : "");
+  $("b-vision").textContent = s.vision ? "vision" : "no vision";
+
+  const decRate = liveOn ? (live.tok_s || (live.ttft_ms ? 0 : null)) : (lastR ? lastR.tok_s : null);
+  $("v-toks").innerHTML = (decRate == null ? "–" : fmt1(decRate)) + "<small>tok/s</small>";
+  $("v-toks-sub").textContent = liveOn
+    ? ("live · " + fmtInt(live.out) + " tok · " + fmt1(live.elapsed_s) + " s")
+    : (lastR ? (fmtInt(lastR.out) + " tokens in " + fmt1(lastR.gen_ms/1000) + " s") : "no request yet");
+  $("v-prefill").innerHTML = fmt1(lastR && lastR.pre_tok_s) + "<small>tok/s</small>";
+  const ttft = liveOn ? (live.ttft_ms || null) : (lastR ? lastR.ttft_ms : null);
+  $("v-ttft").textContent = ttft ? ("TTFT " + fmtInt(ttft) + " ms") : (liveOn ? "prefill…" : "TTFT –");
+  $("v-tps").innerHTML = (lastR && lastR.tps ? fmt1(lastR.tps) : "–") + "<small>tok/step</small>";
+  $("v-acc").textContent = (lastR && lastR.acc ? "accept " + fmt1(lastR.acc) + " %" : "accept –");
+  $("v-reqs").textContent = fmtInt(s.requests.total);
+  $("v-queue").textContent = "queued " + (s.requests.queued|0) + " · active " + (s.requests.active|0);
+  $("v-tout").textContent = fmtInt(s.tokens.completion);
+  $("v-tin").textContent = "prompt " + fmtInt(s.tokens.prompt);
+  $("v-vram").innerHTML = (s.vram_total_mb ? fmtInt(s.vram_free_mb) : "–") + "<small>MB</small>";
+  $("v-vram-sub").textContent = s.vram_total_mb ? ("of " + fmtInt(s.vram_total_mb) + " MB") : "not a GPU backend";
+  $("avg").textContent = "avg decode " + fmt1(s.avg_tok_s) + " tok/s";
+
+  const decVals = reqs.map(r => r.tok_s || 0);
+  const ttftVals = reqs.map(r => r.ttft_ms || 0);
+  if (liveOn) { decVals.push(live.tok_s || 0); ttftVals.push(live.ttft_ms || 0); }
+  draw($("c1"), decVals, "#38bdf8", $("c1-max"));
+  draw($("c2"), ttftVals, "#a78bfa", $("c2-max"));
+
+  const rows = reqs.slice(-8).reverse();
+  if (!rows.length) return;
+  $("rows").innerHTML = rows.map(r => {
+    const fin = r.finish === 1 ? '<span class="ok">stop</span>' : r.finish === 2 ? '<span class="bad">gone</span>' : '<span class="warn">length</span>';
+    return "<tr><td>" + fmtUp(r.t) + "</td><td>" + fmtInt(r.in) + "</td><td>" + fmtInt(r.out) + "</td><td>" +
+      fmtInt(r.ttft_ms) + " ms</td><td>" + fmt1(r.tok_s) + "</td><td>" + (r.tps ? fmt1(r.tps) : "–") + "</td><td>" + fin + "</td></tr>";
+  }).join("");
+}
+
+addEventListener("resize", () => { if (last) { draw($("c1"), (last.recent||[]).map(r=>r.tok_s||0), "#38bdf8", $("c1-max")); draw($("c2"), (last.recent||[]).map(r=>r.ttft_ms||0), "#a78bfa", $("c2-max")); } });
+tick();
+setInterval(tick, 1000);
+</script>
+</body>
+</html>

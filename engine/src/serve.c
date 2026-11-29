@@ -3,6 +3,8 @@
  *            [--api-key KEY] [--ctx 8192] [--draft D] ...   (--help: all options)
  * Endpoints:
  *   GET  /health                  {"status":"ok"}
+ *   GET  /stats                   live counters and the last 60 requests (JSON)
+ *   GET  /dashboard               self-contained live HTML dashboard (polls /stats)
  *   GET  /v1/models               the one model
  *   POST /v1/chat/completions     messages -> the Qwen chat template -> tokens;
  *                                 "stream": true gives server-sent events (SSE)
@@ -29,6 +31,7 @@
 #include "model.h"
 #include "tok.h"
 #include "vision.h"
+#include "dashboard_html.h" /* generated from src/dashboard.html (tools/gen_dashboard_html.py) */
 
 /* Off-engine-thread image decode/resize helpers implemented in vision.c */
 extern int vision_prepare_url(vision_ctx *vc, const char *url, size_t len, float **out_chw, uint32_t *ow, uint32_t *oh,
@@ -198,6 +201,71 @@ static pthread_cond_t QC = PTHREAD_COND_INITIALIZER, READY = PTHREAD_COND_INITIA
 static job *QH, *QT;
 static int QN, BUSY, IS_READY;
 static unsigned long NEXT_RID;
+static double mono_s(void); /* below: the monotonic clock of the pacing thread and the live stats */
+
+/* ---- live statistics: /stats (JSON) and /dashboard (HTML) ----
+ * The engine thread records every finished request; the connection threads
+ * read a copy under ST.m, so a slow dashboard never blocks generation. */
+#define STAT_RING 60
+typedef struct {
+  double t;            /* seconds since the server started */
+  uint32_t in, out;    /* prompt and output tokens */
+  double ttft_ms;      /* prefill time of the prompt (time to the first token) */
+  double gen_ms;       /* decoding time */
+  double tok_s, pre_tok_s;
+  float tps, acc;      /* tokens per verification step and draft acceptance %, 0 without speculation */
+  uint8_t finish, stream;
+} stat_req;
+static struct {
+  pthread_mutex_t m;
+  uint64_t reqs, tok_in, tok_out;
+  double tok_s_sum;
+  uint32_t n_rate, head, n;
+  stat_req ring[STAT_RING];
+} ST = {.m = PTHREAD_MUTEX_INITIALIZER};
+
+/* the request that is generating right now (live tok/s while the answer streams) */
+static struct {
+  pthread_mutex_t m;
+  int active;
+  uint32_t prompt, out;
+  double t0, t_first;
+} LV = {.m = PTHREAD_MUTEX_INITIALIZER};
+
+/* VRAM in MB, sampled by the engine thread only (all HIP calls stay on it) */
+static double V_FREE_MB, V_TOTAL_MB;
+static void stats_sample_vram(void) {
+  size_t fb = 0, tb = 0;
+  gpu_vis_mem_info(&fb, &tb); /* zeros on the CPU backend */
+  V_FREE_MB = (double)fb / 1048576.0;
+  V_TOTAL_MB = (double)tb / 1048576.0;
+}
+
+static void stats_record(const job *j, const gen_stats *st, uint32_t n_gen) {
+  if (!st) return;
+  stat_req r = {0};
+  const double gs = st->gen_ms / 1e3, ps = st->prefill_ms / 1e3;
+  const double nc = (double)(st->n_prompt - st->cached);
+  r.t = (double)(time(NULL) - T_START);
+  r.in = j->prompt.n;
+  r.out = n_gen;
+  r.ttft_ms = st->prefill_ms;
+  r.gen_ms = st->gen_ms;
+  r.tok_s = gs > 0 ? n_gen / gs : 0.0;
+  r.pre_tok_s = ps > 0 ? nc / ps : 0.0;
+  r.tps = st->steps ? (float)((double)st->n_out / st->steps) : 0.0f;
+  r.acc = st->drafted ? (float)(100.0 * st->acc / st->drafted) : 0.0f;
+  r.finish = (uint8_t)(j->finish == 1 ? 1 : j->finish == 2 ? 2 : 0);
+  r.stream = (uint8_t)j->stream;
+  pthread_mutex_lock(&ST.m);
+  ST.reqs++, ST.tok_in += r.in, ST.tok_out += r.out;
+  if (r.tok_s > 0) ST.tok_s_sum += r.tok_s, ST.n_rate++;
+  ST.ring[ST.head] = r;
+  ST.head = (ST.head + 1) % STAT_RING;
+  if (ST.n < STAT_RING) ST.n++;
+  pthread_mutex_unlock(&ST.m);
+  stats_sample_vram(); /* engine thread: the free VRAM after this request */
+}
 
 /* ---- socket helpers ---- */
 static int send_all(int fd, const char *p, size_t n) {
@@ -245,6 +313,63 @@ static void http_error(int fd, int code, const char *type, const char *fmt, ...)
   http_reply(fd, code, "application/json", b.p, b.n);
   sb_free(&b);
 }
+
+/* GET /stats: the live counters and the last STAT_RING requests. No prompt or
+ * answer text, so the page is safe to leave open next to the server. */
+static void reply_stats(int fd) {
+  stat_req ring[STAT_RING];
+  uint64_t reqs, tin, tout;
+  double sum;
+  uint32_t nrate, head, n;
+  pthread_mutex_lock(&ST.m);
+  reqs = ST.reqs, tin = ST.tok_in, tout = ST.tok_out, sum = ST.tok_s_sum;
+  nrate = ST.n_rate, head = ST.head, n = ST.n;
+  memcpy(ring, ST.ring, sizeof ring);
+  pthread_mutex_unlock(&ST.m);
+  int qn, busy;
+  pthread_mutex_lock(&QM);
+  qn = QN, busy = BUSY;
+  pthread_mutex_unlock(&QM);
+  size_t fb = (size_t)(V_FREE_MB * 1048576.0), tb = (size_t)(V_TOTAL_MB * 1048576.0); /* engine thread sampled */
+
+  sbuf b = {0};
+  sb_puts(&b, "{\"model\":");
+  sb_json_str(&b, MODEL_ID, strlen(MODEL_ID));
+  sb_printf(&b, ",\"ctx\":%u,\"uptime_s\":%ld,\"backend\":", O.ctx, (long)(time(NULL) - T_START));
+  sb_json_str(&b, O.backend, strlen(O.backend));
+  sb_printf(&b, ",\"dspark\":%d,\"vision\":%d", O.dspark ? 1 : 0, O.mmproj ? 1 : 0);
+  sb_printf(&b, ",\"vram_free_mb\":%.0f,\"vram_total_mb\":%.0f", (double)fb / 1048576.0, (double)tb / 1048576.0);
+  int lact;
+  uint32_t lprompt = 0, lout = 0;
+  double lt0 = 0, ltf = 0;
+  pthread_mutex_lock(&LV.m);
+  lact = LV.active, lprompt = LV.prompt, lout = LV.out, lt0 = LV.t0, ltf = LV.t_first;
+  pthread_mutex_unlock(&LV.m);
+  const double now = mono_s();
+  double live_rate = 0.0, live_ttft = 0.0;
+  if (lact && ltf > 0) {
+    live_rate = lout > 1u ? (double)(lout - 1u) / (now - ltf) : 0.0;
+    live_ttft = (ltf - lt0) * 1e3;
+  }
+  sb_printf(&b, ",\"live\":{\"active\":%d,\"out\":%u,\"prompt\":%u,\"elapsed_s\":%.1f,\"tok_s\":%.1f,\"ttft_ms\":%.0f}",
+            lact, lout, lprompt, lact ? now - lt0 : 0.0, live_rate, live_ttft);
+  sb_printf(&b, ",\"requests\":{\"total\":%llu,\"queued\":%d,\"active\":%d}", (unsigned long long)reqs, qn, busy ? 1 : 0);
+  sb_printf(&b, ",\"tokens\":{\"prompt\":%llu,\"completion\":%llu}", (unsigned long long)tin, (unsigned long long)tout);
+  sb_printf(&b, ",\"avg_tok_s\":%.1f", nrate ? sum / nrate : 0.0);
+  sb_puts(&b, ",\"recent\":[");
+  for (uint32_t i = 0; i < n; i++) {
+    const stat_req *r = &ring[(head + STAT_RING - n + i) % STAT_RING];
+    if (i) sb_puts(&b, ",");
+    sb_printf(&b,
+              "{\"t\":%.0f,\"in\":%u,\"out\":%u,\"ttft_ms\":%.1f,\"gen_ms\":%.1f,\"tok_s\":%.1f,"
+              "\"pre_tok_s\":%.1f,\"tps\":%.2f,\"acc\":%.1f,\"finish\":%u,\"stream\":%u}",
+              r->t, r->in, r->out, r->ttft_ms, r->gen_ms, r->tok_s, r->pre_tok_s, r->tps, r->acc, r->finish, r->stream);
+  }
+  sb_puts(&b, "]}");
+  http_reply(fd, 200, "application/json", b.p, b.n);
+  sb_free(&b);
+}
+
 /* 1 if the client closed its side (a check that does not wait) */
 static int peer_gone(int fd) {
   struct pollfd p = {fd, POLLIN | POLLRDHUP, 0};
@@ -314,6 +439,27 @@ static double mono_s(void) {
   clock_gettime(CLOCK_MONOTONIC, &t);
   return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
+
+/* Live progress of the request the engine thread is running (read by /stats). */
+static void live_start(uint32_t prompt) {
+  pthread_mutex_lock(&LV.m);
+  LV.active = 1, LV.prompt = prompt, LV.out = 0, LV.t0 = mono_s(), LV.t_first = 0;
+  pthread_mutex_unlock(&LV.m);
+}
+static void live_tokens(uint32_t out) {
+  pthread_mutex_lock(&LV.m);
+  if (LV.active) {
+    if (!LV.t_first && out) LV.t_first = mono_s();
+    LV.out = out;
+  }
+  pthread_mutex_unlock(&LV.m);
+}
+static void live_stop(void) {
+  pthread_mutex_lock(&LV.m);
+  LV.active = 0;
+  pthread_mutex_unlock(&LV.m);
+}
+
 static void *pace_main(void *arg) {
   (void)arg;
   pthread_mutex_lock(&PM);
@@ -883,6 +1029,7 @@ static int on_tokens(void *ctx, const uint32_t *t, uint32_t n) {
     if (is_stop(t[i])) {
       j->finish = 1;
       PACE_DUE = 0;
+      live_tokens(j->n_tok);
       return 1;
     }
     if (j->auto_think && j->n_tok == 0 && THINK_ID >= 0 && t[i] == (uint32_t)THINK_ID) /* flint: a reasoning block */
@@ -894,6 +1041,7 @@ static int on_tokens(void *ctx, const uint32_t *t, uint32_t n) {
     j->n_tok++;
     if (pace) PACE_DUE = (pace_first_fast() && j->n_tok == 1u) ? 0.0 : (t0 + gap * i), flush_text(j, 0); /* one chunk per token */
   }
+  live_tokens(j->n_tok);
   PACE_DUE = 0;
   if (!pace) flush_text(j, 0);
   if (j->stream && j->tools && !FLINT && !INKLING2 && j->tc_at >= 0 && !j->dead) { /* the tool calls as they are written */
@@ -1018,7 +1166,9 @@ static void run_job(job *j) {
   flush_text(j, 0);
   j->gp.emit = on_tokens, j->gp.ctx = j;
   gen_stats st;
+  live_start(j->prompt.n);
   gen_run(&GC, j->prompt.v, j->prompt.n, &j->gp, &st);
+  live_stop();
   if (vembs) {
     for (size_t z = 0; z < j->n_img_urls; z++) vision_emb_free(&vembs[z]);
     free(vembs), free(gimgs);
@@ -1042,6 +1192,7 @@ static void run_job(job *j) {
   const char *fin = j->ink_stream_invalid ? "network_error" : n_calls ? "tool_calls" : j->finish == 1 ? "stop" : "length";
 
   const uint32_t n_gen = j->n_tok;
+  stats_record(j, &st, n_gen);
   /* usage: the OpenAI counts, then the speed (Open WebUI shows all of usage
    * in the (i) tooltip under an answer) */
   sbuf us = {0};
@@ -1361,6 +1512,7 @@ static void *engine_main(void *arg) {
     if (STOP_IDS[i] >= 0) fprintf(stderr, " %lld", (long long)STOP_IDS[i]);
   fprintf(stderr, "%s\n", FLINT ? " (flint chat template)" : INKLING2 ? " (inkling2 chat template)" : "");
 
+  stats_sample_vram(); /* the dashboard's VRAM card, sampled once before serving */
   pthread_mutex_lock(&QM);
   IS_READY = 1;
   pthread_cond_broadcast(&READY);
@@ -1941,6 +2093,10 @@ static void *conn_main(void *arg) {
   } else if (!strcmp(p, "/health")) {
     const char *b = "{\"status\":\"ok\"}";
     http_reply(fd, 200, "application/json", b, strlen(b));
+  } else if (!strcmp(p, "/stats")) {
+    reply_stats(fd);
+  } else if (!strcmp(p, "/dashboard") || !strcmp(p, "/dashboard/")) {
+    http_reply(fd, 200, "text/html; charset=utf-8", DASHBOARD_HTML, sizeof DASHBOARD_HTML - 1);
   } else if (O.api_key && (strncmp(r.auth, "Bearer ", 7) || !same_secret(r.auth + 7, O.api_key))) {
     http_error(fd, 401, "authentication_error", "missing or wrong API key (Authorization: Bearer KEY)");
   } else if (!strcmp(p, "/models")) {
