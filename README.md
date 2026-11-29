@@ -143,7 +143,7 @@ Full 256K table, vision encoder numbers and the kernel-level "why it is fast" wr
 | Metric | First Impl (`R0`) | Promoted (`R11`) | **Now (`main`)** | Gain (newest vs `R0`) |
 |---|---:|---:|---:|---:|
 | **Matched Snake HTML (med)** | - | **142.1 tok/s** (`1,866` tok, `mtp 5.14`) | **162.9 tok/s** (`2,638` tok, `mtp 5.49`) | **+14.6%** vs `R11` |
-| **Matched OMP Prefill (23.8K)** | - | **1,134 tok/s** (`21.0 s` w/ ckpts; **1,242** clean) | **1,349 tok/s** (`14.7 s`, 19.8K OMP prompt) | **+19.0%** vs `R11` w/ ckpts |
+| **Matched OMP Prefill** | - | **1,134 tok/s** (23.8K prompt, `21.0 s` w/ ckpts; **1,242** clean) | **1,349 tok/s** (19.8K prompt, `14.7 s`) | **+19.0%** vs `R11` w/ ckpts |
 | **Matched OMP Decode (24-40K)** | - | **109.7 tok/s** avg (**166.0** file write) | **127.1 tok/s** avg (**163.9** file write) | **+15.9%** avg decode |
 | **4.3K Cold Prefill** | 707 tok/s (`6.10 s`) | 1,177 tok/s (`3.67 s`) | **1,426 tok/s (`3.11 s`)** | **+101.7% · -49.0% TTFT** |
 | **23.3K Cold Prefill** | 685 tok/s (`33.4 s`) | 1,242 tok/s (`18.8 s`) | **1,385 tok/s (`16.6 s`)** | **+102.2% · -50.2% TTFT** |
