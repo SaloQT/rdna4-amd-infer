@@ -24,6 +24,7 @@ The issue forms set `bug` or `enhancement` on new issues.
 
 ## Pull requests
 
+- `main` is protected: no force-push, no deletion, linear history, and changes arrive through a pull request (no approvals or status checks are required, so the maintainer merges a PR once its check passes).
 - Branch off `main`, one commit per change that passed its check, squash merge. Titles read `type(scope): subject (#N)` (`fix(dspark): ...`, `feat(scripts): ...`, `docs`, `chore`).
 - Before merging: `git fetch`, confirm `origin/main` is an ancestor of the branch, and run the check below on that tree.
 - A PR body says what changed and which command checked it.
@@ -40,7 +41,7 @@ The issue forms set `bug` or `enhancement` on new issues.
 ## Ask the owner first
 
 - Force-push, rewriting pushed history, deleting unmerged branches
-- Repository settings (Discussions, branch protection, visibility) and releases
+- Repository settings (Discussions, branch protection, visibility) and releases; pushing to `main` directly instead of through a PR
 - Closing a planned feature request as `wontfix`
 - Anything outside this repository
 
