@@ -51,6 +51,12 @@ python ../scripts/inkling2_requant.py \
   --ggml-dir /path/to/llama-bNNNNN-bin-win-vulkan-x64 \
   --out ../models/Inkling-2-Mini-Uncensored-IQ3_XXS-fast.gguf
 
+# 2b. Optional: DSpark drafter from mtp.safetensors + config.json of thinkingmachines/Inkling-2-Mini
+python ../scripts/inkling2_dspark_convert.py \
+  /path/to/mtp.safetensors /path/to/config.json \
+  ../models/DSpark/Inkling-2-Mini-DSpark-Q4_K.gguf \
+  --ggml-dir /path/to/llama-bNNNNN-bin-win-vulkan-x64
+
 # 3. Serve OpenAI-compatible API at http://127.0.0.1:8090/v1
 powershell -File serve-inkling2.ps1              # Inkling-2-Mini (96K f16 KV + DSpark + shortlist)
 powershell -File serve-inkling2.ps1 -Ctx 262144  # Inkling-2-Mini (256K q4rot global KV + DSpark)
