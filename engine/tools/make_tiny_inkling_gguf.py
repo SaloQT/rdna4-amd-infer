@@ -204,8 +204,18 @@ def make_inkling2(
     vocab_padded=320,
     vocab_unpadded=300,
     ctx=64,
+    llamacpp=False,
+    omit_loop_keys=False,
+    varying=False,
 ):
-    """Create a tiny PR #32695 (`general.architecture=inkling2`) GGUF."""
+    """Create a tiny Inkling-2 GGUF.
+
+    Default: the PR #32695 layout the engine was written against (`general.architecture=inkling2`, `num_loops`,
+    `loop.core_start/core_end`, combined `loop_res_query` / `loop_kv_res_query` tensors, block_count = layer visits).
+    llamacpp=True: the layout of llama.cpp's converter (`inkling2_loop`, `loop.count/start/end/varying`, a
+    `blk.N.loop_msg_query` [dim, 4] tensor per core layer, `loop_{q,k,v,ffn}_ctrl_*` names, block_count = physical
+    layers) carrying the same weights, so both files must give the same logits.
+    omit_loop_keys / varying: files the engine must refuse (loop tensors without loop metadata, loop.varying set)."""
     assert n_phys % block_size == 0
     assert 0 < core_start < core_end <= n_phys
     assert core_start % block_size == 0 and (core_end - core_start) % block_size == 0
@@ -233,16 +243,28 @@ def make_inkling2(
     situ_lin_beta = 25.0
     final_softcap = 10.0
 
-    a = "inkling2"
+    a = "inkling2_loop" if llamacpp else "inkling2"
+    n_arr = n_phys if llamacpp else n_visits  # block_count and the per-layer arrays
+    if llamacpp:
+        swp = is_swa_phys
+        loop_kvs = [(a + ".loop.count", T_U32, num_loops), (a + ".loop.start", T_U32, core_start),
+                    (a + ".loop.end", T_U32, core_end), (a + ".loop.varying", T_BOOL, varying)]
+    else:
+        loop_kvs = [(a + ".num_loops", T_U32, num_loops), (a + ".loop.core_start", T_U32, core_start),
+                    (a + ".loop.core_end", T_U32, core_end)]
+        if varying:
+            loop_kvs.append((a + ".loop.varying", T_BOOL, True))
+    if omit_loop_keys:
+        loop_kvs = []
     kvs = [
         ("general.architecture", T_STR, a),
         ("general.name", T_STR, "tiny-inkling2"),
         ("general.alignment", T_U32, ALIGN),
-        (a + ".block_count", T_U32, n_visits),
+        (a + ".block_count", T_U32, n_arr),
         (a + ".context_length", T_U32, ctx),
         (a + ".embedding_length", T_U32, dim),
-        (a + ".attention.head_count", T_ARR, (T_U32, [n_head] * n_visits)),
-        (a + ".attention.head_count_kv", T_ARR, (T_U32, [n_head_kv] * n_visits)),
+        (a + ".attention.head_count", T_ARR, (T_U32, [n_head] * n_arr)),
+        (a + ".attention.head_count_kv", T_ARR, (T_U32, [n_head_kv] * n_arr)),
         (a + ".attention.key_length", T_U32, hd),
         (a + ".attention.value_length", T_U32, hd),
         (a + ".attention.key_length_swa", T_U32, hd),
@@ -268,9 +290,7 @@ def make_inkling2(
         (a + ".final_logit_softcapping", T_F32, final_softcap),
         (a + ".vocab_size", T_U32, vocab_padded),
         (a + ".vocab_size_unpadded", T_U32, vocab_unpadded),
-        (a + ".num_loops", T_U32, num_loops),
-        (a + ".loop.core_start", T_U32, core_start),
-        (a + ".loop.core_end", T_U32, core_end),
+        *loop_kvs,
         (a + ".loop.gate_rank", T_U32, gate_rank),
         ("tokenizer.ggml.model", T_STR, "gpt2"),
         ("tokenizer.ggml.pre", T_STR, "inkling2"),
@@ -340,11 +360,12 @@ def make_inkling2(
 
         if core_start <= ip < core_end:
             for mod in ("attn", "k", "v", "mlp"):
-                T.append((p + f"loop_{mod}_down.weight", [2 * dim, gate_rank], GGML_Q8_0,
+                nm = {"attn": "q_ctrl", "k": "k_ctrl", "v": "v_ctrl", "mlp": "ffn_ctrl"}[mod] if llamacpp else mod
+                T.append((p + f"loop_{nm}_down.weight", [2 * dim, gate_rank], GGML_Q8_0,
                           q8_0(rng, gate_rank, 2 * dim, sc(2 * dim))))
-                T.append((p + f"loop_{mod}_gain.weight", [gate_rank, dim], GGML_Q8_0,
+                T.append((p + f"loop_{nm}_gain.weight", [gate_rank, dim], GGML_Q8_0,
                           q8_0(rng, dim, gate_rank, sc(gate_rank))))
-                T.append((p + f"loop_{mod}_forget.weight", [gate_rank, dim], GGML_Q8_0,
+                T.append((p + f"loop_{nm}_forget.weight", [gate_rank, dim], GGML_Q8_0,
                           q8_0(rng, dim, gate_rank, sc(gate_rank))))
 
         T.append((p + "ffn_norm.weight", [dim], GGML_F32, f32(1.0 + 0.1 * rng.standard_normal(dim))))
@@ -357,10 +378,16 @@ def make_inkling2(
         T.append((p + "ffn_down_exps.weight", [inter, dim, n_exp], w2_ggml,
                   w2_fn(rng, n_exp * dim, inter, sc(inter))))
 
-    T.append(("loop_res_query.weight", [dim, 2 * n_loop_core], GGML_F32,
-              f32(0.2 * rng.standard_normal((2 * n_loop_core, dim)))))
-    T.append(("loop_kv_res_query.weight", [dim, 2 * n_loop_core], GGML_F32,
-              f32(0.2 * rng.standard_normal((2 * n_loop_core, dim)))))
+    q_rows = 0.2 * rng.standard_normal((2 * n_loop_core, dim))   # core layer i: rows 2i (attention q), 2i+1 (ffn)
+    kv_rows = 0.2 * rng.standard_normal((2 * n_loop_core, dim))  # core layer i: rows 2i (k), 2i+1 (v)
+    if llamacpp:
+        # llama.cpp's converter: one [dim, 4] tensor per core layer, rows q, k, v, ffn
+        for i in range(n_loop_core):
+            msg = np.stack([q_rows[2 * i], kv_rows[2 * i], kv_rows[2 * i + 1], q_rows[2 * i + 1]])
+            T.append((f"blk.{core_start + i}.loop_msg_query.weight", [dim, 4], GGML_F32, f32(msg)))
+    else:
+        T.append(("loop_res_query.weight", [dim, 2 * n_loop_core], GGML_F32, f32(q_rows)))
+        T.append(("loop_kv_res_query.weight", [dim, 2 * n_loop_core], GGML_F32, f32(kv_rows)))
     T.append(("output_res_query.weight", [dim], GGML_F32, f32(0.2 * rng.standard_normal(dim))))
     T.append(("output_norm.weight", [dim], GGML_F32, f32(1.0 + 0.1 * rng.standard_normal(dim))))
 
@@ -382,10 +409,14 @@ def main():
                     help="Output .gguf path or directory (writes tiny-inkling2.gguf inside directory)")
     ap.add_argument("--w2-type", choices=["iq4_nl", "q4_0", "q8_0"], default="iq4_nl")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--llamacpp", action="store_true", help="llama.cpp converter layout (inkling2_loop) instead of the engine's")
+    ap.add_argument("--omit-loop-keys", action="store_true", help="negative test: loop tensors but no loop metadata")
+    ap.add_argument("--varying", action="store_true", help="negative test: loop.varying = true")
     a = ap.parse_args()
     out = os.path.join(a.out, "tiny-inkling2.gguf") if os.path.isdir(a.out) or not a.out.endswith(".gguf") else a.out
-    make_inkling2(out, seed=a.seed, w2_type=a.w2_type)
-    print(f"wrote {out} (w2_type={a.w2_type}, seed={a.seed})")
+    make_inkling2(out, seed=a.seed, w2_type=a.w2_type, llamacpp=a.llamacpp, omit_loop_keys=a.omit_loop_keys,
+                  varying=a.varying)
+    print(f"wrote {out} (w2_type={a.w2_type}, seed={a.seed}, llamacpp={a.llamacpp})")
 
 
 if __name__ == "__main__":

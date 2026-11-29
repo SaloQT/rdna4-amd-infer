@@ -988,6 +988,58 @@ static void load_mat_alias(mat *w, gguf_file *g, const char *a, const char *b, u
   else load_mat(w, g, b, rows, cols, bytes, q8_ok);
 }
 
+/* opt_u32 under the engine's key a, else llama.cpp's converter key b. Both present must agree. */
+static uint32_t opt_u32_alias(gguf_file *g, const char *arch, const char *a, const char *b, uint32_t def) {
+  char ka[256], kb[256];
+  int64_t va = 0, vb = 0;
+  snprintf(ka, sizeof ka, "%s.%s", arch, a);
+  snprintf(kb, sizeof kb, "%s.%s", arch, b);
+  const int ha = gguf_get_int(g, ka, &va), hb = gguf_get_int(g, kb, &vb);
+  if (ha && hb && va != vb) ie_die("inkling2: %s (%lld) and %s (%lld) disagree", ka, (long long)va, kb, (long long)vb);
+  if (!ha && !hb) return def;
+  const int64_t v = ha ? va : vb;
+  if (v < 0 || v > 0x7FFFFFFF) ie_die("bad metadata %s", ha ? ka : kb);
+  return (uint32_t)v;
+}
+
+/* Whether any physical layer carries loop tensors, under either converter's names. */
+static int ink_has_loop_tensors(const gguf_file *g, uint32_t n_phys) {
+  static const char *const fmt[] = {"blk.%u.loop_msg_query.weight", "blk.%u.loop_q_ctrl_down.weight",
+                                    "blk.%u.loop_attn_down.weight"};
+  for (uint32_t i = 0; i < n_phys; i++)
+    for (size_t f = 0; f < sizeof fmt / sizeof fmt[0]; f++) {
+      char n[64];
+      snprintf(n, sizeof n, fmt[f], i);
+      if (gguf_tensor_find(g, n)) return 1;
+    }
+  return 0;
+}
+
+/* llama.cpp's converter keeps the loop's cross-pass queries per core layer: blk.N.loop_msg_query.weight, dim x 4
+ * with the rows q, k, v, ffn (the message for the attention query, key, value and for the MLP input). The engine reads
+ * two vectors with 2 rows per core layer: loop_res_q (q, ffn) and loop_kv_res_q (k, v). Not in the tensor registry
+ * (ie-lab): each vector joins several tensors. */
+static void load_loop_msg_queries(model *m, gguf_file *g) {
+  const uint32_t nc = m->loop_end - m->loop_start, dim = m->dim;
+  const size_t row = (size_t)dim * 4;
+  m->loop_res_q.n = m->loop_kv_res_q.n = 2u * nc * dim;
+  m->loop_res_q.f = ie_alloc(2u * nc * row);
+  m->loop_kv_res_q.f = ie_alloc(2u * nc * row);
+  float *msg = ie_alloc(4 * row);
+  for (uint32_t i = 0; i < nc; i++) {
+    char n[64];
+    snprintf(n, sizeof n, "blk.%u.loop_msg_query.weight", m->loop_start + i);
+    const gguf_tensor *t = need_tensor(g, n);
+    if (t->ne[0] != dim || t->ne[1] != 4 || t->ne[2] != 1 || t->ne[3] != 1) ie_die("tensor %s: expected %u x 4", n, dim);
+    dequant(t, 0, 4ull * dim, msg);
+    memcpy(m->loop_res_q.f + (size_t)(2 * i) * dim, msg + 0 * (size_t)dim, row);      /* q */
+    memcpy(m->loop_res_q.f + (size_t)(2 * i + 1) * dim, msg + 3 * (size_t)dim, row);  /* ffn */
+    memcpy(m->loop_kv_res_q.f + (size_t)(2 * i) * dim, msg + 1 * (size_t)dim, row);   /* k */
+    memcpy(m->loop_kv_res_q.f + (size_t)(2 * i + 1) * dim, msg + 2 * (size_t)dim, row); /* v */
+  }
+  free(msg);
+}
+
 static int ink_phys(const model *m, uint32_t il, uint32_t *ip_out) {
   const uint32_t cs = m->loop_start, ce = m->loop_end, nl = m->n_loops;
   const uint32_t cl = ce > cs ? ce - cs : 0u;
@@ -1299,10 +1351,17 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
     m->d_sconv = opt_u32(g, arch, "shortconv.l_cache", 4);
     if (m->d_sconv != 4u) ie_die("inkling2: shortconv.l_cache %u != 4", m->d_sconv);
     m->attn_res_bs = opt_u32(g, arch, "attn_res.block_size", 6);
-    m->loop_start = opt_u32(g, arch, "loop.core_start", 0);
-    m->loop_end = opt_u32(g, arch, "loop.core_end", 0);
-    m->n_loops = opt_u32(g, arch, "num_loops", 1);
+    /* the loop's keys: the engine's own names, or llama.cpp's converter (inkling2_loop: loop.start/end/count) */
+    m->loop_start = opt_u32_alias(g, arch, "loop.core_start", "loop.start", 0);
+    m->loop_end = opt_u32_alias(g, arch, "loop.core_end", "loop.end", 0);
+    m->n_loops = opt_u32_alias(g, arch, "num_loops", "loop.count", 1);
     m->loop_rank = opt_u32(g, arch, "loop.gate_rank", 64);
+    {
+      char kv[256];
+      int64_t varying = 0;
+      snprintf(kv, sizeof kv, "%s.loop.varying", arch);
+      if (gguf_get_int(g, kv, &varying) && varying) ie_die("inkling2: %s is set; a variable-depth loop is not supported", kv);
+    }
     m->n_exp = need_u32(g, arch, "expert_count");
     m->n_used = need_u32(g, arch, "expert_used_count");
     m->eff = need_u32(g, arch, "expert_feed_forward_length");
@@ -1324,11 +1383,22 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
     }
     if (!n_phys) ie_die("inkling2: no physical layers found");
     const uint32_t cl = m->loop_end > m->loop_start ? m->loop_end - m->loop_start : 0u;
+    /* a model with loop tensors but no loop would run its physical layers once and still look healthy */
+    if ((m->n_loops <= 1u || cl == 0u) && ink_has_loop_tensors(g, n_phys))
+      ie_die("inkling2: the file has loop tensors (blk.N.loop_*) but its metadata gives no loop: passes %u "
+             "(num_loops / loop.count), core layers %u..%u (loop.core_start / loop.start, loop.core_end / loop.end)",
+             m->n_loops, m->loop_start, m->loop_end);
+    if (m->n_loops > 1u && (cl == 0u || m->loop_end > n_phys))
+      ie_die("inkling2: loop passes %u but core layers %u..%u do not fit %u physical layers", m->n_loops, m->loop_start,
+             m->loop_end, n_phys);
     const uint32_t visits = n_phys + (m->n_loops > 1u ? m->n_loops - 1u : 0u) * cl;
     if (m->n_layer != n_phys && m->n_layer != visits)
       ie_die("inkling2: block_count %u does not match physical %u / visits %u", m->n_layer, n_phys, visits);
     m->n_layer = n_phys;
     m->n_visits = visits;
+    if (m->n_loops > 1u)
+      fprintf(stderr, "inkling2: loop %ux over layers %u..%u (%u layer visits, %u physical)\n", m->n_loops, m->loop_start,
+              m->loop_end, visits, n_phys);
     if (m->n_used == 0 || m->n_used > 16 || m->n_used > m->n_exp || m->eff % 32 || (m->loop_rank % 32))
       ie_die("inkling2: unsupported MoE or loop sizes");
   } else {
@@ -1398,8 +1468,14 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
     load_vec(&m->out_res_q, g, "output_res_query.weight", m->dim, 0);
     if (m->n_loops > 1u && m->loop_end > m->loop_start) {
       const uint32_t nc = m->loop_end - m->loop_start;
-      load_vec_alias(&m->loop_res_q, g, "loop_res_query.weight", "loop_msg_query.weight", 2u * nc * m->dim, 0);
-      load_vec_alias(&m->loop_kv_res_q, g, "loop_kv_res_query.weight", "loop_kv_msg_query.weight", 2u * nc * m->dim, 0);
+      char first[64];
+      snprintf(first, sizeof first, "blk.%u.loop_msg_query.weight", m->loop_start);
+      if (!has_tensor2(g, "loop_res_query.weight", "loop_msg_query.weight") && gguf_tensor_find(g, first)) {
+        load_loop_msg_queries(m, g);
+      } else {
+        load_vec_alias(&m->loop_res_q, g, "loop_res_query.weight", "loop_msg_query.weight", 2u * nc * m->dim, 0);
+        load_vec_alias(&m->loop_kv_res_q, g, "loop_kv_res_query.weight", "loop_kv_msg_query.weight", 2u * nc * m->dim, 0);
+      }
     }
     m->ones_dim.n = m->dim;
     m->ones_dim.f = ie_alloc((size_t)m->dim * 4);
