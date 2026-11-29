@@ -77,7 +77,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           "name": "Can Qwen3.8-27B (Saluki-27B IQ2-mix) run 128K context inside 16GB VRAM on RX 9070 XT?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Yes. With growing q8 KV cache (4.85 GB at 128K vs 12.1 GB FP16), 81 custom gfx1201 kernels, and MTP7 speculative decoding, Saluki-27B hits 142.1 tok/s on medium-reasoning HTML snake (109.7 tok/s avg at 24K-40K OMP context, 166 tok/s writing code), 1,134-1,242 tok/s 23.8K cold OMP prefill, and 0.61 s disk-cache restarts."
+            "text": "Yes. With growing q8 KV cache (4.85 GB at 128K vs 12.1 GB FP16), 81 custom gfx1201 kernels, and MTP7 speculative decoding, Saluki-27B hits 162.9 tok/s on HTML snake through omp (127.1 tok/s avg at 24K-40K OMP context, 164 tok/s writing code), 1,349 tok/s on a 19.8K cold OMP prompt, and 0.36 s disk-cache restarts."
           }
         }
       ]
