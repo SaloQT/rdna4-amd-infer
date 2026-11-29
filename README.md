@@ -140,17 +140,23 @@ Full 256K table, vision encoder numbers and the kernel-level "why it is fast" wr
 
 | Metric | First Impl (`R0`) | Promoted (`R11`) | **Now (`main`)** | Gain (newest vs `R0`) |
 |---|---:|---:|---:|---:|
-| **Matched Snake HTML (med)** | - | **142.1 tok/s** (`1,866` tok, `mtp 5.14`) | - | Live streaming |
-| **Matched OMP Prefill (23.8K)** | - | **1,134 tok/s** (`21.0 s` w/ ckpts; **1,242** clean) | - | 23.8K real OMP |
-| **Matched OMP Decode (24-40K)** | - | **109.7 tok/s** avg (**166.0** file write) | - | `126ms` warm TTFT |
+| **Matched Snake HTML (med)** | - | **142.1 tok/s** (`1,866` tok, `mtp 5.14`) | **149.6 tok/s** (`4,094` tok, `mtp 5.42`) | **+5.3%** vs `R11` |
+| **Matched OMP Prefill (23.8K)** | - | **1,134 tok/s** (`21.0 s` w/ ckpts; **1,242** clean) | **1,345 tok/s** (`14.1 s`, 18.9K OMP prompt) | **+8.3%** vs `R11` clean |
+| **Matched OMP Decode (24-40K)** | - | **109.7 tok/s** avg (**166.0** file write) | **157.4 tok/s** avg (**205.4** file write) | `137 ms` warm TTFT |
 | **4.3K Cold Prefill** | 707 tok/s (`6.10 s`) | 1,177 tok/s (`3.67 s`) | **1,426 tok/s (`3.11 s`)** | **+101.7% · -49.0% TTFT** |
 | **23.3K Cold Prefill** | 685 tok/s (`33.4 s`) | 1,242 tok/s (`18.8 s`) | **1,385 tok/s (`16.6 s`)** | **+102.2% · -50.2% TTFT** |
-| **Sustained Decode** | 98.7 tok/s | **113.8 tok/s** *(peak **167.9** @ `mtp 5.79`)* | - | **+15.3%** |
+| **Sustained Decode** | 98.7 tok/s | **113.8 tok/s** *(peak **167.9** @ `mtp 5.79`)* | **133.9 tok/s** *(peak **163.8** @ `mtp 5.43`)* | **+35.7%** |
 | **Warm 23K TTFT** | 377 ms | 258-286 ms (`23,234 / 23,312` cached) | **130 ms** (`23,083 / 23,147` cached) | **-65.5%** |
 | **Disk Restart (26.7K)** | 22.9 s cold | 0.61 s *(157 MB state + KV blocks)* | **0.36 s** (`26,623 / 26,624` cached; `19.3 s` cold) | **64x faster** |
-| **Rank-32 LoRA Decode** | 46-57 tok/s | **87-108 tok/s** (`IE_LORA_WAVE32=1`) | - | **~1.9x faster** |
+| **Rank-32 LoRA Decode** | 46-57 tok/s | **87-108 tok/s** (`IE_LORA_WAVE32=1`) | **120-185 tok/s** (`2` requests) | **~2.9x faster** |
+| **128K KV Cache** | 12.10 GB (FP16) | 4.85 GB (Q8) | **4.85 GB** (`4,848,615,432` B at load) | **-60% KV VRAM** |
 
-`Now`: `ie-serve` from `main` on 2026-11-30 with the production profile (128K, q8 KV, MTP7), cold disk cache, documentation-text prompts of 4,442 / 23,084 / 26,624 tokens; `R0` and `R11` are the OpenCode / OMP agent prompts of the same sizes. [`scripts/render_saluki_chart.py`](scripts/render_saluki_chart.py) draws the chart from [`docs/saluki-ledger.json`](docs/saluki-ledger.json).
+`Now`: `ie-serve` from `main` on 2026-11-30, production profile (128K, q8 KV, MTP7).
+- Cold prefill, TTFT and disk restart: cold disk cache, documentation-text prompts of 4,442 / 23,084 / 26,624 tokens (the sizes of the `R0` / `R11` OpenCode / OMP prompts).
+- Decode, Snake and LoRA rows: live `opencode run` and `omp -p` requests with the agent profile (low-effort thinking, 512-token reasoning budget), so they carry today's client prompts: OpenCode 9.4K tokens, OMP 18.9K tokens. Sustained decode is 11 requests (1,074 tokens); Snake is the median of 3 `opencode` runs; the 24-40K row is 12 requests of one long `opencode` session.
+- Those cold agent prompts prefill at 1,330 tok/s (OpenCode, 9,368 tokens, `7.04 s`) and 1,345 tok/s (OMP, 18,918 tokens, `14.07 s`); warm turns take 104-191 ms, a new OMP session after a restart `0.63 s` (18,841 of 19,064 tokens from disk).
+
+[`scripts/render_saluki_chart.py`](scripts/render_saluki_chart.py) draws the chart from [`docs/saluki-ledger.json`](docs/saluki-ledger.json).
 
 </details>
 
