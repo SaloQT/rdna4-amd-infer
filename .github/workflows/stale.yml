@@ -1,0 +1,30 @@
+name: Stale
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  stale:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/stale@v9
+        with:
+          only-labels: needs-info
+          days-before-stale: 14
+          days-before-close: 14
+          stale-issue-label: stale
+          stale-issue-message: >
+            The details asked for above are still needed to look into this.
+            It closes in 14 days without a reply; any comment keeps it open.
+          close-issue-message: >
+            Closed because the details did not arrive. Reopen it with them and it goes back in the queue.
+          stale-pr-message: >
+            The details asked for above are still needed. It closes in 14 days without a reply; any comment keeps it open.
+          close-pr-message: >
+            Closed because the details did not arrive. Reopen it with them and it goes back in the queue.
