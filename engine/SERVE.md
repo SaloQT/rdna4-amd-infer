@@ -59,6 +59,22 @@ Note: if `--host` is not 127.0.0.1, every device on the network that can reach t
 | `--think-in-content` | off | Writes the reasoning into `content`, wrapped in `<think>…</think>` (old format). Default: the reasoning is in the `reasoning_content` field and `content` holds only the answer |
 | `--show-template` | - | Prints the chat template in the model file, then exits |
 
+### DSpark drafter for Inkling-2-Mini
+
+No published GGUF is written in the `dspark` layout that `--dspark` reads: Unsloth and AtomicChat
+ship the same 3-layer head in llama.cpp's `dflash` layout. `engine/tools/convert_dspark_gguf.py`
+rewrites Unsloth's 54-tensor file into it (header only, plus BF16 -> Q8_0 for the head matrices the
+dspark GEMV kernels read as Q8_0):
+
+```bash
+python engine/tools/convert_dspark_gguf.py dspark-Inkling-2-Mini-Q8_0_Old.gguf \
+    models/DSpark/Inkling-2-Mini-DSpark-Q8_0.gguf
+```
+
+`serve-inkling2.ps1` then finds it automatically (`models\DSpark\Inkling-2-Mini-DSpark-Q8_0.gguf`,
+`-Dspark PATH` overrides). The converted head keeps the greedy output identical to plain decoding
+(checked over 128 tokens) and raises the measured chat rate from 107.9 to 161.5 tok/s at 96K context.
+
 ## 3. API
 
 | Method and path | Description |

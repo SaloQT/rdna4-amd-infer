@@ -49,7 +49,13 @@ GPU_CFLAGS="-x c -std=c11 -Wall -Wextra --target=amdgcn-amd-amdhsa -mcpu=$ARCH -
 # The attribute amdgpu_flat_work_group_size cannot be written in C, so the IR
 # gets it (Makefile): every kernel runs with 256 threads.
 SED_ATTR='/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/'
-HOST_CFLAGS="-std=c11 -O3 -march=native -Wall -Wextra -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -Wno-unused-function -I$B"
+# -mno-avx: GCC 16 mingw with -march=native (Zen 5) copies the 40-byte Plan
+# struct with vmovdqu/vmovdqa into a 16-byte-aligned stack slot and faults with
+# an access violation in ie_plan_check on any model with more than a few
+# hundred buffers (the min 16-byte Windows stack alignment cannot be raised).
+# The host does no math that needs AVX (the GPU kernels run the model), so
+# disabling it costs nothing measurable.
+HOST_CFLAGS="-std=c11 -O3 -march=native -mno-avx -Wall -Wextra -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -Wno-unused-function -I$B"
 HOST_SRC="src/common.c src/gguf.c src/model.c src/plan.c src/cpu.c src/hip.c src/gen.c prof/sm_profiler.c src/main.c"
 
 [ -x "$LLVM_BIN/amdclang.exe" ] || {
@@ -146,7 +152,10 @@ done
 echo "== $B/ie-serve.exe"
 SERVE_SRC="src/common.c src/gguf.c src/model.c src/plan.c src/cpu.c src/hip.c src/gen.c prof/sm_profiler.c src/tok.c src/json.c src/chat.c src/vision.c src/serve.c"
 n=0
-until "$CC_WIN" $HOST_CFLAGS -o "$B/ie-serve.exe" $SERVE_SRC -lm -lws2_32 -lpthread -lole32 -lwindowscodecs -luuid; do
+# -static: -lpthread would otherwise import libwinpthread-1.dll from the
+# MinGW bin directory, which is on PATH for this script but not in the shell
+# the server is started from (the exe then dies with 0xC0000135).
+until "$CC_WIN" $HOST_CFLAGS -o "$B/ie-serve.exe" $SERVE_SRC -lm -lws2_32 -lpthread -lole32 -lwindowscodecs -luuid -static; do
   n=$((n + 1))
   if [ $n -ge 12 ]; then
     echo "build-win.sh: $B/ie-serve.exe stayed busy for 60 s; stop the running server" >&2
