@@ -6,48 +6,78 @@
 <title>ie-serve · live</title>
 <style>
   :root{
-    --bg:#0a0c10; --panel:#11151c; --panel2:#0d1117; --line:#1e2632;
-    --fg:#e6edf3; --dim:#8b98a9; --accent:#38bdf8; --green:#34d399;
-    --amber:#fbbf24; --red:#f87171; --violet:#a78bfa;
+    --bg:#08090a; --panel:#121316; --panel2:#0d0e10; --line:#232428;
+    --fg:#f2f3f5; --dim:#8d9096; --red:#ed1c24; --orange:#f26522;
+    --cyan:#00c2de; --teal:#008094; --green:#34d399; --amber:#fbbf24;
+    --grad:linear-gradient(90deg,#ed1c24,#f26522);
   }
   *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 ui-sans-serif,system-ui,"Segoe UI",sans-serif}
-  .wrap{max-width:1180px;margin:0 auto;padding:22px}
-  header{display:flex;flex-wrap:wrap;align-items:baseline;gap:12px;margin-bottom:18px}
-  h1{font-size:19px;margin:0;letter-spacing:.2px}
-  h1 span{color:var(--dim);font-weight:400}
+  body{margin:0;color:var(--fg);font:14px/1.45 ui-sans-serif,system-ui,"Segoe UI",sans-serif;
+       background:
+         radial-gradient(900px 420px at 88% -12%, rgba(237,28,36,.16), transparent 62%),
+         radial-gradient(700px 360px at 0% 0%, rgba(0,194,222,.07), transparent 60%),
+         var(--bg);}
+  body::before{content:"";position:fixed;top:0;left:0;right:0;height:3px;background:linear-gradient(90deg,#ed1c24,#f26522 52%,#00c2de);z-index:9}
+  .wrap{max-width:1180px;margin:0 auto;padding:26px 22px 18px}
+  header{display:flex;flex-wrap:wrap;align-items:center;gap:14px;margin-bottom:18px}
+  .mark{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;border-radius:10px;
+        background:var(--grad);color:#fff;font-weight:800;font-size:15px;letter-spacing:-.6px;
+        box-shadow:0 0 26px rgba(237,28,36,.38)}
+  h1{font-size:19px;margin:0;letter-spacing:.2px;font-weight:600;line-height:1.2}
+  h1 .tag{display:block;font-size:10.5px;letter-spacing:1.4px;text-transform:uppercase;color:var(--dim);font-weight:500;margin-top:3px}
   .badges{display:flex;gap:8px;flex-wrap:wrap;margin-left:auto}
-  .badge{font-size:11px;padding:3px 9px;border-radius:999px;border:1px solid var(--line);color:var(--dim);background:var(--panel2)}
-  .badge.on{color:var(--green);border-color:#1d4d3b;background:#0c1a15}
-  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(168px,1fr));gap:12px}
-  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:13px 15px}
-  .k{font-size:11px;text-transform:uppercase;letter-spacing:.8px;color:var(--dim);margin-bottom:6px}
-  .v{font-size:26px;font-weight:600;font-variant-numeric:tabular-nums}
-  .v small{font-size:12px;color:var(--dim);font-weight:400;margin-left:3px}
-  .sub{font-size:12px;color:var(--dim);margin-top:4px;font-variant-numeric:tabular-nums}
-  .charts{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
-  @media(max-width:800px){.charts{grid-template-columns:1fr}}
-  .chart{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
-  .chart .head{display:flex;justify-content:space-between;font-size:12px;color:var(--dim);margin-bottom:6px}
-  canvas{width:100%;height:120px;display:block}
+  .badge{font-size:11px;padding:4px 10px;border-radius:999px;border:1px solid var(--line);color:var(--dim);background:var(--panel2);letter-spacing:.2px}
+  .badge.on{color:var(--orange);border-color:rgba(242,101,34,.42);background:rgba(242,101,34,.08)}
+  #b-vision.on{color:var(--cyan);border-color:rgba(0,194,222,.4);background:rgba(0,194,222,.07)}
+  .hero{display:grid;grid-template-columns:1.25fr 1fr 1fr;gap:12px}
+  @media(max-width:900px){.hero{grid-template-columns:1fr}}
+  .col{position:relative;background:linear-gradient(180deg,#141518,#101114);border:1px solid var(--line);border-radius:12px;padding:15px 16px;overflow:hidden}
+  .col::before{content:"";position:absolute;left:0;top:0;bottom:0;width:2px;background:var(--grad);opacity:.6}
+  .col.pre::before{background:linear-gradient(180deg,#00c2de,#008094);opacity:.55}
+  .col.spec::before{background:linear-gradient(180deg,#f26522,#ed1c24);opacity:.4}
+  .k{font-size:10.5px;text-transform:uppercase;letter-spacing:1.2px;color:var(--dim);margin-bottom:7px}
+  .k span{float:right;text-transform:none;letter-spacing:0;color:#6b6f76}
+  .big{font-size:46px;font-weight:750;line-height:1;letter-spacing:-1.4px;font-variant-numeric:tabular-nums}
+  .mid{font-size:30px;font-weight:700;line-height:1.05;letter-spacing:-.8px;font-variant-numeric:tabular-nums}
+  .big small,.mid small{font-size:12px;color:var(--dim);font-weight:500;margin-left:4px;letter-spacing:0}
+  .hot{background:linear-gradient(90deg,#ff4b3e,#f26522);-webkit-background-clip:text;background-clip:text;color:transparent}
+  .sub{font-size:12px;color:var(--dim);margin-top:6px;font-variant-numeric:tabular-nums}
+  canvas{width:100%;height:74px;display:block;margin-top:12px}
+  .bar{height:6px;border-radius:99px;background:#1c1d21;overflow:hidden;margin-top:9px}
+  .bar i{display:block;height:100%;width:0;border-radius:99px;background:var(--grad);transition:width .4s ease}
+  .bar.cyan i{background:linear-gradient(90deg,#008094,#00c2de)}
+  .panel{background:linear-gradient(180deg,#121316,#0d0e10);border:1px solid var(--line);border-radius:12px;margin-top:12px;overflow:hidden}
+  .tabs{display:flex;align-items:center;gap:4px;padding:8px 12px 0;border-bottom:1px solid var(--line)}
+  .tabs button{background:none;border:0;color:var(--dim);font:600 12px/1 inherit;letter-spacing:.3px;padding:9px 12px 11px;cursor:pointer;border-bottom:2px solid transparent}
+  .tabs button:hover{color:var(--fg)}
+  .tabs button.on{color:var(--fg);border-bottom-color:var(--orange)}
+  .grow{flex:1}
+  .tabs .meta{font-size:11.5px;color:var(--dim);padding-bottom:8px}
+  .pane{padding:6px 14px 12px;max-height:330px;overflow:auto}
   table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:12.5px}
-  th{font-size:11px;text-transform:uppercase;letter-spacing:.7px;color:var(--dim);text-align:right;padding:7px 8px;border-bottom:1px solid var(--line);font-weight:500}
+  th{position:sticky;top:0;background:#0f1013;font-size:10.5px;text-transform:uppercase;letter-spacing:1px;color:var(--dim);text-align:right;padding:9px 8px;border-bottom:1px solid var(--line);font-weight:600;z-index:1}
   th:first-child,td:first-child{text-align:left}
-  td{padding:6px 8px;text-align:right;border-bottom:1px solid #141a23;color:#c8d2df}
+  td{padding:7px 8px;text-align:right;border-bottom:1px solid #17181c;color:#d3d6db}
   tr:last-child td{border-bottom:0}
-  .tablecard{background:var(--panel);border:1px solid var(--line);border-radius:10px;margin-top:12px;overflow:hidden}
-  .tablecard .head{display:flex;justify-content:space-between;padding:11px 14px;border-bottom:1px solid var(--line);font-size:12px;color:var(--dim)}
-  .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--dim);margin-right:6px;vertical-align:1px}
-  .dot.live{background:var(--green);box-shadow:0 0 8px var(--green)}
+  dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:9px 22px;margin:12px 0 4px}
+  dl div{display:flex;justify-content:space-between;gap:12px;border-bottom:1px solid #17181c;padding-bottom:6px}
+  dt{color:var(--dim);font-size:12px}
+  dd{margin:0;font-size:12.5px;font-variant-numeric:tabular-nums}
+  .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#4b4f57;margin:0 7px 1px 0;vertical-align:1px}
+  .dot.live{background:var(--orange);box-shadow:0 0 10px rgba(242,101,34,.9)}
   .ok{color:var(--green)} .warn{color:var(--amber)} .bad{color:var(--red)}
-  footer{margin-top:14px;font-size:11.5px;color:#5d6b7d}
-  a{color:var(--accent);text-decoration:none}
+  footer{display:flex;align-items:center;gap:14px;margin-top:12px;font-size:11.5px;color:#5f636a}
+  footer .tick{color:#9aa0a8;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  footer a{color:var(--cyan);text-decoration:none}
+  footer a:hover{color:#6fe3f5}
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <h1><span class="dot" id="dot"></span><span id="model">ie-serve</span> <span id="ctx"></span></h1>
+    <span class="mark">ie</span>
+    <h1><span class="dot" id="dot"></span><span id="model">ie-serve</span> <span id="ctx" style="color:var(--dim);font-weight:400"></span>
+      <span class="tag">RDNA4 · gfx1201 · ROCm 10.1</span></h1>
     <div class="badges">
       <span class="badge" id="b-backend">backend</span>
       <span class="badge" id="b-dspark">DSpark</span>
@@ -56,35 +86,69 @@
     </div>
   </header>
 
-  <div class="grid">
-    <div class="card"><div class="k">Decode</div><div class="v" id="v-toks">–<small>tok/s</small></div><div class="sub" id="v-toks-sub">last request</div></div>
-    <div class="card"><div class="k">Prefill</div><div class="v" id="v-prefill">–<small>tok/s</small></div><div class="sub" id="v-ttft">TTFT –</div></div>
-    <div class="card"><div class="k">Speculation</div><div class="v" id="v-tps">–<small>tok/step</small></div><div class="sub" id="v-acc">accept –</div></div>
-    <div class="card"><div class="k">Requests</div><div class="v" id="v-reqs">0</div><div class="sub" id="v-queue">queued 0 · active 0</div></div>
-    <div class="card"><div class="k">Tokens out</div><div class="v" id="v-tout">0</div><div class="sub" id="v-tin">prompt 0</div></div>
-    <div class="card"><div class="k">VRAM free</div><div class="v" id="v-vram">–<small>MB</small></div><div class="sub" id="v-vram-sub">of –</div></div>
-  </div>
-
-  <div class="charts">
-    <div class="chart">
-      <div class="head"><span>Decode tok/s · last 60 requests</span><span id="c1-max">–</span></div>
-      <canvas id="c1"></canvas>
+  <section class="hero" aria-label="Speed">
+    <div class="col dec">
+      <div class="k">Decode <span id="dec-mode">last request</span></div>
+      <div class="big" id="dec-v">–<small>tok/s</small></div>
+      <div class="sub" id="dec-sub">no request yet</div>
+      <canvas id="c-dec"></canvas>
     </div>
-    <div class="chart">
-      <div class="head"><span>TTFT (prefill ms) · last 60 requests</span><span id="c2-max">–</span></div>
-      <canvas id="c2"></canvas>
+    <div class="col pre">
+      <div class="k">Prefill · TTFT</div>
+      <div class="mid" id="pre-v">–<small>tok/s</small></div>
+      <div class="sub" id="pre-sub">TTFT –</div>
+      <canvas id="c-pre"></canvas>
     </div>
-  </div>
+    <div class="col spec">
+      <div class="k">Speculation</div>
+      <div class="mid" id="spec-v">–<small>tok/step</small></div>
+      <div class="sub" id="spec-sub">draft acceptance –</div>
+      <div class="bar"><i id="acc-bar"></i></div>
+      <div class="k" style="margin-top:15px">VRAM</div>
+      <div class="mid" id="vram-v">–<small>MB free</small></div>
+      <div class="sub" id="vram-sub">of –</div>
+      <div class="bar cyan"><i id="vram-bar"></i></div>
+    </div>
+  </section>
 
-  <div class="tablecard">
-    <div class="head"><span>Recent requests</span><span id="avg">avg –</span></div>
-    <table>
-      <thead><tr><th>time</th><th>prompt</th><th>out</th><th>TTFT</th><th>tok/s</th><th>tok/step</th><th>finish</th></tr></thead>
-      <tbody id="rows"><tr><td colspan="7" style="color:#5d6b7d;text-align:center;padding:16px">waiting for the first request…</td></tr></tbody>
-    </table>
-  </div>
+  <section class="panel" aria-label="Details">
+    <nav class="tabs" role="tablist">
+      <button type="button" data-tab="req" class="on">Requests</button>
+      <button type="button" data-tab="srv">Server</button>
+      <span class="grow"></span>
+      <span class="meta" id="avg">avg decode –</span>
+    </nav>
+    <div class="pane" id="p-req">
+      <table>
+        <thead><tr><th>time</th><th>prompt</th><th>out</th><th>TTFT</th><th>tok/s</th><th>tok/step</th><th>finish</th></tr></thead>
+        <tbody id="rows"><tr><td colspan="7" style="color:#5f636a;text-align:center;padding:18px">waiting for the first request…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="pane" id="p-srv" hidden>
+      <dl>
+        <div><dt>model</dt><dd id="s-model">–</dd></div>
+        <div><dt>backend</dt><dd id="s-backend">–</dd></div>
+        <div><dt>context</dt><dd id="s-ctx">–</dd></div>
+        <div><dt>uptime</dt><dd id="s-up">–</dd></div>
+        <div><dt>requests</dt><dd id="s-reqs">–</dd></div>
+        <div><dt>queued / active</dt><dd id="s-queue">–</dd></div>
+        <div><dt>prompt tokens</dt><dd id="s-tin">–</dd></div>
+        <div><dt>output tokens</dt><dd id="s-tout">–</dd></div>
+        <div><dt>prefill avg (≥128 tok)</dt><dd id="s-preavg">–</dd></div>
+        <div><dt>avg decode</dt><dd id="s-avg">–</dd></div>
+        <div><dt>VRAM free</dt><dd id="s-vram">–</dd></div>
+        <div><dt>DSpark</dt><dd id="s-dspark">–</dd></div>
+        <div><dt>vision</dt><dd id="s-vision">–</dd></div>
+      </dl>
+    </div>
+  </section>
 
-  <footer>ie-serve dashboard · polls <a href="/stats">/stats</a> every second · <a href="/v1/models">/v1/models</a></footer>
+  <footer>
+    <span class="tick" id="ticker">no request yet</span>
+    <span class="grow"></span>
+    <span id="totals">0 requests · 0 tokens</span>
+    <a href="/stats" title="raw JSON">/stats</a>
+  </footer>
 </div>
 
 <script>
@@ -104,19 +168,30 @@ function draw(cv, vals, color, maxEl) {
   g.clearRect(0,0,w,h);
   const max = Math.max(1, ...vals);
   if (maxEl) maxEl.textContent = "peak " + fmt1(max);
-  g.strokeStyle = "#182030"; g.lineWidth = 1;
-  for (let i = 0; i <= 3; i++) { const y = 6 + (h-12)*i/3; g.beginPath(); g.moveTo(0,y); g.lineTo(w,y); g.stroke(); }
+  g.strokeStyle = "#1b1c20"; g.lineWidth = 1;
+  for (let i = 0; i <= 2; i++) { const y = 5 + (h-10)*i/2; g.beginPath(); g.moveTo(0,y); g.lineTo(w,y); g.stroke(); }
   if (!vals.length) return;
   const X = (i) => vals.length === 1 ? w/2 : (i/(vals.length-1))*(w-2)+1;
-  const Y = (v) => h-6 - (v/max)*(h-12);
+  const Y = (v) => h-5 - (v/max)*(h-10);
   g.beginPath(); g.moveTo(X(0), Y(vals[0]));
   for (let i = 1; i < vals.length; i++) g.lineTo(X(i), Y(vals[i]));
+  g.save();
+  g.shadowColor = color; g.shadowBlur = 9;
   g.strokeStyle = color; g.lineWidth = 2; g.lineJoin = "round"; g.stroke();
-  g.lineTo(X(vals.length-1), h-6); g.lineTo(X(0), h-6); g.closePath();
-  g.fillStyle = color + "22"; g.fill();
+  g.restore();
+  g.lineTo(X(vals.length-1), h-5); g.lineTo(X(0), h-5); g.closePath();
+  const grad = g.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0, color + "33"); grad.addColorStop(1, color + "00");
+  g.fillStyle = grad; g.fill();
   const lx = X(vals.length-1), ly = Y(vals[vals.length-1]);
   g.beginPath(); g.arc(lx, ly, 3, 0, 7); g.fillStyle = color; g.fill();
 }
+
+document.querySelectorAll(".tabs button[data-tab]").forEach(b => b.addEventListener("click", () => {
+  document.querySelectorAll(".tabs button[data-tab]").forEach(x => x.classList.toggle("on", x === b));
+  $("p-req").hidden = b.dataset.tab !== "req";
+  $("p-srv").hidden = b.dataset.tab !== "srv";
+}));
 
 let last = null;
 async function tick() {
@@ -136,6 +211,7 @@ async function tick() {
   const live = s.live || {active:0};
   const liveOn = !!live.active;
   const active = (s.requests.active || 0) + (s.requests.queued || 0);
+
   $("dot").className = "dot" + (active ? " live" : "");
   $("model").textContent = s.model;
   $("ctx").textContent = s.ctx ? "· " + fmtInt(s.ctx) + " ctx" : "";
@@ -147,39 +223,74 @@ async function tick() {
   $("b-vision").textContent = s.vision ? "vision" : "no vision";
 
   const decRate = liveOn ? (live.tok_s || (live.ttft_ms ? 0 : null)) : (lastR ? lastR.tok_s : null);
-  $("v-toks").innerHTML = (decRate == null ? "–" : fmt1(decRate)) + "<small>tok/s</small>";
-  $("v-toks-sub").textContent = liveOn
-    ? ("live · " + fmtInt(live.out) + " tok · " + fmt1(live.elapsed_s) + " s")
+  const decEl = $("dec-v");
+  decEl.classList.toggle("hot", !!(liveOn && decRate));
+  decEl.innerHTML = (decRate == null ? "–" : fmt1(decRate)) + "<small>tok/s</small>";
+  $("dec-mode").textContent = liveOn ? "live" : "last request";
+  $("dec-sub").textContent = liveOn
+    ? ("streaming · " + fmtInt(live.out) + " tokens · " + fmt1(live.elapsed_s) + " s")
     : (lastR ? (fmtInt(lastR.out) + " tokens in " + fmt1(lastR.gen_ms/1000) + " s") : "no request yet");
-  $("v-prefill").innerHTML = fmt1(lastR && lastR.pre_tok_s) + "<small>tok/s</small>";
+
+  const preOk = !!(lastR && lastR.in >= 128 && lastR.pre_tok_s > 0);
+  $("pre-v").innerHTML = (preOk ? fmt1(lastR.pre_tok_s) : "–") + "<small>tok/s</small>";
   const ttft = liveOn ? (live.ttft_ms || null) : (lastR ? lastR.ttft_ms : null);
-  $("v-ttft").textContent = ttft ? ("TTFT " + fmtInt(ttft) + " ms") : (liveOn ? "prefill…" : "TTFT –");
-  $("v-tps").innerHTML = (lastR && lastR.tps ? fmt1(lastR.tps) : "–") + "<small>tok/step</small>";
-  $("v-acc").textContent = (lastR && lastR.acc ? "accept " + fmt1(lastR.acc) + " %" : "accept –");
-  $("v-reqs").textContent = fmtInt(s.requests.total);
-  $("v-queue").textContent = "queued " + (s.requests.queued|0) + " · active " + (s.requests.active|0);
-  $("v-tout").textContent = fmtInt(s.tokens.completion);
-  $("v-tin").textContent = "prompt " + fmtInt(s.tokens.prompt);
-  $("v-vram").innerHTML = (s.vram_total_mb ? fmtInt(s.vram_free_mb) : "–") + "<small>MB</small>";
-  $("v-vram-sub").textContent = s.vram_total_mb ? ("of " + fmtInt(s.vram_total_mb) + " MB") : "not a GPU backend";
+  $("pre-sub").textContent = liveOn
+    ? (ttft ? ("TTFT " + fmtInt(ttft) + " ms · prompt " + fmtInt(live.prompt) + " tok") : ("prefilling " + fmtInt(live.prompt) + " tok…"))
+    : (lastR ? ((preOk ? "" : "short prompt · ") + "TTFT " + fmtInt(lastR.ttft_ms) + " ms · " + fmtInt(lastR.in) + " prompt tok") : "TTFT –");
+
+  const tps = lastR && lastR.tps ? lastR.tps : null;
+  const acc = lastR && lastR.acc ? lastR.acc : null;
+  $("spec-v").innerHTML = (tps == null ? "–" : fmt1(tps)) + "<small>tok/step</small>";
+  $("spec-sub").textContent = acc == null ? "draft acceptance –" : ("draft acceptance " + fmt1(acc) + " %");
+  $("acc-bar").style.width = (acc == null ? 0 : Math.max(0, Math.min(100, acc))) + "%";
+
+  $("vram-v").innerHTML = (s.vram_total_mb ? fmtInt(s.vram_free_mb) : "–") + "<small>MB free</small>";
+  $("vram-sub").textContent = s.vram_total_mb ? ("of " + fmtInt(s.vram_total_mb) + " MB") : "not a GPU backend";
+  $("vram-bar").style.width = s.vram_total_mb ? (100 * s.vram_free_mb / s.vram_total_mb).toFixed(1) + "%" : "0%";
+
   $("avg").textContent = "avg decode " + fmt1(s.avg_tok_s) + " tok/s";
+  $("totals").textContent = fmtInt(s.requests.total) + " requests · " + fmtInt(s.tokens.completion) + " tokens";
+
+  $("s-model").textContent = s.model;
+  $("s-backend").textContent = s.backend;
+  $("s-ctx").textContent = fmtInt(s.ctx) + " tokens";
+  $("s-up").textContent = fmtUp(s.uptime_s);
+  $("s-reqs").textContent = fmtInt(s.requests.total);
+  $("s-queue").textContent = (s.requests.queued|0) + " / " + (s.requests.active|0);
+  $("s-tin").textContent = fmtInt(s.tokens.prompt);
+  $("s-tout").textContent = fmtInt(s.tokens.completion);
+  $("s-avg").textContent = fmt1(s.avg_tok_s) + " tok/s";
+  const big = reqs.filter(r => r.in >= 128 && r.pre_tok_s > 0);
+  $("s-preavg").textContent = big.length ? (fmt1(big.reduce((a, r) => a + r.pre_tok_s, 0) / big.length) + " tok/s (" + big.length + ")") : "no long prompt yet";
+  $("s-vram").textContent = s.vram_total_mb ? (fmtInt(s.vram_free_mb) + " / " + fmtInt(s.vram_total_mb) + " MB") : "–";
+  $("s-dspark").textContent = s.dspark ? "on (draft 5)" : "off";
+  $("s-vision").textContent = s.vision ? "on" : "off";
 
   const decVals = reqs.map(r => r.tok_s || 0);
   const ttftVals = reqs.map(r => r.ttft_ms || 0);
-  if (liveOn) { decVals.push(live.tok_s || 0); ttftVals.push(live.ttft_ms || 0); }
-  draw($("c1"), decVals, "#38bdf8", $("c1-max"));
-  draw($("c2"), ttftVals, "#a78bfa", $("c2-max"));
+  if (liveOn) { decVals.push(live.tok_s || 0); }
+  draw($("c-dec"), decVals, "#f26522");
+  draw($("c-pre"), ttftVals, "#00c2de");
 
-  const rows = reqs.slice(-8).reverse();
-  if (!rows.length) return;
-  $("rows").innerHTML = rows.map(r => {
-    const fin = r.finish === 1 ? '<span class="ok">stop</span>' : r.finish === 2 ? '<span class="bad">gone</span>' : '<span class="warn">length</span>';
-    return "<tr><td>" + fmtUp(r.t) + "</td><td>" + fmtInt(r.in) + "</td><td>" + fmtInt(r.out) + "</td><td>" +
-      fmtInt(r.ttft_ms) + " ms</td><td>" + fmt1(r.tok_s) + "</td><td>" + (r.tps ? fmt1(r.tps) : "–") + "</td><td>" + fin + "</td></tr>";
-  }).join("");
+  const rows = reqs.slice(-12).reverse();
+  if (rows.length) {
+    $("rows").innerHTML = rows.map(r => {
+      const fin = r.finish === 1 ? '<span class="ok">stop</span>' : r.finish === 2 ? '<span class="bad">gone</span>' : '<span class="warn">length</span>';
+      return "<tr><td>" + fmtUp(r.t) + "</td><td>" + fmtInt(r.in) + "</td><td>" + fmtInt(r.out) + "</td><td>" +
+        fmtInt(r.ttft_ms) + " ms</td><td>" + fmt1(r.tok_s) + "</td><td>" + (r.tps ? fmt1(r.tps) : "–") + "</td><td>" + fin + "</td></tr>";
+    }).join("");
+  }
+  $("ticker").textContent = liveOn
+    ? ("live · " + fmtInt(live.out) + " tokens at " + fmt1(live.tok_s) + " tok/s")
+    : (lastR ? (fmtUp(lastR.t) + " ago · " + fmtInt(lastR.in) + "→" + fmtInt(lastR.out) + " tokens · " + fmt1(lastR.tok_s) + " tok/s · " + fmtInt(lastR.ttft_ms) + " ms TTFT") : "no request yet");
 }
 
-addEventListener("resize", () => { if (last) { draw($("c1"), (last.recent||[]).map(r=>r.tok_s||0), "#38bdf8", $("c1-max")); draw($("c2"), (last.recent||[]).map(r=>r.ttft_ms||0), "#a78bfa", $("c2-max")); } });
+addEventListener("resize", () => {
+  if (!last) return;
+  const reqs = last.recent || [];
+  draw($("c-dec"), reqs.map(r => r.tok_s || 0), "#f26522");
+  draw($("c-pre"), reqs.map(r => r.ttft_ms || 0), "#00c2de");
+});
 tick();
 setInterval(tick, 1000);
 </script>
