@@ -493,7 +493,7 @@ KERNEL ie_inkling_gemm_rq_exp_iq3xxs_situ_r6(const G u8 *qw, const G u8 *X, G u8
 #pragma unroll 1
       for (u32 sb = 0u; ; sb++) {
         const u32 kb1 = 8u * sb + 4u;
-        u32 nk = nb - 8u * sb < 4u ? nb - 8u * sb : 4u;
+        u32 nk = (u32)__builtin_amdgcn_readfirstlane((int)(nb - 8u * sb < 4u ? nb - 8u * sb : 4u));
         __asm__ volatile("" : "+s"(nk));
 
         /* hb0: prefetch hb1 activations FIRST; stage them after k=1 to free 12 VGPRs. */
@@ -615,7 +615,7 @@ KERNEL ie_inkling_gemm_rq_exp_iq3xxs_situ_r6(const G u8 *qw, const G u8 *X, G u8
 #pragma unroll 1
       for (u32 sb = 0u; ; sb++) {
         const u32 kb1 = 8u * sb + 4u;
-        u32 nk = nb - 8u * sb < 4u ? nb - 8u * sb : 4u;
+        u32 nk = (u32)__builtin_amdgcn_readfirstlane((int)(nb - 8u * sb < 4u ? nb - 8u * sb : 4u));
         __asm__ volatile("" : "+s"(nk));
 
         /* hb0: prefetch hb1 activations FIRST; stage after k=1. */
