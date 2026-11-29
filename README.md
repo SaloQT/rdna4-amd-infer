@@ -14,7 +14,7 @@
 
 - **Fast decode and prefill:** Inkling-2-Mini `IQ3_XXS` 221.3 tok/s decode and 5,396 tok/s prefill on a 24.1K-token prompt; Saluki-27B `IQ2-mix` 162.9 tok/s and 1,349 tok/s on 19.8K.
 - **Long context in 16 GB VRAM:** up to **256K filled context** with DSpark speculative decoding on Inkling-2-Mini (107.5 tok/s live at 261K tokens); 128K on Saluki-27B.
-- **Image input with zero extra VRAM:** RDNA4 WMMA vision encodes an image in 29-76 ms.
+- **Image input with zero extra VRAM (Windows):** RDNA4 WMMA vision encodes an image in 29-76 ms.
 - **Drop-in server:** `ie-serve` speaks the OpenAI API (`/v1/chat/completions`, streaming, tool calls) and works with Open WebUI, OpenCode, OMP, Cline and the OpenAI SDKs.
 - **Windows-native:** builds with user-space ROCm wheels on the normal Adrenalin driver. Linux ROCm works too.
 - **315 custom `gfx1201` kernels** (218 Inkling-2-Mini, 81 Saluki-27B, 16 vision) on top of Han Wang's [`hanw/amd.c`](https://github.com/hanw/amd.c) ([credit and license note](#credit-and-license)).
@@ -34,10 +34,11 @@ Unedited 1x recording of Inkling-2-Mini on one RX 9070 XT, rendering a live 3D R
 ## Quick start (Windows & Linux)
 
 ### Windows (No System ROCm Install)
-Needs Git Bash, MinGW `gcc`/`g++`, Python 3.12, and user-space ROCm wheels in `.rocm-venv`:
+Needs Git Bash, MinGW `gcc`/`g++`, Python 3.12, and user-space ROCm wheels in a venv named `.rocm-venv` at the repo root (`python -m venv .rocm-venv`, then install with that venv's `pip`):
 ```bash
 pip install rocm-sdk-core rocm-sdk-libraries rocm-sdk-device-gfx1201
 ```
+On a PC with an integrated GPU, `scripts/env-rocm.ps1` looks for the gfx1201 device; set `IE_HIP_DEVICE=N` to pick the GPU by hand.
 
 ```bash
 # 1. Build host engine + all 315 custom gfx1201 kernels (0 Inkling-2/vision spills)
@@ -63,14 +64,14 @@ powershell -File serve-inkling2.ps1 -Ctx 262144  # Inkling-2-Mini (256K q4rot gl
 powershell -File serve-saluki.ps1                # Saluki-27B (128K q8 KV + MTP7)
 ```
 
-### Linux (ROCm + Clang 22+)
+### Linux (ROCm + AMD clang 22 or newer)
 ```bash
-cd engine && make
+cd engine && make                # GPU_CC=/path/to/clang if the AMD clang is not called clang
 ./build/ie-serve ../models/MODEL.gguf \
   --backend gpu --hsaco build/ie_kernels.hsaco --port 8090
 ```
 
-Model weights are not included. For Inkling-2-Mini, put [`Inkling-2-Mini-Uncensored-AD-IQ3_XXS.gguf`](https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF) (or the [plain one](https://huggingface.co/AtomicChat/Inkling-2-Mini-GGUF)) in `models/` and pass it with `-Model`. llama.cpp-converted and this repo's GGUF layouts both load ([details](engine/SERVE.md#inkling-2-mini-gguf-layouts)). Long-context and vision options are in the [technical notes](docs/technical-notes.md).
+Model weights are not included. For Inkling-2-Mini, put [`Inkling-2-Mini-Uncensored-AD-IQ3_XXS.gguf`](https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF) (or the [plain one](https://huggingface.co/AtomicChat/Inkling-2-Mini-GGUF)) in `models/` and pass it with `-Model`, or save it as `models/Inkling-2-Mini-Uncensored-IQ3_XXS.gguf`, the name `serve-inkling2.ps1` and step 2 above look for. llama.cpp-converted and this repo's GGUF layouts both load ([details](engine/SERVE.md#inkling-2-mini-gguf-layouts)). Long-context and vision options are in the [technical notes](docs/technical-notes.md).
 
 ## <img src="docs/icons/gauge.svg" width="20" height="20" align="absmiddle" alt=""/> RX 9070 XT benchmarks
 
