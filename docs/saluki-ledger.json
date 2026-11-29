@@ -1,0 +1,50 @@
+{
+  "title": "Saluki-27B (Qwen3.8 IQ2-mix · 128K ctx · q8 KV · MTP7 · Vision)",
+  "subtitle": "64 zero-spill gfx1201 kernels · mask 0x67e8de841ffffffff · 11 ABBA rounds · 7/7 exact parity",
+  "footer": [
+    "RX 9070 XT (16 GB, WDDM) · R0 = our first amd-infer impl · 7/7 exact SHA",
+    "Now = main on 2026-11-30, documentation-text prompts of the same lengths · decode and KV rows: R0 and R11"
+  ],
+  "panels": [
+    {
+      "title": "THROUGHPUT (higher is better · ABBA verified)",
+      "icon": "bolt",
+      "accent": "#ffaa00",
+      "blocks": [
+        {"title": "4.3K Cold Prefill (OpenCode agent)", "badge": "+101.7% prefill", "badge_color": "#00d4ff", "grad": "g_cyan",
+         "bars": [{"label": "R0", "value": 707, "text": "707 tok/s (6.10 s)"}, {"label": "R11", "value": 1177, "text": "1,177 tok/s (3.67 s)"},
+                  {"label": "Now", "value": 1426, "text": "1,426 tok/s (3.11 s)"}]},
+        {"title": "23.3K Cold Prefill (OMP 18K agent)", "badge": "+102.2% prefill", "badge_color": "#00d4ff", "grad": "g_cyan",
+         "bars": [{"label": "R0", "value": 685, "text": "685 tok/s (33.4 s)"}, {"label": "R11", "value": 1242, "text": "1,242 tok/s (18.8 s)"},
+                  {"label": "Now", "value": 1385, "text": "1,385 tok/s (16.6 s)"}]},
+        {"title": "Sustained Agent Decode (7-req average)", "badge": "+15.3% sustained", "badge_color": "#00e599", "grad": "g_emerald",
+         "bars": [{"label": "R0", "value": 98.7, "text": "98.7 tok/s"}, {"label": "R11", "value": 113.8, "text": "113.8 tok/s"}]},
+        {"title": "Peak Tool Decode (23K @ mtp 5.79)", "badge": "+16.8% peak", "badge_color": "#ff6b35", "grad": "g_orange",
+         "bars": [{"label": "R0", "value": 143.7, "text": "143.7 tok/s"}, {"label": "R11", "value": 167.9, "text": "167.9 tok/s"}]},
+        {"title": "Runtime Rank-32 LoRA Decode", "badge": "~1.9x faster", "badge_color": "#ffaa00", "grad": "g_amber",
+         "bars": [{"label": "Prev", "value": 51.5, "text": "46-57 tok/s"}, {"label": "Wave32", "value": 97.5, "text": "87-108 tok/s"}]}
+      ]
+    },
+    {
+      "title": "TTFT, DISK RESTART & 128K MEMORY (lower is better)",
+      "icon": "clock",
+      "accent": "#ff3b30",
+      "blocks": [
+        {"title": "4.3K Cold Prompt TTFT", "badge": "-49.0% TTFT", "badge_color": "#00d4ff", "grad": "g_cyan",
+         "bars": [{"label": "R0", "value": 6.10, "text": "6.10 s"}, {"label": "R11", "value": 3.67, "text": "3.67 s"},
+                  {"label": "Now", "value": 3.11, "text": "3.11 s"}]},
+        {"title": "23.3K Cold Prompt TTFT", "badge": "-50.2% (-16.8 s)", "badge_color": "#00d4ff", "grad": "g_cyan",
+         "bars": [{"label": "R0", "value": 33.4, "text": "33.4 s"}, {"label": "R11", "value": 18.8, "text": "18.8 s"},
+                  {"label": "Now", "value": 16.6, "text": "16.6 s"}]},
+        {"title": "Warm 23K Multi-Turn TTFT (23.1K cached)", "badge": "-65.5% warm TTFT", "badge_color": "#00e599", "grad": "g_emerald",
+         "bars": [{"label": "R0", "value": 377, "text": "377 ms"}, {"label": "R11", "value": 258, "text": "258-286 ms"},
+                  {"label": "Now", "value": 130, "text": "130 ms (64 new tokens)"}]},
+        {"title": "Disk-Cache Restart TTFT (26.7K prompt)", "badge": "64x faster", "badge_color": "#ff3b30", "grad": "g_crimson",
+         "bars": [{"label": "Cold", "value": 22.9, "text": "22.90 s cold"}, {"label": "Disk", "value": 0.61, "text": "0.61 s disk"},
+                  {"label": "Now", "value": 0.356, "text": "0.36 s disk (19.3 s cold)"}]},
+        {"title": "128K Context KV Cache Size (fits 16 GB)", "badge": "-60% KV VRAM", "badge_color": "#ffaa00", "grad": "g_amber",
+         "bars": [{"label": "FP16", "value": 12.10, "text": "12.10 GB KV"}, {"label": "Q8", "value": 4.85, "text": "4.85 GB KV · 0 ViT VRAM"}]}
+      ]
+    }
+  ]
+}
