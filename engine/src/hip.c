@@ -1540,6 +1540,12 @@ static inline size_t kv_layer_rowb(const gpu_backend *b, uint32_t kvi) {
 }
 static void kv_ensure(gpu_backend *b, u32 need);
 static void ds_kv_ensure(gpu_backend *b, u32 need);
+/* IE_KV_TRACE (crash hunting): 1 logs the KV arrays' address ranges at load; 2 also every change of their mapped size */
+static int kv_trace_on(void) {
+  static int v = -1;
+  if (v < 0) { const char *e = getenv("IE_KV_TRACE"); v = e ? atoi(e) : 0; }
+  return v;
+}
 
 /* Diagnostic MoE expert routing & LRU cache simulator (IE_ROUTE_STATS=1, off by default). */
 enum { RS_NCAP = 5, RS_MAXL = 64, RS_MAXE = 256 };
@@ -3838,6 +3844,12 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     }
     b->kv_cap = 0;
     kv_ensure(b, 1u);
+    if (kv_trace_on())
+      for (uint32_t i = 0; i < na; i++) {
+        const int vm = b->kv_grow == 1 && g->kv_len[i] == g->n_ctx;
+        fprintf(stderr, "kvtrace: main L%u K %p V %p %s %zu B (kv_len %u)\n", i, b->kcl[i], b->vcl[i], vm ? "vm" : "slab",
+                vm ? b->kv_va : (size_t)g->kv_len[i] * kv_layer_rowb(b, i) + 4u, g->kv_len[i]);
+      }
   } else {
     HIP(H.Malloc((void **)&b->kc, kv));
     HIP(H.Malloc((void **)&b->vc, kv));
@@ -4003,6 +4015,11 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       if (!b->ds.kv_h) ie_die("out of memory");
       ds_kv_ensure(b, 1u); /* the first step now, with the GPU idle */
     }
+    if (kv_trace_on())
+      for (u32 il = 0; il < d->n_layer; il++)
+        fprintf(stderr, "kvtrace: ds L%u K %p V %p %s %zu B (cap %u, win %u)\n", il, (void *)b->ds.kc[il], (void *)b->ds.vc[il],
+                b->ds.kv_vm[il] ? "vm" : "malloc", b->ds.kv_vm[il] ? b->ds.kv_va : (size_t)b->ds.kv_cap[il] * kvd * 2u,
+                b->ds.kv_cap[il], b->ds.kv_win[il]);
     const u32 rn = g->n_ctx + 32u, h2 = d->hd / 2u;
     if (req_ds_rope_otf && b->k[K_INK_DS_ROPE_FILL_R14]) {
       double *hinv = ie_alloc((size_t)h2 * sizeof(double));
@@ -5639,6 +5656,7 @@ static void kv_ensure(gpu_backend *b, u32 need) {
       }
       HIP(H.MemSetAccess(base + b->kv_mapped, bytes - b->kv_mapped, &acc, 1));
     }
+    if (kv_trace_on() >= 2) fprintf(stderr, "kvtrace: main map %zu -> %zu B (need %u)\n", b->kv_mapped, bytes, need);
     b->kv_mapped = bytes;
   }
   /* positions the mapped chunks cover with the slack behind them */
@@ -5646,13 +5664,16 @@ static void kv_ensure(gpu_backend *b, u32 need) {
   b->kv_cap = rows > kv_slack ? (u32)(rows - kv_slack < g->n_ctx ? rows - kv_slack : g->n_ctx) : 0u;
 }
 
-/* IE_DS_KV_GROW: back positions 0 .. need - 1 of the drafter's global layers with physical memory, a step of kv_step
- * positions at a time, in whole chunks. Nothing is copied: the arrays keep their addresses. */
+/* IE_DS_KV_GROW: back positions 0 .. need - 1 of the drafter's global layers with physical memory, and KV_SLACK rows
+ * more, a step of kv_step positions at a time, in whole chunks. Nothing is copied: the arrays keep their addresses.
+ * The slack is what the main KV cache has: without it a chunk was mapped in the same step a kernel first wrote to it
+ * (need = pos + T), and on long answers continued from the cache that write could fault as "Page not present" just
+ * past the old end. With it, every chunk is mapped at least KV_SLACK positions before its first use. */
 static void ds_kv_ensure(gpu_backend *b, u32 need) {
-  if (!b->ds.kv_grow || need <= b->ds.kv_rows) return;
   const u32 full_cap = b->g->n_ctx + 16u;
+  if (!b->ds.kv_grow || need + KV_SLACK <= b->ds.kv_rows || b->ds.kv_rows >= full_cap) return;
   if (need > full_cap) ie_die("dspark KV cache: %u positions needed, the cap is %u", need, full_cap);
-  uint64_t want = ((uint64_t)need + b->ds.kv_step - 1u) / b->ds.kv_step * b->ds.kv_step;
+  uint64_t want = ((uint64_t)need + KV_SLACK + b->ds.kv_step - 1u) / b->ds.kv_step * b->ds.kv_step;
   if (want > full_cap) want = full_cap;
   size_t bytes = ((size_t)want * b->ds.kv_rowb + b->ds.kv_chunk - 1) / b->ds.kv_chunk * b->ds.kv_chunk;
   if (bytes > b->ds.kv_va) bytes = b->ds.kv_va;
@@ -5669,6 +5690,7 @@ static void ds_kv_ensure(gpu_backend *b, u32 need) {
       }
       HIP(H.MemSetAccess(base + b->ds.kv_mapped, bytes - b->ds.kv_mapped, &acc, 1));
     }
+    if (kv_trace_on() >= 2) fprintf(stderr, "kvtrace: ds map %zu -> %zu B (need %u, %zu rows)\n", b->ds.kv_mapped, bytes, need, bytes / b->ds.kv_rowb);
     b->ds.kv_mapped = bytes;
     if (getenv("IE_VRAM_TRACE") && getenv("IE_VRAM_TRACE")[0] == '1') fprintf(stderr, "gpu: dspark KV cache mapped to %zu positions (%.1f MB per array)\n",
                            bytes / b->ds.kv_rowb, bytes / 1e6);
@@ -5710,6 +5732,7 @@ static size_t kv_shrink(gpu_backend *b, u32 keep) {
       freed += b->kv_chunk;
     }
   }
+  if (kv_trace_on() >= 2) fprintf(stderr, "kvtrace: main unmap %zu -> %zu B (keep %u)\n", b->kv_mapped, bytes, keep);
   b->kv_mapped = bytes;
   const size_t rows = bytes > kv_pad ? (bytes - kv_pad) / b->kv_glob_rowb : 0u;
   b->kv_cap = rows > kv_slack ? (u32)(rows - kv_slack < g->n_ctx ? rows - kv_slack : g->n_ctx) : 0u;
@@ -5737,6 +5760,7 @@ static size_t ds_kv_shrink(gpu_backend *b, u32 keep) {
       freed += b->ds.kv_chunk;
     }
   }
+  if (kv_trace_on() >= 2) fprintf(stderr, "kvtrace: ds unmap %zu -> %zu B (keep %u)\n", b->ds.kv_mapped, bytes, keep);
   b->ds.kv_mapped = bytes;
   const size_t rows = bytes / b->ds.kv_rowb;
   b->ds.kv_rows = rows < full_cap ? (u32)rows : full_cap;
