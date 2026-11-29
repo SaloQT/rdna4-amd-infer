@@ -5671,8 +5671,9 @@ static void kv_ensure(gpu_backend *b, u32 need) {
  * past the old end. With it, every chunk is mapped at least KV_SLACK positions before its first use. */
 static void ds_kv_ensure(gpu_backend *b, u32 need) {
   const u32 full_cap = b->g->n_ctx + 16u;
-  if (!b->ds.kv_grow || need + KV_SLACK <= b->ds.kv_rows || b->ds.kv_rows >= full_cap) return;
+  if (!b->ds.kv_grow) return;
   if (need > full_cap) ie_die("dspark KV cache: %u positions needed, the cap is %u", need, full_cap);
+  if (need + KV_SLACK <= b->ds.kv_rows || b->ds.kv_rows >= full_cap) return;
   uint64_t want = ((uint64_t)need + KV_SLACK + b->ds.kv_step - 1u) / b->ds.kv_step * b->ds.kv_step;
   if (want > full_cap) want = full_cap;
   size_t bytes = ((size_t)want * b->ds.kv_rowb + b->ds.kv_chunk - 1) / b->ds.kv_chunk * b->ds.kv_chunk;
