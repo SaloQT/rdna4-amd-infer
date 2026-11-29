@@ -170,7 +170,7 @@ test: all $(B)/laws_test $(B)/kernel_test $(B)/ext_test $(B)/vocab_shortlist_tes
 	./$(B)/laws_test
 	@echo "== kernel_test (CPU GEMV vs plain dot products, repack vs GGUF)"
 	./$(B)/kernel_test
-	@echo "== ext_test (Q5_K, IQ4_XS: core/ie_ext.h, tested, not proved)"
+	@echo "== ext_test (Q5_K, IQ4_XS: core/ie_ext.h, tested, not proved; Q2_0 raw blocks)"
 	./$(B)/ext_test
 	@echo "== vocab_shortlist_test (IE_DRAFT_VOCAB=64k loader)"
 	./$(B)/vocab_shortlist_test

@@ -63,10 +63,15 @@ typedef unsigned long long ie_rq_u64;
 #define IE_RQ_IQ1_S 19u
 #define IE_RQ_IQ2_S 22u
 #define IE_RQ_IQ1_M 29u
+/* Q2_0 is ggml type 42, past the 32-bit type masks of the raw kernels (1u << type), so the engine tags it with the
+ * free value 31 instead (mat.sub; model.c maps the file type). common.h defines the same macro for the host code
+ * that does not include this file. A Q2_0 "block" here is four ggml blocks of 64 weights: 4 x 18 = 72 bytes. */
+#define IE_RQ_Q2_0 31u
 
 /* Bytes of one 256-weight block, 0 if not handled. */
 static inline ie_rq_u32 ie_rq_bs(ie_rq_u32 type) {
   switch (type) {
+    case IE_RQ_Q2_0: return 72u;
     case IE_RQ_Q2_K: return 84u;
     case IE_RQ_IQ2_XXS: return 66u;
     case IE_RQ_IQ2_XS: return 74u;
@@ -1520,6 +1525,29 @@ static inline float ie_rq_sub_iq1m(IE_RQP *row, ie_rq_u32 po, IE_RQP *xq, ie_rq_
 #endif
 }
 
+/* The 2-bit codes of one Q2_0 byte (4 adjacent weights, the low bits first) as 4 bytes 0..3, in the order of the
+ * 4 int8 activations of one Q8 word. ORs, not a multiply: a multiply would carry between the copies. */
+static inline ie_rq_u32 ie_rq_q2_0_codes(ie_rq_u32 c) { return (c | (c << 6u) | (c << 12u) | (c << 18u)) & 0x03030303u; }
+
+static inline float ie_rq_sub_q2_0(IE_RQP *row, ie_rq_u32 po, IE_RQP *xq, ie_rq_u32 nb, ie_rq_u32 b) {
+#pragma clang fp contract(off)
+  /* Four ggml blocks per 256 weights, each f16 d then qs[16]: weight j of a block is bits 2 (j % 4) of qs[j / 4],
+   * value (code - 1) d (codes 0..3 = -1, 0, +1, +2). Sub-block s is half h = s & 1 of block s >> 1: its 32 codes
+   * are the 8 bytes qs[8h .. 8h + 8), and byte i holds the weights of activation word i. The integer dot is
+   * sum (c - 1) x = sum c x - asum, exact; the float order is ggml_vec_dot_q2_0_q8_0's d0 * (d1 * isum). */
+  IE_RQF *da = (IE_RQF *)(xq + 32u * nb);
+  IE_RQU *as = (IE_RQU *)(xq + 36u * nb);
+  const ie_rq_u32 s = b & 7u;
+  IE_RQP *pd = row + (po + 18u * (s >> 1u));
+  IE_RQP *x = xq + 32u * b;
+  const float d = ie_rq_h2f(ie_rq_a16(pd, 0u));
+  const ie_rq_u32 q0 = ie_rq_a32(pd, 2u + 8u * (s & 1u)), q1 = ie_rq_a32(pd, 6u + 8u * (s & 1u));
+  ie_rq_u32 idot = 0u;
+  for (ie_rq_u32 w = 0; w < 4u; w++) idot = ie_dot4_us(idot, ie_rq_q2_0_codes(ie_byte(q0, w)), ie_rq_xw(x, w));
+  for (ie_rq_u32 w = 0; w < 4u; w++) idot = ie_dot4_us(idot, ie_rq_q2_0_codes(ie_byte(q1, w)), ie_rq_xw(x, 4u + w));
+  return d * (da[b] * (float)((int)idot - (int)as[b]));
+}
+
 /* The contribution of one raw 256-weight block p to the dot product of its
  * row against the Q8 activations xq: 8 sub-blocks (16- or 8-weight groups
  * where the format scales finer), ascending. */
@@ -1536,6 +1564,7 @@ static inline float ie_rq_dot_sub(ie_rq_u32 type, IE_RQP *p, IE_RQP *xq, ie_rq_u
     case IE_RQ_IQ3_S: acc += ie_rq_sub_iq3s(p, 0u, xq, nb, b); break;
     case IE_RQ_IQ1_S: acc += ie_rq_sub_iq1s(p, 0u, xq, nb, b); break;
     case IE_RQ_IQ1_M: acc += ie_rq_sub_iq1m(p, 0u, xq, nb, b); break;
+    case IE_RQ_Q2_0: acc += ie_rq_sub_q2_0(p, 0u, xq, nb, b); break;
     default: return 0.0f;
   }
   return acc;
@@ -1553,6 +1582,7 @@ static inline float ie_rq_dot_row(ie_rq_u32 type, IE_RQP *row, IE_RQP *xq, ie_rq
     case IE_RQ_IQ3_S: return ie_rq_sub_iq3s(row, (b >> 3u) * 110u, xq, nb, b);
     case IE_RQ_IQ1_S: return ie_rq_sub_iq1s(row, (b >> 3u) * 50u, xq, nb, b);
     case IE_RQ_IQ1_M: return ie_rq_sub_iq1m(row, (b >> 3u) * 56u, xq, nb, b);
+    case IE_RQ_Q2_0: return ie_rq_sub_q2_0(row, (b >> 3u) * 72u, xq, nb, b);
     default: return 0.0f;
   }
 }
@@ -1899,6 +1929,14 @@ static void ie_rq_dequant(ie_rq_u32 type, const ie_rq_u8 *p, float *y) {
             y[32u * s + 8u * l + 4u + j] = dw * (float)ie_byte(g2, j) * (((sm >> (j + 4u)) & 1u) != 0u ? -1.0f : 1.0f);
           }
         }
+      }
+      break;
+    }
+    case IE_RQ_Q2_0: { /* four ggml blocks of 64 (dequantize_row_q2_0) */
+      for (ie_rq_u32 k = 0; k < 4u; k++) {
+        const float d = ie_rq_h2f(ie_rq_hb16(p, 18u * k));
+        for (ie_rq_u32 j = 0; j < 64u; j++)
+          y[64u * k + j] = (float)((int)((ie_rq_hb(p, 18u * k + 2u + j / 4u) >> (2u * (j % 4u))) & 3u) - 1) * d;
       }
       break;
     }

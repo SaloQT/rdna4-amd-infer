@@ -23,6 +23,9 @@ uint64_t ie_rawq_bytes(const mat *w) {
 }
 /* Bytes of one 256-weight block of a ggml type (0 if not a MAT_RAWQ kind). */
 uint32_t ie_rawq_bs(uint32_t type) { return ie_rq_bs(type); }
+/* The MAT_RAWQ tag of a GGUF tensor type: the type itself, except Q2_0 (42), which is stored as IE_RQ_Q2_0 (31) to
+ * fit the 32-bit type masks. A file type of 31 is no raw type, so it does not alias Q2_0. */
+static uint32_t rq_tag(uint32_t ttype) { return ttype == GGML_Q2_0 ? IE_RQ_Q2_0 : ttype == IE_RQ_Q2_0 ? 0u : ttype; }
 
 /* ---------------------------------------------------------------- loading */
 
@@ -81,7 +84,7 @@ static void dequant_iq_block(uint32_t type, const uint8_t *blk, float *y) {
   }
 }
 
-/* Dequantize n elements of tensor data (F32 / F16 / BF16 / Q8_0 / Q4_0 / Q4_K / Q5_K / Q6_K / IQ4_XS / IQ3_S) to float. */
+/* Dequantize n elements of tensor data (F32 / F16 / BF16 / Q8_0 / Q4_0 / Q2_0 / Q4_K / Q5_K / Q6_K / IQ4_XS / IQ3_S) to float. */
 static void dequant_raw(uint32_t type, const uint8_t *p, const char *name, uint64_t first, uint64_t n, float *out) {
   switch (type) {
     case GGML_F32: memcpy(out, p + first * 4, n * 4); break;
@@ -127,6 +130,16 @@ static void dequant_raw(uint32_t type, const uint8_t *p, const char *name, uint6
         memcpy(&h, blk, 2);
         uint32_t j = (uint32_t)(e % 32), q = j < 16 ? (blk[2 + j] & 15u) : (blk[2 + j - 16] >> 4);
         out[i] = ie_f16_to_f32(h) * (float)(int)(int8_t)ie_kv_byte(q);
+      }
+      break;
+    case GGML_Q2_0: /* blocks of 64: f16 d, qs[16]; weight j is bits 2 (j % 4) of qs[j / 4], (code - 1) d */
+      for (uint64_t i = 0; i < n; i++) {
+        uint64_t e = first + i;
+        const uint8_t *blk = p + e / 64 * 18;
+        uint16_t h;
+        memcpy(&h, blk, 2);
+        const uint32_t j = (uint32_t)(e % 64), q = (blk[2 + j / 4] >> (2 * (j % 4))) & 3u;
+        out[i] = (float)((int)q - 1) * ie_f16_to_f32(h);
       }
       break;
     case GGML_Q6_K: {
@@ -493,6 +506,7 @@ static void load_mat_src(mat *w, uint32_t ttype, const uint8_t *data, const char
   w->rows = rows;
   w->cols = cols;
   const int kq = cols % 256 == 0 && ie_q4k_sizes_ok(rows, cols / 32) && emb != 1;
+  const uint32_t rqt = rq_tag(ttype); /* the MAT_RAWQ tag (mat.sub) of a raw type */
   if (ttype == GGML_Q4_0 && ie_sizes_ok(rows, cols / 32) && !q4_as_q8) {
     w->kind = MAT_Q4;
     w->nb = cols / 32;
@@ -550,22 +564,24 @@ static void load_mat_src(mat *w, uint32_t ttype, const uint8_t *data, const char
     w->nb = cols / 32;
     repack_iq4xs(w, data);
     *bytes += (uint64_t)rows * w->nb * 17;
-  } else if (ie_rq_bs(ttype) != 0u && kq && emb != 1 && !(ttype == GGML_IQ3_S && getenv("IE_IQ3S_Q8"))) {
+  } else if (ie_rq_bs(rqt) != 0u && kq && emb != 1 && !(ttype == GGML_IQ3_S && getenv("IE_IQ3S_Q8"))) {
     /* IE_IQ3S_Q8=1: keep the old load-time expansion of IQ3_S to Q8_0, so the
      * native dot can be A/B'd against the path it replaced without a rebuild. */
-    /* Q2_K and the IQ2/IQ1/IQ3_XXS blocks: kept raw (MAT_RAWQ), the kernels
-     * read the GGUF blocks directly (kernels/ie_iqraw.inc) */
-    const uint64_t n = (uint64_t)rows * (cols / 256u) * ie_rq_bs(ttype);
+    /* Q2_K, Q2_0 and the IQ2/IQ1/IQ3_XXS blocks: kept raw (MAT_RAWQ), the kernels
+     * read the GGUF blocks directly (kernels/ie_iqraw.inc). Q2_0 rows are whole
+     * 64-weight blocks, so with cols % 256 == 0 the GGUF bytes are the 72-byte
+     * super-block rows as they stand. */
+    const uint64_t n = (uint64_t)rows * (cols / 256u) * ie_rq_bs(rqt);
     if (n > 0xFFFFFFFFull) ie_die("%s: raw block array too large (%llu bytes)", name, (unsigned long long)n);
     w->kind = MAT_RAWQ;
-    w->sub = ttype;
+    w->sub = rqt;
     w->nb = cols / 32;
     w->qs = ie_alloc((size_t)n);
     memcpy(w->qs, data, (size_t)n);
     *bytes += n;
-  } else if (ie_rq_bs(ttype) != 0u && q8_ok && ie_q8_sizes_ok(rows, cols / 32)) {
-    /* the same blocks where the raw path does not apply (an embedding):
-     * dequantize and requantize to Q8_0 */
+  } else if (ie_rq_bs(rqt) != 0u && q8_ok && ie_q8_sizes_ok(rows, cols / 32)) {
+    /* the same blocks where the raw path does not apply (an embedding, or a
+     * Q2_0 width that is not a multiple of 256): dequantize and requantize to Q8_0 */
     w->kind = MAT_Q8;
     w->nb = cols / 32;
     float *row = ie_alloc((size_t)cols * 4);
@@ -2357,7 +2373,7 @@ void model_make_draft_head(model *m, gguf_file *g) {
    * copy, zero requantization loss, full _tr/_tr4/_tr8/t16 speed), q2_k (MAT_RAWQ GGML_Q2_K), q4_0 (MAT_Q4), or q8_0 (MAT_Q8).
    * IE_DRAFT_VOCAB: default 64k corpus-ranked manifest when present for 248k Qwen vocab (else 65536 shortlist); 0 = full vocab. */
   const char *qt = getenv("IE_DRAFT_QTYPE");
-  const uint32_t src_rbs = (m->dim % 256u == 0u) ? ie_rq_bs(t->type) : 0u;
+  const uint32_t src_rbs = (m->dim % 256u == 0u) ? ie_rq_bs(rq_tag(t->type)) : 0u;
   int want_q = src_rbs ? 1 : (m->dim % 256u == 0u ? 2 : 4); /* 1: exact raw MAT_RAWQ, 2: Q2_K, 4: Q4_0, 8: Q8_0 */
   if (qt && (!strcmp(qt, "q2_k") || !strcmp(qt, "Q2_K") || !strcmp(qt, "q2"))) want_q = 2;
   else if (qt && (!strcmp(qt, "q4_0") || !strcmp(qt, "Q4_0") || !strcmp(qt, "q4"))) want_q = 4;
@@ -2404,7 +2420,7 @@ void model_make_draft_head(model *m, gguf_file *g) {
   }
   if (want_q == 1) {
     const size_t rb = (size_t)(m->dim / 256u) * src_rbs, tot = (size_t)w->rows * rb;
-    w->kind = MAT_RAWQ, w->sub = t->type;
+    w->kind = MAT_RAWQ, w->sub = rq_tag(t->type);
     w->qs = ie_alloc(tot);
     uint8_t *dst = (uint8_t *)w->qs;
     const uint8_t *src = (const uint8_t *)t->data;

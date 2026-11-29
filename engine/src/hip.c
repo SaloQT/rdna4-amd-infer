@@ -4989,6 +4989,7 @@ static int raw_kernel(u32 type) {
     case GGML_IQ2_S: return K_GEMV_RAW_IQ2S;
     case GGML_IQ1_M: return K_GEMV_RAW_IQ1M;
     case GGML_IQ3_S: return K_GEMV_RAW_IQ3S;
+    case IE_RQ_Q2_0: ie_die("Q2_0 weights have no GPU kernels yet: run with --backend cpu");
     default: ie_die("MAT_RAWQ: no GEMV kernel for ggml type %u", type);
   }
 }

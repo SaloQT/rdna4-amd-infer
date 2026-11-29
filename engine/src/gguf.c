@@ -122,6 +122,7 @@ uint64_t ggml_nbytes(uint32_t type, uint64_t n) {
     case GGML_IQ1_S: return n % 256 ? 0 : n / 256 * 50;
     case GGML_IQ2_S: return n % 256 ? 0 : n / 256 * 82;
     case GGML_IQ1_M: return n % 256 ? 0 : n / 256 * 56;
+    case GGML_Q2_0: return n % 64 ? 0 : n / 64 * 18;
     default: return 0;
   }
 }
@@ -146,6 +147,7 @@ const char *ggml_type_name(uint32_t type) {
     case GGML_IQ1_S: return "IQ1_S";
     case GGML_IQ2_S: return "IQ2_S";
     case GGML_IQ1_M: return "IQ1_M";
+    case GGML_Q2_0: return "Q2_0";
     default: return "?";
   }
 }

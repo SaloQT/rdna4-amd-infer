@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """slice_iqraw.py -- real raw IQ/K blocks out of a GGUF, for tests/iqraw.
 
-For each of the seven raw block types the engine reads through
-kernels/ie_iqraw.inc (Q2_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ2_S, IQ1_M)
-write N blocks sampled evenly over *all* blocks of that type in the file (so a
+For each raw block type the engine reads through kernels/ie_iqraw.inc (Q2_K,
+IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ1_S, IQ2_S, IQ1_M, Q2_0) write N blocks of
+256 weights sampled evenly over *all* blocks of that type in the file (so a
 sample spans many tensors and rows), plus one manifest line per type:
 
     <out>/iqraw_<type>.bin      N blocks, raw GGUF bytes, back to back
-    <out>/iqraw_manifest.txt    "type block_bytes n_blocks file # tensor@block ..."
+    <out>/iqraw_manifest.txt    "tag block_bytes n_blocks file # tensor@block ..."
+
+The tag is the engine's type tag (mat.sub): the GGUF type, except Q2_0 (GGUF
+type 42), which the engine tags 31 (IE_RQ_Q2_0). A Q2_0 "block" of 256
+weights is four 18-byte ggml blocks of 64, 72 bytes; Q2_0 tensors whose
+width is not a multiple of 256 are skipped (the engine requantizes those).
 
 Usage: python slice_iqraw.py [--model M.gguf] [--out DIR] [--n 8]
 
@@ -31,7 +36,10 @@ RAW_TYPES = {
     19: ("IQ1_S", 50),
     22: ("IQ2_S", 82),
     29: ("IQ1_M", 56),
+    42: ("Q2_0", 72),
 }
+# GGUF type -> the engine's tag, where they differ
+ENGINE_TAG = {42: 31}
 
 T_U8, T_I8, T_U16, T_I16, T_U32, T_I32, T_F32, T_BOOL = range(8)
 T_STR, T_ARR, T_U64, T_I64, T_F64 = 8, 9, 10, 11, 12
@@ -115,6 +123,9 @@ def sample(f, path, tensors, data, n_per_type):
             continue
         bs = RAW_TYPES[ttype][1]
         cols = dims[0]
+        if cols % 256 and ttype == 42:
+            print("skipping %s: Q2_0 with %d columns, not a multiple of 256" % (name, cols))
+            continue
         if cols % 256:
             raise SystemExit("%s: %s has %d columns, not a multiple of 256" % (path, name, cols))
         rows = 1
@@ -180,7 +191,7 @@ def main():
                 assert len(b) == bs, (ttype, len(b), bs)
                 o.write(b)
         src = ",".join("%s@%d" % (name, g) for name, g, _ in blocks)
-        lines.append("%d %d %d %s # %s" % (ttype, bs, len(blocks), fn, src))
+        lines.append("%d %d %d %s # %s" % (ENGINE_TAG.get(ttype, ttype), bs, len(blocks), fn, src))
         print("%-8s %2d B blocks: %d" % (RAW_TYPES[ttype][0], bs, len(blocks)))
 
     with open(os.path.join(args.out, "iqraw_manifest.txt"), "w") as o:
