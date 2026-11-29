@@ -13,7 +13,7 @@
 ## What you get
 
 - **Fast decode and prefill:** Inkling-2-Mini `IQ3_XXS` 221.3 tok/s decode and 5,396 tok/s prefill on a 24.1K-token prompt; Saluki-27B `IQ2-mix` 162.9 tok/s and 1,349 tok/s on 19.8K.
-- **4.5-6.7x faster than stock llama.cpp** on the same Inkling-2-Mini `IQ3_XXS` quant and the same GPU: 102 vs 23 tok/s plain decode, 221 vs 33 tok/s with DSpark, 5,396 vs 983 tok/s cold prefill ([comparison](#inkling-2-mini-vs-llamacpp-same-quant-same-gpu)).
+- **4.5-6.7x faster than stock llama.cpp** on Inkling-2-Mini `IQ3_XXS`: 102 vs 23 tok/s plain decode, 221 vs 33 tok/s with DSpark, 5,396 vs 983 tok/s cold prefill ([comparison](#inkling-2-mini-vs-llamacpp)).
 - **Long context in 16 GB VRAM:** up to **256K filled context** with DSpark speculative decoding on Inkling-2-Mini (107.5 tok/s live at 261K tokens); 128K on Saluki-27B.
 - **Image input with zero extra VRAM (Windows):** RDNA4 WMMA vision encodes an image in 29-76 ms.
 - **Drop-in server:** `ie-serve` speaks the OpenAI API (`/v1/chat/completions`, streaming, tool calls) and works with Open WebUI, OpenCode, OMP, Cline and the OpenAI SDKs.
@@ -131,9 +131,9 @@ The three `Matched` rows: `ie-serve` from `main` on 2026-11-30 (DSpark Q4_K, 5 d
 
 Full 256K table, vision encoder numbers and the kernel-level "why it is fast" write-up: [docs/technical-notes.md](docs/technical-notes.md).
 
-### Inkling-2-Mini vs llama.cpp (same quant, same GPU)
+### Inkling-2-Mini vs llama.cpp
 
-Stock [llama.cpp](https://github.com/ggml-org/llama.cpp) release `b12847` (the Windows Vulkan and ROCm zips, unmodified) serving the same 26B `IQ3_XXS` model on the same RX 9070 XT, driven by the same `omp -p "make a snake game in html"` client as the `Matched` rows above: three fresh sessions, a 24-26K-token agent prompt, low-effort thinking.
+Stock [llama.cpp](https://github.com/ggml-org/llama.cpp) release `b12847` (the Windows Vulkan and ROCm zips, unmodified), driven by the `omp -p "make a snake game in html"` client from the `Matched` rows above: three fresh sessions, a 24-26K-token agent prompt, low-effort thinking.
 
 | Setup | Plain decode | With DSpark | Cold prefill (24-26K prompt) |
 |---|---:|---:|---:|
