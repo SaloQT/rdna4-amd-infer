@@ -26,6 +26,11 @@
   h1{font-size:19px;margin:0;letter-spacing:.2px;font-weight:600;line-height:1.2}
   h1 .tag{display:block;font-size:10.5px;letter-spacing:1.4px;text-transform:uppercase;color:var(--dim);font-weight:500;margin-top:3px}
   .badges{display:flex;gap:8px;flex-wrap:wrap;margin-left:auto}
+  .zoom{display:flex;align-items:center;gap:3px;margin-left:10px}
+  .zoom button{background:var(--panel2);color:var(--dim);border:1px solid var(--line);border-radius:7px;
+               font:600 11px/1 inherit;padding:6px 8px;cursor:pointer;font-variant-numeric:tabular-nums}
+  .zoom button:hover{color:var(--fg);border-color:#3a3c42}
+  .zoom #z-reset{min-width:46px;color:var(--fg)}
   .badge{font-size:11px;padding:4px 10px;border-radius:999px;border:1px solid var(--line);color:var(--dim);background:var(--panel2);letter-spacing:.2px}
   .badge.on{color:var(--orange);border-color:rgba(242,101,34,.42);background:rgba(242,101,34,.08)}
   #b-vision.on{color:var(--cyan);border-color:rgba(0,194,222,.4);background:rgba(0,194,222,.07)}
@@ -83,6 +88,11 @@
       <span class="badge" id="b-dspark">DSpark</span>
       <span class="badge" id="b-vision">vision</span>
       <span class="badge" id="b-uptime">up 0s</span>
+    </div>
+    <div class="zoom" role="group" aria-label="Zoom">
+      <button type="button" id="z-out" title="Kleiner">A−</button>
+      <button type="button" id="z-reset" title="Zurück auf 100 %">100%</button>
+      <button type="button" id="z-in" title="Größer">A+</button>
     </div>
   </header>
 
@@ -159,7 +169,7 @@ const fmtInt = (x) => (x == null ? "–" : Math.round(x).toLocaleString("en-US")
 const fmtUp = (s) => { s = Math.round(s || 0); const h = Math.floor(s/3600), m = Math.floor(s%3600/60); return h ? h+"h "+m+"m" : m ? m+"m "+(s%60)+"s" : s+"s"; };
 
 function draw(cv, vals, color, maxEl) {
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = (window.devicePixelRatio || 1) * ZOOM;
   const w = cv.clientWidth, h = cv.clientHeight;
   if (!w || !h) return;
   cv.width = Math.round(w*dpr); cv.height = Math.round(h*dpr);
@@ -194,6 +204,42 @@ document.querySelectorAll(".tabs button[data-tab]").forEach(b => b.addEventListe
 }));
 
 let last = null;
+/* Zoom: CSS zoom on .wrap with the max-width divided by it, so the layout
+ * reflows like browser zoom (no horizontal scroll) and the canvases stay
+ * crisp because draw() multiplies the pixel ratio by ZOOM. Persisted in
+ * localStorage; ?zoom=130 selects a level directly. */
+const ZOOMS = [1, 1.15, 1.3, 1.5];
+let ZOOM = 1, zi = 0;
+function redraw() {
+  if (!last) return;
+  const reqs = last.recent || [];
+  draw($("c-dec"), reqs.map(r => r.tok_s || 0), "#f26522");
+  draw($("c-pre"), reqs.map(r => r.ttft_ms || 0), "#00c2de");
+}
+function applyZoom() {
+  ZOOM = ZOOMS[zi];
+  const wrap = document.querySelector(".wrap");
+  wrap.style.zoom = ZOOM;
+  wrap.style.maxWidth = (1180 / ZOOM) + "px";
+  $("z-reset").textContent = Math.round(ZOOM * 100) + "%";
+  try { localStorage.setItem("ie-dash-zoom", String(zi)); } catch (e) {}
+  requestAnimationFrame(redraw);
+}
+{ /* restore the saved level, or ?zoom=130 */
+  let saved = NaN;
+  try { saved = Number(localStorage.getItem("ie-dash-zoom")); } catch (e) {}
+  if (Number.isInteger(saved) && saved >= 0 && saved < ZOOMS.length) zi = saved;
+  const q = Number(new URLSearchParams(location.search).get("zoom"));
+  if (!Number.isNaN(q)) {
+    const k = ZOOMS.findIndex(v => Math.abs(v * 100 - q) < 0.5);
+    if (k >= 0) zi = k;
+  }
+  $("z-out").addEventListener("click", () => { if (zi > 0) { zi--; applyZoom(); } });
+  $("z-in").addEventListener("click", () => { if (zi < ZOOMS.length - 1) { zi++; applyZoom(); } });
+  $("z-reset").addEventListener("click", () => { zi = 0; applyZoom(); });
+  applyZoom();
+}
+
 async function tick() {
   let s;
   try {
@@ -285,12 +331,7 @@ async function tick() {
     : (lastR ? (fmtUp(lastR.t) + " ago · " + fmtInt(lastR.in) + "→" + fmtInt(lastR.out) + " tokens · " + fmt1(lastR.tok_s) + " tok/s · " + fmtInt(lastR.ttft_ms) + " ms TTFT") : "no request yet");
 }
 
-addEventListener("resize", () => {
-  if (!last) return;
-  const reqs = last.recent || [];
-  draw($("c-dec"), reqs.map(r => r.tok_s || 0), "#f26522");
-  draw($("c-pre"), reqs.map(r => r.ttft_ms || 0), "#00c2de");
-});
+addEventListener("resize", redraw);
 tick();
 setInterval(tick, 1000);
 </script>
