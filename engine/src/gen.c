@@ -124,7 +124,12 @@ static void commit_output_token(sampler *sp, uint32_t token) {
   if (sp->reasoning_end_plus_one) {
     if (token == sp->reasoning_end_plus_one - 1u) {
       sp->reasoning_limited = !sp->reasoning_left;
-      sp->reasoning_end_plus_one = 0;
+      if (sp->reasoning_next_plus_one) { /* Inkling: <|end_message|> then <|content_text|> */
+        sp->reasoning_end_plus_one = sp->reasoning_next_plus_one;
+        sp->reasoning_next_plus_one = 0;
+      } else {
+        sp->reasoning_end_plus_one = 0;
+      }
     } else if (sp->reasoning_left) sp->reasoning_left--;
   }
   dry_commit(sp, &token, 1);
@@ -5607,8 +5612,17 @@ void gen_run(gen_ctx *c, const uint32_t *prompt, uint32_t n_prompt, const gen_pa
   sp->dry_pause_close_plus_one = p->dry_pause_close_plus_one && p->dry_pause_close_plus_one - 1u < V
                                      ? p->dry_pause_close_plus_one : 0u;
   sp->dry_pause_after_reset = p->dry_pause_after_reset && sp->dry_reset >= 0;
-  sp->reasoning_end_plus_one = p->reasoning_budget && p->dry_reset >= 0 && p->dry_reset < V
-                                  ? (uint32_t)p->dry_reset + 1u : 0u;
+  sp->reasoning_next_plus_one = 0;
+  if (p->reasoning_budget && p->ink_end_message_id && p->ink_content_text_id && p->ink_end_message_id < V &&
+      p->ink_content_text_id < V) {
+    /* Inkling-2: close the thinking block with <|end_message|>, then open the
+     * text block with <|content_text|> (the parser needs both). */
+    sp->reasoning_end_plus_one = p->ink_end_message_id + 1u;
+    sp->reasoning_next_plus_one = p->ink_content_text_id + 1u;
+  } else {
+    sp->reasoning_end_plus_one =
+        p->reasoning_budget && p->dry_reset >= 0 && p->dry_reset < V ? (uint32_t)p->dry_reset + 1u : 0u;
+  }
   sp->reasoning_left = p->reasoning_budget;
   sp->reasoning_limited = 0;
   dry_begin(sp);

@@ -43,6 +43,7 @@ typedef struct {
   uint32_t dry_hits;               /* candidates penalized in this request */
   uint32_t vocab;                  /* upper bound on valid candidate ids (0: 0xFFFFFFFFu sentinel only) */
   uint32_t reasoning_end_plus_one, reasoning_left; /* active only while a budgeted reasoning block is open */
+  uint32_t reasoning_next_plus_one; /* Inkling: the token forced right after the end token (0: none) */
   int reasoning_limited;
 } sampler;
 
@@ -129,6 +130,9 @@ typedef struct {
   uint32_t dry_pause_open_plus_one, dry_pause_close_plus_one; /* pause DRY inside [open, close] (0: off) */
   int dry_pause_after_reset; /* ignore open/close until dry_reset has been seen */
   uint32_t reasoning_budget; /* 0: no cap on the reasoning block */
+  /* Inkling: a budget closes the thinking block by forcing <|end_message|>
+   * and then <|content_text|> (0: not Inkling; the Qwen path uses dry_reset). */
+  uint32_t ink_end_message_id, ink_content_text_id;
   uint32_t chunk;   /* prompt chunk (GPU) */
   int cache;        /* use and update the prompt cache (needs backend.snap) */
   /* where the messages are in the prompt (token positions; 0: unknown): sys_end, the end of the first (system) message
