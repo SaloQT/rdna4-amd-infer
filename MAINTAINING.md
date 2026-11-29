@@ -28,6 +28,8 @@ The issue forms set `bug` or `enhancement` on new issues.
 - Branch off `main`, one commit per change that passed its check, squash merge. Titles read `type(scope): subject (#N)` (`fix(dspark): ...`, `feat(scripts): ...`, `docs`, `chore`).
 - Before merging: `git fetch`, confirm `origin/main` is an ancestor of the branch, and run the check below on that tree.
 - A PR body says what changed and which command checked it.
+- AI tools are fine to use. The person who reviews, checks and submits a change is its author: commits carry that person's name, with no AI tool as author or committer and no `Co-authored-by:` or "Generated with" line naming one (Claude, Copilot, ChatGPT, Codex, Gemini, Cursor and the like). This covers agents working for the owner. The contributors list is for the people who answer for the change.
+- Before a squash merge, read the commit messages (`gh pr view N --json commits`). If a message has such a trailer, merge with `gh pr merge N --squash --body "..."` and leave it out; a `Co-authored-by:` line naming a person stays.
 
 ## Checks
 
@@ -49,4 +51,4 @@ The issue forms set `bug` or `enhancement` on new issues.
 
 - Comments and PRs are written as the owner: first person, short, developer English, real function and file names.
 - Say what was done and checked. Lists of facts over narration.
-- No personal details, and no tool credits.
+- No personal details, and no tool credits in comments, PRs or commit messages.
