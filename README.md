@@ -13,8 +13,9 @@
 ## What you get
 
 - **Fast decode and prefill:** Inkling-2-Mini `IQ3_XXS` 221.3 tok/s decode and 5,396 tok/s prefill on a 24.1K-token prompt; Saluki-27B `IQ2-mix` 162.9 tok/s and 1,349 tok/s on 19.8K.
+- **4.5-6.7x faster than stock llama.cpp** on the same Inkling-2-Mini `IQ3_XXS` quant and the same GPU: 102 vs 23 tok/s plain decode, 221 vs 33 tok/s with DSpark, 5,396 vs 983 tok/s cold prefill ([comparison](#inkling-2-mini-vs-llamacpp-same-quant-same-gpu)).
 - **Long context in 16 GB VRAM:** up to **256K filled context** with DSpark speculative decoding on Inkling-2-Mini (107.5 tok/s live at 261K tokens); 128K on Saluki-27B.
-- **Image input with zero extra VRAM:** RDNA4 WMMA vision encodes an image in 29-76 ms.
+- **Image input with zero extra VRAM (Windows):** RDNA4 WMMA vision encodes an image in 29-76 ms.
 - **Drop-in server:** `ie-serve` speaks the OpenAI API (`/v1/chat/completions`, streaming, tool calls) and works with Open WebUI, OpenCode, OMP, Cline and the OpenAI SDKs.
 - **Windows-native:** builds with user-space ROCm wheels on the normal Adrenalin driver. Linux ROCm works too.
 - **315 custom `gfx1201` kernels** (218 Inkling-2-Mini, 81 Saluki-27B, 16 vision) on top of Han Wang's [`hanw/amd.c`](https://github.com/hanw/amd.c) ([credit and license note](#credit-and-license)).
@@ -34,10 +35,11 @@ Unedited 1x recording of Inkling-2-Mini on one RX 9070 XT, rendering a live 3D R
 ## Quick start (Windows & Linux)
 
 ### Windows (No System ROCm Install)
-Needs Git Bash, MinGW `gcc`/`g++`, Python 3.12, and user-space ROCm wheels in `.rocm-venv`:
+Needs Git Bash, MinGW `gcc`/`g++`, Python 3.12, and user-space ROCm wheels in a venv named `.rocm-venv` at the repo root (`python -m venv .rocm-venv`, then install with that venv's `pip`):
 ```bash
 pip install rocm-sdk-core rocm-sdk-libraries rocm-sdk-device-gfx1201
 ```
+On a PC with an integrated GPU, `scripts/env-rocm.ps1` looks for the gfx1201 device; set `IE_HIP_DEVICE=N` to pick the GPU by hand.
 
 ```bash
 # 1. Build host engine + all 315 custom gfx1201 kernels (0 Inkling-2/vision spills)
@@ -63,18 +65,18 @@ powershell -File serve-inkling2.ps1 -Ctx 262144  # Inkling-2-Mini (256K q4rot gl
 powershell -File serve-saluki.ps1                # Saluki-27B (128K q8 KV + MTP7)
 ```
 
-### Linux (ROCm + Clang 22+)
+### Linux (ROCm + AMD clang 22 or newer)
 ```bash
-cd engine && make
+cd engine && make                # GPU_CC=/path/to/clang if the AMD clang is not called clang
 ./build/ie-serve ../models/MODEL.gguf \
   --backend gpu --hsaco build/ie_kernels.hsaco --port 8090
 ```
 
-Model weights are not included. For Inkling-2-Mini, put [`Inkling-2-Mini-Uncensored-AD-IQ3_XXS.gguf`](https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF) (or the [plain one](https://huggingface.co/AtomicChat/Inkling-2-Mini-GGUF)) in `models/` and pass it with `-Model`. llama.cpp-converted and this repo's GGUF layouts both load ([details](engine/SERVE.md#inkling-2-mini-gguf-layouts)). Long-context and vision options are in the [technical notes](docs/technical-notes.md).
+Model weights are not included. For Inkling-2-Mini, put [`Inkling-2-Mini-Uncensored-AD-IQ3_XXS.gguf`](https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF) (or the [plain one](https://huggingface.co/AtomicChat/Inkling-2-Mini-GGUF)) in `models/` and pass it with `-Model`, or save it as `models/Inkling-2-Mini-Uncensored-IQ3_XXS.gguf`, the name `serve-inkling2.ps1` and step 2 above look for. llama.cpp-converted and this repo's GGUF layouts both load ([details](engine/SERVE.md#inkling-2-mini-gguf-layouts)). Long-context and vision options are in the [technical notes](docs/technical-notes.md).
 
 ## <img src="docs/icons/gauge.svg" width="20" height="20" align="absmiddle" alt=""/> RX 9070 XT benchmarks
 
-All numbers are true host wall clock on one RX 9070 XT 16 GB (Windows 11 WDDM). Baselines (`v0`, `Early`, `R0`, `R00`) are our own earlier `amd-infer` builds, not upstream. Click any chart to enlarge.
+All numbers are true host wall clock on one RX 9070 XT 16 GB (Windows 11 WDDM). Baselines (`v0`, `Early`, `R0`, `R00`) are our own earlier `amd-infer` builds; the llama.cpp rows are stock `ggml-org/llama.cpp` releases. Click any chart to enlarge.
 
 ### Progress over 89 optimization rounds
 
@@ -107,7 +109,7 @@ All numbers are true host wall clock on one RX 9070 XT 16 GB (Windows 11 WDDM). 
 | **Plain `T=1` Decode** | 90.5 tok/s | 109.2 tok/s | **127.3 tok/s** (`7.65 ms` GPU, R89; `126.6` R51) | **+40.6%** (`+16.6%` R00) |
 | **DSpark Short Code (233)** | ~230 tok/s | 281.5 tok/s | **320.0 tok/s** (`1.01 ms` draft, `19.9 ms` ver, R89; `319.3` R51) | **+13.7%** vs R00 |
 | **DSpark 16K Decode** | - | 138.6 tok/s | **170.7 tok/s** (`170.5` R89, `17.5 ms` T=8) | **+23.2%** (`-25.0%` ver) |
-| **Live `ie-serve` Chat** | 118.2 tok/s | 146.7 tok/s | **169.5 tok/s** sampled *(greedy **191.2**)* | **+43.4%** (`+14.7%` greedy) |
+| **Live `ie-serve` Chat** | 118.2 tok/s | 146.7 tok/s | **169.5 tok/s** sampled (R30) *(greedy **191.2**, R51)* | **+43.4%** (`+14.7%` greedy) |
 | **Prefix-Hit TTFT** | - | 2,113 ms (`14` tok) | **226 ms** (`8,192` tok cached) | **9.35x faster** |
 | **CPU Sampling + DRY** | ~0.44 ms/step | 0.399 ms/step | **0.005 ms/step** (`0.006` R51) | **80x faster** |
 | **Launches / Step** | 2,222 | 1,574 | **585** (`753` R52, `0.453 ms` issue) | **-73.7%** (`-62.8%` R00) |
@@ -128,6 +130,25 @@ The three `Matched` rows: `ie-serve` from `main` on 2026-11-30 (DSpark Q4_K, 5 d
 | Free VRAM headroom (DXGI reserve) | +870 MiB | **+1,731 to +2,089 MiB** | 2.7-3.3x above the 640 MiB gate |
 
 Full 256K table, vision encoder numbers and the kernel-level "why it is fast" write-up: [docs/technical-notes.md](docs/technical-notes.md).
+
+### Inkling-2-Mini vs llama.cpp (same quant, same GPU)
+
+Stock [llama.cpp](https://github.com/ggml-org/llama.cpp) release `b12847` (the Windows Vulkan and ROCm zips, unmodified) serving the same 26B `IQ3_XXS` model on the same RX 9070 XT, driven by the same `omp -p "make a snake game in html"` client as the `Matched` rows above: three fresh sessions, a 24-26K-token agent prompt, low-effort thinking.
+
+| Setup | Plain decode | With DSpark | Cold prefill (24-26K prompt) |
+|---|---:|---:|---:|
+| **`amd-infer`** | **102.1 tok/s** | **221.3 tok/s** (5 drafts) | **5,396 tok/s** (4.5 s) |
+| llama.cpp `b12847` Vulkan | 22.7 tok/s | 33.1 tok/s (3 drafts), 32.4 (5 drafts) | 983 tok/s (26.2 s) |
+| llama.cpp `b12847` ROCm (HIP) | 23.1 tok/s | - | 402 tok/s (63.8 s) |
+| **`amd-infer` vs llama.cpp Vulkan** | **4.5x** | **6.7x** | **5.5x** |
+
+Decode is the median of the three first file writes (the first request of a session that outputs at least 1,500 tokens). Cold prefill is the first request of the first session, with nothing cached; later sessions in one server reuse the prefix. When the model re-emits the file it just wrote, `amd-infer` reaches 368 tok/s and llama.cpp with DSpark 38-43 tok/s.
+
+Setup details:
+- `amd-infer`: `ie-serve` from `main` with `Inkling-2-Mini-Uncensored-IQ3_XXS-fast.gguf`, 96K f16 KV, the repo's DSpark drafter (`--dspark`, 5 drafts) or no drafting.
+- llama.cpp: `llama-server -c 40960 -ngl 99 -fa on -ctk f16 -ctv f16 -np 1 --jinja` with AtomicChat's `Inkling-2-Mini-AD-IQ3_XXS.gguf`. DSpark rows add `-md dspark-Inkling-2-Mini-BF16-mainline.gguf --spec-type draft-dspark --spec-draft-n-max 3|5 -ngld 99` with the drafter from [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF). The ROCm build runs with the ROCm SDK from `.rocm-venv` on `PATH`.
+- The agent prompt is 24.1K tokens for `amd-infer` and 25.7K for llama.cpp.
+- Per-row medians and the individual runs are in [docs/llamacpp-comparison.json](docs/llamacpp-comparison.json). `llama-bench -p` is not used: it feeds random tokens, which route an MoE to nearly every expert, and measures about 300 tok/s on this model against about 1,000 tok/s on a real prompt.
 
 ### Saluki-27B (`Qwen3.8 IQ2-mix`, 128K, 16 GB)
 
