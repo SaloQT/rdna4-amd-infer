@@ -79,7 +79,7 @@ static void make_state(uint32_t seed, uint32_t pos) {
     b->st[i] = v;
   }
   for (size_t i = 0; i < (size_t)M.n_rec * 4 * M.conv_dim; i++) b->ring[i] = frnd();
-  B->snap(B, 1, 0, -1);
+  B->snap(B, 1, 0, -1, 0);
 }
 static void stage(uint32_t pos, int kind) {
   C.ck[0].pos = pos, C.ck[0].slot = 0, C.ck[0].kind = kind, C.ck[0].h = 0, C.ck[0].disk = 0, C.n_ck = 1;
@@ -208,7 +208,7 @@ static int big_run(void) {
   for (size_t i = 0; i < (size_t)M.n_rec * 4 * M.conv_dim; i++) b->ring[i] = (float)(i % 97);
   rs = 7;
   for (uint32_t i = 0; i < pos; i++) toks[i] = rnd() % 1000u;
-  B->snap(B, 1, 0, -1);
+  B->snap(B, 1, 0, -1, 0);
   const char *modes[4] = {"IE_DISK_DIRECT=1", "IE_DISK_DIRECT=0", "IE_DISK_DIRECT=1", "IE_DISK_DIRECT=1"};
   for (int mode = 0; mode < 4; mode++) {
     set_env(modes[mode]);
@@ -264,7 +264,7 @@ int main(int argc, char **argv) {
       B->snap_io(B, 0, 1, buf, pos);
       wipe_live();
       B->snap_io(B, 2, 0, buf, pos);
-      B->snap(B, 0, 2, -1);
+      B->snap(B, 0, 2, -1, 0);
       double rel;
       state_err(&ref, &rel);
       char what[100];
@@ -274,7 +274,7 @@ int main(int argc, char **argv) {
     free(buf), free_copy(&ref);
   }
 
-  printf("file format v2, hit counter, RAM tier\n");
+  printf("file format v3, hit counter, RAM tier\n");
   set_env("IE_DISK_RAM_GB=0"); /* no RAM tier: loads read the disk */
   open_cache();
   const uint32_t pos1 = 100; /* 6 blocks of 16 and a tail of 4 */
@@ -284,7 +284,7 @@ int main(int argc, char **argv) {
     dc_head h;
     size_t sz;
     const uint64_t eh = dc_ehash(C.dc, toks, pos1);
-    want(read_head(eh, 'e', &h, &sz) && h.version == 2 && h.pos == pos1 && h.hits == 0 && h.flags == 0 && sizeof(dc_head) == 64, "checkpoint header: version 2, pos, hits 0, flags 0, 64 bytes");
+    want(read_head(eh, 'e', &h, &sz) && h.version == DCACHE_VERSION && h.pos == pos1 && h.hits == 0 && h.flags == 0 && sizeof(dc_head) == 64, "checkpoint header: version 3, pos, hits 0, flags 0, 64 bytes");
     dc_lay L;
     dc_layout(C.dc, 'e', pos1, 0, &L);
     want(sz == L.total && sz % 4096 == 0 && L.snap_off % 4096 == 0 && L.rows_off % 4096 == 0 && L.tok_off == 4096, "checkpoint file: size and section offsets are multiples of 4096");
@@ -303,7 +303,7 @@ int main(int argc, char **argv) {
   {
     wipe_live();
     int r = load(pos1, 1);
-    B->snap(B, 0, 1, -1);
+    B->snap(B, 0, 1, -1, 0);
     double rel;
     state_err(&ref, &rel);
     want(r == 0 && same_rows(&ref, pos1) && rel == 0 && ring_ok(&ref, pos1), "load from the disk: KV rows, state and ring slots as saved");
@@ -331,7 +331,7 @@ int main(int argc, char **argv) {
     clear_dir(); /* the files are gone; the list still has them */
     wipe_live();
     int r = load(pos1, 1);
-    B->snap(B, 0, 1, -1);
+    B->snap(B, 0, 1, -1, 0);
     double rel;
     state_err(&ref, &rel);
     want(r == 0 && same_rows(&ref, pos1) && rel == 0 && ring_ok(&ref, pos1), "load from RAM with the files deleted: everything as saved");
@@ -388,7 +388,7 @@ int main(int argc, char **argv) {
     printf("    snapshot %zu bytes as f32, %zu as int16 (file %zu against %zu)\n", C.dc->snapb, C.dc->snap16b, L16.total, L32.total);
     wipe_live();
     int r = load(pos1, 1);
-    B->snap(B, 0, 1, -1);
+    B->snap(B, 0, 1, -1, 0);
     double rel, worst = state_err(&ref, &rel);
     want(r == 0 && same_rows(&ref, pos1) && ring_ok(&ref, pos1), "load: KV rows, ring slots exact");
     printf("    worst state error %.3g; relative to the allowed amax/65534 per 128 values: %.3f\n", worst, rel);
@@ -398,7 +398,7 @@ int main(int argc, char **argv) {
     want(count_files('e') == 1 && C.dc->f[dc_find(C.dc, 'e', eh)].flags == 1 && count_files('k') == 6, "reopened: the int16 checkpoint and its 6 blocks are listed");
     wipe_live();
     r = load(pos1, 1);
-    B->snap(B, 0, 1, -1);
+    B->snap(B, 0, 1, -1, 0);
     double rel2;
     state_err(&ref, &rel2);
     want(r == 0 && rel2 == rel, "and loads the same state");
@@ -412,7 +412,7 @@ int main(int argc, char **argv) {
     open_cache(); /* a flag-0 file is read by a cache that writes flag 1 */
     wipe_live();
     r = load(pos1, 1);
-    B->snap(B, 0, 1, -1);
+    B->snap(B, 0, 1, -1, 0);
     state_err(&ref, &rel);
     want(r == 0 && rel == 0, "a file without the flag loads exactly, also with IE_DISK_STATE16=1");
     close_cache(), clear_dir();
@@ -488,9 +488,9 @@ int main(int argc, char **argv) {
         rs = (100 + j) * 2654435761ull + 12345u;
         for (uint32_t t = 0; t < seedpos[j]; t++) toks[t] = rnd() % 1000u;
         wipe_live();
-        for (int tries = 0; tries < 5000 && !dc_best(C.dc, toks, seedpos[j], 0, 0, &(uint64_t){0}, &(uint32_t){0}, &(uint32_t){0}, &(uint32_t){0}); tries++) nap();
+        for (int tries = 0; tries < 5000 && !dc_best(C.dc, toks, seedpos[j], 0, 0, &(uint64_t){0}, &(uint32_t){0}, &(uint32_t){0}, &(uint32_t){0}, 0, &(uint32_t){0}); tries++) nap();
         const int r = load(seedpos[j], 1);
-        B->snap(B, 0, 1, -1);
+        B->snap(B, 0, 1, -1, 0);
         double rel;
         state_err(&keep[j], &rel);
         okc += r == 0 && same_rows(&keep[j], seedpos[j]) && rel == 0;
