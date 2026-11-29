@@ -191,6 +191,8 @@ test: all $(B)/laws_test $(B)/kernel_test $(B)/ext_test $(B)/vocab_shortlist_tes
 	./$(B)/ie-run $(B)/tiny-flint.gguf --tokens 5,200,17,42,299,256 --n 30 --dump-logits $(B)/flint.logits
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) tools/ref_forward.py $(B)/tiny-flint.gguf $(B)/flint.logits --mode q8 --tol-median 1e-4 --tol 5e-3
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) tools/ref_forward.py $(B)/tiny-flint.gguf $(B)/flint.logits --mode float --tol 5e-2
+	@echo "== tiny inkling2: the engine and llama.cpp loop layouts agree; loop-less and varying-loop files are refused (CPU)"
+	PYTHON=$(PYTHON) sh tools/check_inkling_loop_layouts.sh $(B)
 	@echo "== prompt cache (gen_run): with and without the cache, the same answers (CPU)"
 	./$(B)/cache_check $(B)/tiny-qwen2.gguf
 	./$(B)/cache_check $(B)/tiny-llama-k.gguf
