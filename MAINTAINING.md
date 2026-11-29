@@ -1,0 +1,51 @@
+# Maintaining
+
+How issues and pull requests are handled. Written for the maintainer and for any agent working on the repo.
+
+## Labels
+
+| Group | Labels |
+|---|---|
+| Type | `bug`, `enhancement`, `question` |
+| Status | `needs-info` (waiting for the reporter), `confirmed` (reproduced), `roadmap` (listed on [#29](https://github.com/SaloQT/rdna4-amd-infer/issues/29)) |
+| Area | `kernels` (`engine/kernels`), `serve` (`ie-serve`, chat template, API), `windows`, `linux`, `models` (GGUF loading, quants, converters) |
+| Contributors | `good first issue`, `help wanted` |
+
+The issue forms set `bug` or `enhancement` on new issues.
+
+## A pass over the issues
+
+1. List what changed: `gh issue list --state open --search "updated:>=YYYY-MM-DD"` and `gh pr list --state open`. Use the date of the previous pass, or the last 7 days.
+2. New issue: add a type label and an area label.
+3. Bug: reproduce with the smallest request that shows it (one short request, small context). Add `confirmed` once it reproduces. Missing details: ask once and add `needs-info`; the [stale workflow](.github/workflows/stale.yml) closes it after 28 days without a reply.
+4. Feature request: if it is planned, add the `roadmap` label and a line on #29; otherwise say what it would take.
+5. Duplicate: close it with a link to the original.
+6. A fix is merged with `Fixes #N` in the PR, which closes the issue. Add one comment saying what changed and how to reopen.
+
+## Pull requests
+
+- Branch off `main`, one commit per change that passed its check, squash merge. Titles read `type(scope): subject (#N)` (`fix(dspark): ...`, `feat(scripts): ...`, `docs`, `chore`).
+- Before merging: `git fetch`, confirm `origin/main` is an ancestor of the branch, and run the check below on that tree.
+- A PR body says what changed and which command checked it.
+
+## Checks
+
+| Change | Command |
+|---|---|
+| Windows engine and kernels | `sh engine/build-win.sh test` (set `LLVM_BIN` to a folder with `amdclang`, `ld.lld`, `llvm-objdump`; default is `../.rocm-venv/Lib/site-packages/_rocm_sdk_core/lib/llvm/bin`) |
+| Linux engine and kernels | `cd engine && make test` (AMD clang 22 or newer) |
+| Kernel change that must not change code | build the translation unit before and after with amdclang 24 and `cmp` the `.o` files |
+| Loader / GGUF layouts | `engine/tools/check_inkling_loop_layouts.sh` (part of `make test`) |
+
+## Ask the owner first
+
+- Force-push, rewriting pushed history, deleting unmerged branches
+- Repository settings (Discussions, branch protection, visibility) and releases
+- Closing a planned feature request as `wontfix`
+- Anything outside this repository
+
+## Public text
+
+- Comments and PRs are written as the owner: first person, short, developer English, real function and file names.
+- Say what was done and checked. Lists of facts over narration.
+- No personal details, and no tool credits.
