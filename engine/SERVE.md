@@ -71,6 +71,10 @@ python engine/tools/convert_dspark_gguf.py dspark-Inkling-2-Mini-Q8_0_Old.gguf \
     models/DSpark/Inkling-2-Mini-DSpark-Q8_0.gguf
 ```
 
+From the original checkpoint (`mtp.safetensors` and `config.json` of thinkingmachines/Inkling-2-Mini),
+`scripts/inkling2_dspark_convert.py ... [--type Q4_K|Q8_0]` writes the same file; its `--type Q8_0` output
+is byte-identical to the one above.
+
 `serve-inkling2.ps1` then finds it automatically (`models\DSpark\Inkling-2-Mini-DSpark-Q8_0.gguf`,
 `-Dspark PATH` overrides). The converted head keeps the greedy output identical to plain decoding
 (checked over 128 tokens) and raises the measured chat rate from 107.9 to 161.5 tok/s at 96K context.
