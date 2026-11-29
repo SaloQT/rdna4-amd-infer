@@ -44,9 +44,11 @@ pip install rocm-sdk-core rocm-sdk-libraries rocm-sdk-device-gfx1201
 cd engine && sh build-win.sh
 
 # 2. Optional: shrink Inkling-2 output.weight Q8_0 -> Q4_K (-231 MB VRAM)
+#    --ggml-dir: folder of a llama.cpp release (has ggml-base.dll)
 python ../scripts/inkling2_requant.py \
   ../models/Inkling-2-Mini-Uncensored-IQ3_XXS.gguf \
   --plan '^output\.weight$=Q4_K' \
+  --ggml-dir /path/to/llama-bNNNNN-bin-win-vulkan-x64 \
   --out ../models/Inkling-2-Mini-Uncensored-IQ3_XXS-fast.gguf
 
 # 3. Serve OpenAI-compatible API at http://127.0.0.1:8090/v1
@@ -62,7 +64,7 @@ cd engine && make
   --backend gpu --hsaco build/ie_kernels.hsaco --port 8090
 ```
 
-Model weights are not included: bring your own GGUFs. Inkling-2-Mini files from llama.cpp's converter (for example AtomicChat's) and this repo's own layout both load, and the server prints the loop it found at start-up ([details](engine/SERVE.md#inkling-2-mini-gguf-layouts)). Long-context and vision options are in the [technical notes](docs/technical-notes.md).
+Model weights are not included. For Inkling-2-Mini, put [`Inkling-2-Mini-Uncensored-AD-IQ3_XXS.gguf`](https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF) (or the [plain one](https://huggingface.co/AtomicChat/Inkling-2-Mini-GGUF)) in `models/` and pass it with `-Model`. llama.cpp-converted and this repo's GGUF layouts both load ([details](engine/SERVE.md#inkling-2-mini-gguf-layouts)). Long-context and vision options are in the [technical notes](docs/technical-notes.md).
 
 ## <img src="docs/icons/gauge.svg" width="20" height="20" align="absmiddle" alt=""/> RX 9070 XT benchmarks
 
