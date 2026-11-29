@@ -1,18 +1,18 @@
 # <img src="docs/icons/chip.svg" width="24" height="24" align="absmiddle" alt=""/> rdna4-amd-infer: Local LLM Inference on the AMD Radeon RX 9070 XT (RDNA4 / gfx1201)
 
-**Inkling-2-Mini 26B IQ3_XXS / Saluki-27B Qwen3.8 IQ2-mix using a 16 GB RX 9070 XT, No ROCm install.** Inkling-2-Mini 26B decodes at up to **189 tok/s** and Saluki-27B (Qwen3.8) at **142 tok/s**, behind an OpenAI-compatible API.
+**Inkling-2-Mini 26B IQ3_XXS / Saluki-27B Qwen3.8 IQ2-mix using a 16 GB RX 9070 XT, No ROCm install.** Inkling-2-Mini 26B decodes at up to **366 tok/s** and Saluki-27B (Qwen3.8) at **163 tok/s**, behind an OpenAI-compatible API.
 
 [**Live dashboard**](https://saloqt.github.io/rdna4-amd-infer/) · [Watch the demo](#live-demo) · [Quick start](#quick-start-windows--linux) · [Benchmarks](#rx-9070-xt-benchmarks) · [FAQ](#faq)
 
   <a href="https://saloqt.github.io/rdna4-amd-infer/">
-    <img src="docs/hero-scoreboard.svg" alt="RX 9070 XT 16GB Matched Live Benchmarks: Inkling-2-Mini 26B IQ3_XXS 189.3 tok/s snake decode and 3,792 tok/s 28.7K OMP prefill; Saluki-27B Qwen3.8 IQ2-mix 142.1 tok/s snake decode and 1,134 tok/s 23.8K OMP prefill" width="100%"/>
+    <img src="docs/hero-scoreboard.svg" alt="RX 9070 XT 16GB Matched Live Benchmarks: Inkling-2-Mini 26B IQ3_XXS 366.5 tok/s snake decode and 5,396 tok/s 24.1K OMP prefill; Saluki-27B Qwen3.8 IQ2-mix 162.9 tok/s snake decode and 1,349 tok/s 19.8K OMP prefill" width="100%"/>
   </a>
 </p>
 
 
 ## What you get
 
-- **Fast decode and prefill:** Inkling-2-Mini `IQ3_XXS` 189.3 tok/s decode and 3,792 tok/s prefill on a 28.7K-token prompt; Saluki-27B `IQ2-mix` 142.1 tok/s and 1,134 tok/s on 23.8K.
+- **Fast decode and prefill:** Inkling-2-Mini `IQ3_XXS` 366.5 tok/s decode and 5,396 tok/s prefill on a 24.1K-token prompt; Saluki-27B `IQ2-mix` 162.9 tok/s and 1,349 tok/s on 19.8K.
 - **Long context in 16 GB VRAM:** up to **256K filled context** with DSpark speculative decoding on Inkling-2-Mini (107.5 tok/s live at 261K tokens); 128K on Saluki-27B.
 - **Image input with zero extra VRAM:** RDNA4 WMMA vision encodes an image in 29-76 ms.
 - **Drop-in server:** `ie-serve` speaks the OpenAI API (`/v1/chat/completions`, streaming, tool calls) and works with Open WebUI, OpenCode, OMP, Cline and the OpenAI SDKs.
@@ -99,9 +99,9 @@ All numbers are true host wall clock on one RX 9070 XT 16 GB (Windows 11 WDDM). 
 
 | Metric | First Impl (`v0` / Early) | Prior (`R00`) | **Promoted (`R51 - R89`)** | Gain |
 |---|---:|---:|---:|---:|
-| **Matched Snake HTML (med)** | - | - | **189.3 tok/s** (`2,625` tok, `mtp 3.83`, R37 ref) | Live streaming |
-| **Matched OMP Prefill (28.7K)** | - | - | **3,792 tok/s** (`7.58 s` TTFT, `0` cached, R37 ref) | 28.7K real OMP |
-| **Matched OMP Decode (30-42K)** | - | - | **148.2 tok/s** avg (`178.3` @ 42K, R37 ref) | `84ms` warm TTFT |
+| **Matched Snake HTML (med)** | - | - | **366.5 tok/s** (`2,056` tok, `mtp 7.85`) | Live streaming |
+| **Matched OMP Prefill (24.1K)** | - | - | **5,396 tok/s** (`4.46 s` TTFT, `0` cached) | 24.1K real OMP |
+| **Matched OMP Decode (24-40K)** | - | - | **241.8 tok/s** avg (`368.8` file write) | `67ms` warm TTFT |
 | **4K Cold Prefill (`chunk=1024`)** | 1,118 tok/s *(v0)* | 4,644 tok/s (`882 ms`) | **6,135 tok/s** (`668 ms`) | **5.49x** vs v0 (`+32.1%` R00) |
 | **16K Cold Prefill (`chunk=1024`)** | - | 4,368 tok/s (`3.75 s`) | **5,716 tok/s** (`2.87 s`; `5,721` R50) | **+30.9%** vs R00 |
 | **Plain `T=1` Decode** | 90.5 tok/s | 109.2 tok/s | **127.3 tok/s** (`7.65 ms` GPU, R89; `126.6` R51) | **+40.6%** (`+16.6%` R00) |
@@ -113,6 +113,8 @@ All numbers are true host wall clock on one RX 9070 XT 16 GB (Windows 11 WDDM). 
 | **Launches / Step** | 2,222 | 1,574 | **585** (`753` R52, `0.453 ms` issue) | **-73.7%** (`-62.8%` R00) |
 | **SWA Disk Cache & Resume (`20K` Q4rot)** | 357.5 MB (`2.03 s`) | 181.3 MB (`1.11 s`) | **`-40.4%` cold / `-61.1%` prewarm** (`275 -> 164 / 107 ms`, `IoRing` + H2D pipe) | **1.68x - 2.57x faster** |
 | **256K Prompt BPE (`261.6K` tok)** | - | `16.93 ms` (1T) | **`3.87 ms`** (4T stack BPE + seg cache, bit-exact) | **4.37x faster** |
+
+The three `Matched` rows: `ie-serve` from `main` on 2026-11-30 (DSpark Q4_K, 5 drafts) driven by the real `omp -p "make a snake game in html"` client with low-effort thinking, three fresh sessions in an empty folder. Decode is the median of the three file writes, prefill is the first request of the first session, and the 24-40K row covers 19 requests.
 
 </details>
 
@@ -140,9 +142,9 @@ Full 256K table, vision encoder numbers and the kernel-level "why it is fast" wr
 
 | Metric | First Impl (`R0`) | Promoted (`R11`) | **Now (`main`)** | Gain (newest vs `R0`) |
 |---|---:|---:|---:|---:|
-| **Matched Snake HTML (med)** | - | **142.1 tok/s** (`1,866` tok, `mtp 5.14`) | **149.6 tok/s** (`4,094` tok, `mtp 5.42`) | **+5.3%** vs `R11` |
-| **Matched OMP Prefill (23.8K)** | - | **1,134 tok/s** (`21.0 s` w/ ckpts; **1,242** clean) | **1,345 tok/s** (`14.1 s`, 18.9K OMP prompt) | **+8.3%** vs `R11` clean |
-| **Matched OMP Decode (24-40K)** | - | **109.7 tok/s** avg (**166.0** file write) | **157.4 tok/s** avg (**205.4** file write) | `137 ms` warm TTFT |
+| **Matched Snake HTML (med)** | - | **142.1 tok/s** (`1,866` tok, `mtp 5.14`) | **162.9 tok/s** (`2,638` tok, `mtp 5.49`) | **+14.6%** vs `R11` |
+| **Matched OMP Prefill (23.8K)** | - | **1,134 tok/s** (`21.0 s` w/ ckpts; **1,242** clean) | **1,349 tok/s** (`14.7 s`, 19.8K OMP prompt) | **+19.0%** vs `R11` w/ ckpts |
+| **Matched OMP Decode (24-40K)** | - | **109.7 tok/s** avg (**166.0** file write) | **127.1 tok/s** avg (**163.9** file write) | **+15.9%** avg decode |
 | **4.3K Cold Prefill** | 707 tok/s (`6.10 s`) | 1,177 tok/s (`3.67 s`) | **1,426 tok/s (`3.11 s`)** | **+101.7% · -49.0% TTFT** |
 | **23.3K Cold Prefill** | 685 tok/s (`33.4 s`) | 1,242 tok/s (`18.8 s`) | **1,385 tok/s (`16.6 s`)** | **+102.2% · -50.2% TTFT** |
 | **Sustained Decode** | 98.7 tok/s | **113.8 tok/s** *(peak **167.9** @ `mtp 5.79`)* | **133.9 tok/s** *(peak **163.8** @ `mtp 5.43`)* | **+35.7%** |
@@ -153,7 +155,8 @@ Full 256K table, vision encoder numbers and the kernel-level "why it is fast" wr
 
 `Now`: `ie-serve` from `main` on 2026-11-30, production profile (128K, q8 KV, MTP7).
 - Cold prefill, TTFT and disk restart: cold disk cache, documentation-text prompts of 4,442 / 23,084 / 26,624 tokens (the sizes of the `R0` / `R11` OpenCode / OMP prompts).
-- Decode, Snake and LoRA rows: live `opencode run` and `omp -p` requests with the agent profile (low-effort thinking, 512-token reasoning budget), so they carry today's client prompts: OpenCode 9.4K tokens, OMP 18.9K tokens. Sustained decode is 11 requests (1,074 tokens); Snake is the median of 3 `opencode` runs; the 24-40K row is 12 requests of one long `opencode` session.
+- `Matched` rows: the real `omp -p "make a snake game in html"` client with the agent profile (low-effort thinking, 512-token reasoning budget), three fresh sessions in an empty folder, 52 requests. Snake is the median of the three file writes, prefill is the first request of the first session (19,821 tokens, `0` cached), and the 24-40K row covers 38 requests.
+- Sustained decode and LoRA rows: live `opencode run` and `omp -p` requests with the same profile and today's client prompts (OpenCode 9.4K tokens, OMP 18.9K tokens); sustained decode is 11 requests (1,074 tokens).
 - Those cold agent prompts prefill at 1,330 tok/s (OpenCode, 9,368 tokens, `7.04 s`) and 1,345 tok/s (OMP, 18,918 tokens, `14.07 s`); warm turns take 104-191 ms, a new OMP session after a restart `0.63 s` (18,841 of 19,064 tokens from disk).
 
 [`scripts/render_saluki_chart.py`](scripts/render_saluki_chart.py) draws the chart from [`docs/saluki-ledger.json`](docs/saluki-ledger.json).
