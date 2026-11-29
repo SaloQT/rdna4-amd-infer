@@ -1,0 +1,41 @@
+name: Bug report
+description: Something fails, hangs or gives wrong output
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, what you got.
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU and OS
+      placeholder: RX 9070 XT 16 GB, Windows 11
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model file
+      placeholder: Inkling-2-Mini-Uncensored-IQ3_XXS.gguf
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command or script
+      placeholder: serve-inkling2.ps1 -Ctx 262144
+  - type: input
+    id: build
+    attributes:
+      label: Build
+      description: Output of `git rev-parse --short HEAD`, and `clang --version` if you build the kernels yourself.
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: The `ie-serve` / `ie-run` output from startup to the failure.
+      render: text
