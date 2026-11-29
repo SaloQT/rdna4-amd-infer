@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Requantize Q8_0 tensors of a GGUF to Q4_K or Q6_K on the CPU (ggml_quantize_chunk from ref/llama-bin/ggml-base.dll).
+"""Requantize Q8_0 tensors of a GGUF to Q4_K or Q6_K on the CPU (ggml_quantize_chunk from a llama.cpp release's ggml-base library).
 
-usage: python bench/inkling2_requant.py SRC.gguf --plan REGEX=TYPE [--plan REGEX=TYPE ...]
-           (--overlay DIR | --out OUT.gguf) [--dry-run] [--threads N]
+usage: python scripts/inkling2_requant.py SRC.gguf --plan REGEX=TYPE [--plan REGEX=TYPE ...]
+           (--overlay DIR | --out OUT.gguf) [--ggml-dir DIR] [--dry-run] [--threads N]
 
 --plan     REGEX is matched against a tensor's whole name; the first plan that matches decides its type
            (Q4_K or Q6_K). Only Q8_0 tensors with a multiple of 256 columns can be requantized.
+--ggml-dir the folder holding ggml-base.dll (Windows) or libggml-base.so (Linux) of a llama.cpp release, for example
+           the unpacked llama-bNNNNN-bin-win-vulkan-x64 zip. Default: $IE_GGML_DIR, else ref/llama-bin in this
+           repository. Not needed with --dry-run.
 --overlay  one raw file per requantized tensor and DIR/overlay.txt, the list ie-run reads from
            IE_TENSOR_OVERLAY (name<TAB>ggml type<TAB>path). SRC stays the model file.
 --out      a complete GGUF: SRC's metadata and tensors with the planned ones requantized (ie-serve reads no
@@ -26,11 +29,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-LAB = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(LAB, "tools"))
-import gguf_lite  # noqa: E402
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import gguf_lite  # noqa: E402  (scripts/gguf_lite.py)
 
-GGML_DIR = os.path.join(LAB, "ref", "llama-bin")
+GGML_DIR = os.environ.get("IE_GGML_DIR") or os.path.join(os.path.dirname(HERE), "ref", "llama-bin")
 Q8_0 = 8
 TYPES = {"Q4_K": (12, 144), "Q6_K": (14, 210)}  # ggml type id, bytes per block of 256 weights
 
@@ -41,9 +44,15 @@ class Traits(ctypes.Structure):
                 ("from_float_ref", ctypes.c_void_p)]
 
 
-def load_ggml():
-    os.add_dll_directory(GGML_DIR)
-    dll = ctypes.CDLL(os.path.join(GGML_DIR, "ggml-base.dll"))
+def load_ggml(ggml_dir):
+    lib = "ggml-base.dll" if os.name == "nt" else "libggml-base.so"
+    path = os.path.join(ggml_dir, lib)
+    if not os.path.isfile(path):
+        raise SystemExit("%s not found. Pass --ggml-dir with the folder of a llama.cpp release (any recent build; "
+                         "the Windows zips contain ggml-base.dll) or set IE_GGML_DIR." % path)
+    if hasattr(os, "add_dll_directory"):
+        os.add_dll_directory(os.path.abspath(ggml_dir))
+    dll = ctypes.CDLL(os.path.abspath(path))
     q = dll.ggml_quantize_chunk
     q.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
                   ctypes.c_void_p]
@@ -55,7 +64,7 @@ def load_ggml():
     for name, (ty, bs) in TYPES.items():
         t = tr(ty).contents
         if t.blck_size != 256 or t.type_size != bs or not t.to_float:
-            raise SystemExit("ggml-base.dll: %s is %d weights in %d bytes, expected 256 in %d" % (name, t.blck_size, t.type_size, bs))
+            raise SystemExit("%s: %s is %d weights in %d bytes, expected 256 in %d" % (lib, name, t.blck_size, t.type_size, bs))
         dec[ty] = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64)(t.to_float)
     return q, dec
 
@@ -100,6 +109,7 @@ def main():
     ap.add_argument("--plan", action="append", required=True, metavar="REGEX=TYPE")
     ap.add_argument("--overlay", metavar="DIR")
     ap.add_argument("--out", metavar="OUT.gguf")
+    ap.add_argument("--ggml-dir", metavar="DIR", default=GGML_DIR)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--threads", type=int, default=min(12, os.cpu_count() or 4))
     a = ap.parse_args()
@@ -133,7 +143,7 @@ def main():
         for t, tname, n, m in todo:
             print("  %-36s %s x %-7d Q8_0 %7.1f MB -> %s %7.1f MB" % (t.name, t.cols, t.rows, n / 1e6, tname, m / 1e6))
         return
-    q, dec = load_ggml()
+    q, dec = load_ggml(a.ggml_dir)
     t0 = time.time()
     wr = part = None
     lines = []
