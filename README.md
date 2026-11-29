@@ -13,6 +13,7 @@
 ## What you get
 
 - **Fast decode and prefill:** Inkling-2-Mini `IQ3_XXS` 221.3 tok/s decode and 5,396 tok/s prefill on a 24.1K-token prompt; Saluki-27B `IQ2-mix` 162.9 tok/s and 1,349 tok/s on 19.8K.
+- **4.5-6.7x faster than stock llama.cpp** on the same Inkling-2-Mini `IQ3_XXS` quant and the same GPU: 102 vs 23 tok/s plain decode, 221 vs 33 tok/s with DSpark, 5,396 vs 983 tok/s cold prefill ([comparison](#inkling-2-mini-vs-llamacpp-same-quant-same-gpu)).
 - **Long context in 16 GB VRAM:** up to **256K filled context** with DSpark speculative decoding on Inkling-2-Mini (107.5 tok/s live at 261K tokens); 128K on Saluki-27B.
 - **Image input with zero extra VRAM (Windows):** RDNA4 WMMA vision encodes an image in 29-76 ms.
 - **Drop-in server:** `ie-serve` speaks the OpenAI API (`/v1/chat/completions`, streaming, tool calls) and works with Open WebUI, OpenCode, OMP, Cline and the OpenAI SDKs.
@@ -75,7 +76,7 @@ Model weights are not included. For Inkling-2-Mini, put [`Inkling-2-Mini-Uncenso
 
 ## <img src="docs/icons/gauge.svg" width="20" height="20" align="absmiddle" alt=""/> RX 9070 XT benchmarks
 
-All numbers are true host wall clock on one RX 9070 XT 16 GB (Windows 11 WDDM). Baselines (`v0`, `Early`, `R0`, `R00`) are our own earlier `amd-infer` builds, not upstream. Click any chart to enlarge.
+All numbers are true host wall clock on one RX 9070 XT 16 GB (Windows 11 WDDM). Baselines (`v0`, `Early`, `R0`, `R00`) are our own earlier `amd-infer` builds; the llama.cpp rows are stock `ggml-org/llama.cpp` releases. Click any chart to enlarge.
 
 ### Progress over 89 optimization rounds
 
@@ -129,6 +130,25 @@ The three `Matched` rows: `ie-serve` from `main` on 2026-11-30 (DSpark Q4_K, 5 d
 | Free VRAM headroom (DXGI reserve) | +870 MiB | **+1,731 to +2,089 MiB** | 2.7-3.3x above the 640 MiB gate |
 
 Full 256K table, vision encoder numbers and the kernel-level "why it is fast" write-up: [docs/technical-notes.md](docs/technical-notes.md).
+
+### Inkling-2-Mini vs llama.cpp (same quant, same GPU)
+
+Stock [llama.cpp](https://github.com/ggml-org/llama.cpp) release `b12847` (the Windows Vulkan and ROCm zips, unmodified) serving the same 26B `IQ3_XXS` model on the same RX 9070 XT, driven by the same `omp -p "make a snake game in html"` client as the `Matched` rows above: three fresh sessions, a 24-26K-token agent prompt, low-effort thinking.
+
+| Setup | Plain decode | With DSpark | Cold prefill (24-26K prompt) |
+|---|---:|---:|---:|
+| **`amd-infer`** | **102.1 tok/s** | **221.3 tok/s** (5 drafts) | **5,396 tok/s** (4.5 s) |
+| llama.cpp `b12847` Vulkan | 22.7 tok/s | 33.1 tok/s (3 drafts), 32.4 (5 drafts) | 983 tok/s (26.2 s) |
+| llama.cpp `b12847` ROCm (HIP) | 23.1 tok/s | - | 402 tok/s (63.8 s) |
+| **`amd-infer` vs llama.cpp Vulkan** | **4.5x** | **6.7x** | **5.5x** |
+
+Decode is the median of the three first file writes (the first request of a session that outputs at least 1,500 tokens). Cold prefill is the first request of the first session, with nothing cached; later sessions in one server reuse the prefix. When the model re-emits the file it just wrote, `amd-infer` reaches 368 tok/s and llama.cpp with DSpark 38-43 tok/s.
+
+Setup details:
+- `amd-infer`: `ie-serve` from `main` with `Inkling-2-Mini-Uncensored-IQ3_XXS-fast.gguf`, 96K f16 KV, the repo's DSpark drafter (`--dspark`, 5 drafts) or no drafting.
+- llama.cpp: `llama-server -c 40960 -ngl 99 -fa on -ctk f16 -ctv f16 -np 1 --jinja` with AtomicChat's `Inkling-2-Mini-AD-IQ3_XXS.gguf`. DSpark rows add `-md dspark-Inkling-2-Mini-BF16-mainline.gguf --spec-type draft-dspark --spec-draft-n-max 3|5 -ngld 99` with the drafter from [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF). The ROCm build runs with the ROCm SDK from `.rocm-venv` on `PATH`.
+- The agent prompt is 24.1K tokens for `amd-infer` and 25.7K for llama.cpp.
+- Per-row medians and the individual runs are in [docs/llamacpp-comparison.json](docs/llamacpp-comparison.json). `llama-bench -p` is not used: it feeds random tokens, which route an MoE to nearly every expert, and measures about 300 tok/s on this model against about 1,000 tok/s on a real prompt.
 
 ### Saluki-27B (`Qwen3.8 IQ2-mix`, 128K, 16 GB)
 
