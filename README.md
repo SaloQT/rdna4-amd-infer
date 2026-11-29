@@ -108,7 +108,7 @@ All numbers are true host wall clock on one RX 9070 XT 16 GB (Windows 11 WDDM). 
 | **Plain `T=1` Decode** | 90.5 tok/s | 109.2 tok/s | **127.3 tok/s** (`7.65 ms` GPU, R89; `126.6` R51) | **+40.6%** (`+16.6%` R00) |
 | **DSpark Short Code (233)** | ~230 tok/s | 281.5 tok/s | **320.0 tok/s** (`1.01 ms` draft, `19.9 ms` ver, R89; `319.3` R51) | **+13.7%** vs R00 |
 | **DSpark 16K Decode** | - | 138.6 tok/s | **170.7 tok/s** (`170.5` R89, `17.5 ms` T=8) | **+23.2%** (`-25.0%` ver) |
-| **Live `ie-serve` Chat** | 118.2 tok/s | 146.7 tok/s | **169.5 tok/s** sampled *(greedy **191.2**)* | **+43.4%** (`+14.7%` greedy) |
+| **Live `ie-serve` Chat** | 118.2 tok/s | 146.7 tok/s | **169.5 tok/s** sampled (R30) *(greedy **191.2**, R51)* | **+43.4%** (`+14.7%` greedy) |
 | **Prefix-Hit TTFT** | - | 2,113 ms (`14` tok) | **226 ms** (`8,192` tok cached) | **9.35x faster** |
 | **CPU Sampling + DRY** | ~0.44 ms/step | 0.399 ms/step | **0.005 ms/step** (`0.006` R51) | **80x faster** |
 | **Launches / Step** | 2,222 | 1,574 | **585** (`753` R52, `0.453 ms` issue) | **-73.7%** (`-62.8%` R00) |
