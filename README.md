@@ -63,7 +63,7 @@ powershell -File serve-inkling2.ps1 -Ctx 262144  # Inkling-2-Mini (256K q4rot gl
 powershell -File serve-saluki.ps1                # Saluki-27B (128K q8 KV + MTP7)
 ```
 
-### Linux (ROCm + Clang 18+)
+### Linux (ROCm + Clang 22+)
 ```bash
 cd engine && make
 ./build/ie-serve ../models/MODEL.gguf \
