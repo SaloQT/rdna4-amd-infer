@@ -62,7 +62,7 @@ cd engine && make
   --backend gpu --hsaco build/ie_kernels.hsaco --port 8090
 ```
 
-Model weights are not included: bring your own GGUFs. Long-context and vision options are in the [technical notes](docs/technical-notes.md).
+Model weights are not included: bring your own GGUFs. Inkling-2-Mini files from llama.cpp's converter (for example AtomicChat's) and this repo's own layout both load, and the server prints the loop it found at start-up ([details](engine/SERVE.md#inkling-2-mini-gguf-layouts)). Long-context and vision options are in the [technical notes](docs/technical-notes.md).
 
 ## <img src="docs/icons/gauge.svg" width="20" height="20" align="absmiddle" alt=""/> RX 9070 XT benchmarks
 

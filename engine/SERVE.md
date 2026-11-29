@@ -69,6 +69,17 @@ Note: if `--host` is not 127.0.0.1, every device on the network that can reach t
 
 The role in `messages` can be system, user, assistant or tool (developer is treated as system). Content may be a string or an array of OpenAI content parts (`text`, plus `image_url` when `--mmproj` is loaded).
 
+### Inkling-2-Mini GGUF layouts
+
+Inkling-2-Mini runs a block of its layers three times (the loop: 24 physical layers, 48 layer visits). `ie-serve` and `ie-run` load two GGUF layouts of it, and the same weights give the same logits in both:
+
+- the engine's own (`general.architecture = inkling2`): `num_loops`, `loop.core_start`, `loop.core_end`, and the combined `loop_res_query.weight` and `loop_kv_res_query.weight` tensors;
+- llama.cpp's converter (`inkling2_loop`, for example AtomicChat's GGUFs): `loop.count`, `loop.start`, `loop.end`, and one `blk.N.loop_msg_query.weight` (`dim x 4`: the q, k, v and ffn queries) per core layer.
+
+At load the engine prints the loop it found, for example `inkling2: loop 3x over layers 6..18 (48 layer visits, 24 physical)`. It refuses a file that has loop tensors but no loop metadata, and a file with `loop.varying` set (variable-depth loops are not supported). Without its loop the model still produces text, but the text degenerates into repetition.
+
+`tools/check_inkling_loop_layouts.sh` (part of `make test`) checks both layouts and both refusals on a tiny model, on the CPU backend.
+
 ### Multimodal vision (`--mmproj`)
 
 When started with `--mmproj FILE`, `ie-serve` auto-detects the projector architecture from `clip.vision.projector_type` (`qwen3vl` for Qwen3.5/Saluki, `inkling2v` for Inkling-2-Mini) and accepts OpenAI `image_url` content parts (`data:image/...;base64,...` or `file://` URLs; decoded via Windows WIC on Windows, or via host embeddings in tests):
