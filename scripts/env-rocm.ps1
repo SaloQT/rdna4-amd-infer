@@ -26,22 +26,42 @@ $env:HIP_PATH = $coreBin
 # The engine opens HIP device 0. On a board whose first HIP device is the
 # integrated GPU (for example a Ryzen iGPU next to the RX 9070 XT), pick the
 # gfx1201 discrete device unless HIP_VISIBLE_DEVICES is already set.
-if (-not $env:HIP_VISIBLE_DEVICES) {
+# IE_HIP_DEVICE=N (or HIP_VISIBLE_DEVICES=N) skips the detection.
+if ($env:IE_HIP_DEVICE -and -not $env:HIP_VISIBLE_DEVICES) {
+    $env:HIP_VISIBLE_DEVICES = $env:IE_HIP_DEVICE
+    Write-Host "[rocm] HIP_VISIBLE_DEVICES=$($env:HIP_VISIBLE_DEVICES) (IE_HIP_DEVICE)"
+} elseif (-not $env:HIP_VISIBLE_DEVICES) {
     $hipInfo = Join-Path $coreBin 'hipInfo.exe'
     if (Test-Path $hipInfo) {
-        $idx = -1; $integrated = ''; $pick = $null
-        try {
-            foreach ($line in @(& $hipInfo 2>$null)) {
-                if ($line -match '^device#\s+(\d+)') { $idx = [int]$Matches[1] }
-                elseif ($line -match '^isIntegrated:\s+(\d+)') { $integrated = $Matches[1] }
-                elseif ($line -match '^gcnArchName:\s+(gfx\S+)') {
-                    if ($null -eq $pick -and $Matches[1] -eq 'gfx1201' -and $integrated -eq '0') { $pick = $idx }
+        # hipInfo can transiently return nothing while a previous server is
+        # still releasing the GPU, so retry; parse the device blocks instead
+        # of assuming a field order.
+        $devices = @()
+        for ($try = 0; $try -lt 3 -and $devices.Count -eq 0; $try++) {
+            if ($try) { Start-Sleep -Seconds 2 }
+            $cur = $null
+            $devices = @()
+            try {
+                foreach ($line in @(& $hipInfo 2>$null)) {
+                    if ($line -match '^device#\s+(\d+)') {
+                        if ($cur) { $devices += $cur }
+                        $cur = [pscustomobject]@{ idx = [int]$Matches[1]; arch = ''; integrated = '' }
+                    } elseif ($cur) {
+                        if ($line -match '^isIntegrated:\s+(\d+)') { $cur.integrated = $Matches[1] }
+                        elseif ($line -match '^gcnArchName:\s+(gfx\S+)') { $cur.arch = $Matches[1] }
+                    }
                 }
-            }
-        } catch { }
-        if ($null -ne $pick) {
-            $env:HIP_VISIBLE_DEVICES = "$pick"
-            Write-Host "[rocm] HIP_VISIBLE_DEVICES=$pick (discrete gfx1201)"
+                if ($cur) { $devices += $cur }
+            } catch { }
+        }
+        $pick = $devices | Where-Object { $_.arch -eq 'gfx1201' -and $_.integrated -eq '0' } | Select-Object -First 1
+        if (-not $pick) { $pick = $devices | Where-Object { $_.arch -eq 'gfx1201' } | Select-Object -First 1 }
+        if ($pick) {
+            $env:HIP_VISIBLE_DEVICES = "$($pick.idx)"
+            Write-Host "[rocm] HIP_VISIBLE_DEVICES=$($pick.idx) (discrete $($pick.arch))"
+        } else {
+            $seen = ($devices | ForEach-Object { "$($_.idx)=$($_.arch)" }) -join ', '
+            Write-Warning "no gfx1201 HIP device found (seen: $seen); set IE_HIP_DEVICE=N to pick one"
         }
     }
 }
