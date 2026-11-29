@@ -62,22 +62,17 @@ Note: if `--host` is not 127.0.0.1, every device on the network that can reach t
 ### DSpark drafter for Inkling-2-Mini
 
 No published GGUF is written in the `dspark` layout that `--dspark` reads: Unsloth and AtomicChat
-ship the same 3-layer head in llama.cpp's `dflash` layout. `engine/tools/convert_dspark_gguf.py`
-rewrites Unsloth's 54-tensor file into it (header only, plus BF16 -> Q8_0 for the head matrices the
-dspark GEMV kernels read as Q8_0):
+ship the same 3-layer head in llama.cpp's `dflash` layout. `scripts/inkling2_dspark_convert.py` builds
+the `dspark` file from `mtp.safetensors` and `config.json` of thinkingmachines/Inkling-2-Mini
+(`--type Q4_K` by default, or `Q8_0`; `--ggml-dir` is a llama.cpp release folder):
 
 ```bash
-python engine/tools/convert_dspark_gguf.py dspark-Inkling-2-Mini-Q8_0_Old.gguf \
-    models/DSpark/Inkling-2-Mini-DSpark-Q8_0.gguf
+python scripts/inkling2_dspark_convert.py mtp.safetensors config.json \
+    models/DSpark/Inkling-2-Mini-DSpark-Q4_K.gguf --ggml-dir /path/to/llama-bNNNNN-bin-win-vulkan-x64
 ```
 
-From the original checkpoint (`mtp.safetensors` and `config.json` of thinkingmachines/Inkling-2-Mini),
-`scripts/inkling2_dspark_convert.py ... [--type Q4_K|Q8_0]` writes the same file; its `--type Q8_0` output
-is byte-identical to the one above.
-
-`serve-inkling2.ps1` then finds it automatically (`models\DSpark\Inkling-2-Mini-DSpark-Q8_0.gguf`,
-`-Dspark PATH` overrides). The converted head keeps the greedy output identical to plain decoding
-(checked over 128 tokens) and raises the measured chat rate from 107.9 to 161.5 tok/s at 96K context.
+`serve-inkling2.ps1` then finds it automatically (`models\DSpark\Inkling-2-Mini-DSpark-Q4_K.gguf`, else
+`...-Q8_0.gguf`; `-Dspark PATH` overrides).
 
 ## 3. API
 
