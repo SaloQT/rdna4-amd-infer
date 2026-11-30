@@ -669,7 +669,10 @@ static uint8_t *decode_png_rgb(const uint8_t *data, size_t nbytes, uint32_t *ow,
     png_image_free(&img);
     return NULL;
   }
-  img.format = PNG_FORMAT_RGB;
+  /* Read RGBA and drop alpha, like the WIC conversion to 24bppRGB. Asking
+   * libpng for RGB with a NULL background would composite onto whatever the
+   * buffer holds. */
+  img.format = PNG_FORMAT_RGBA;
   uint8_t *rgb = malloc(PNG_IMAGE_SIZE(img));
   if (!rgb) {
     png_image_free(&img);
@@ -681,6 +684,12 @@ static uint8_t *decode_png_rgb(const uint8_t *data, size_t nbytes, uint32_t *ow,
     free(rgb);
     png_image_free(&img);
     return NULL;
+  }
+  const size_t npx = (size_t)img.width * img.height;
+  for (size_t i = 0; i < npx; i++) {
+    rgb[i * 3 + 0] = rgb[i * 4 + 0];
+    rgb[i * 3 + 1] = rgb[i * 4 + 1];
+    rgb[i * 3 + 2] = rgb[i * 4 + 2];
   }
   *ow = img.width, *oh = img.height;
   png_image_free(&img);
@@ -716,14 +725,16 @@ static uint8_t *decode_jpeg_rgb(const uint8_t *data, size_t nbytes, uint32_t *ow
   jpeg_create_decompress(&cinfo);
   jpeg_mem_src(&cinfo, (unsigned char *)(uintptr_t)data, (unsigned long)nbytes);
   jpeg_read_header(&cinfo, TRUE);
+  /* Check the header size before jpeg_start_decompress: for progressive files
+   * it allocates and zeroes coefficient buffers for the whole image. */
+  if (!cinfo.image_width || !cinfo.image_height || cinfo.image_width > 16384u || cinfo.image_height > 16384u) {
+    snprintf(err, errn, "invalid image dimensions %ux%u", (unsigned)cinfo.image_width, (unsigned)cinfo.image_height);
+    jpeg_destroy_decompress(&cinfo);
+    return NULL;
+  }
   cinfo.out_color_space = JCS_RGB;
   jpeg_start_decompress(&cinfo);
   const uint32_t w = cinfo.output_width, h = cinfo.output_height;
-  if (!w || !h || w > 16384u || h > 16384u) {
-    jpeg_destroy_decompress(&cinfo);
-    snprintf(err, errn, "invalid image dimensions %ux%u", (unsigned)w, (unsigned)h);
-    return NULL;
-  }
   const size_t stride = (size_t)w * 3u;
   rgb = malloc(stride * h);
   if (!rgb) {
