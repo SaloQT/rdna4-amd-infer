@@ -7,12 +7,16 @@
  *    for several shapes (lanes with 1 and 2+ steps, rows not a multiple of 8);
  *  - the CPU GEMV of a GGUF Q2_0 matrix (MAT_RAWQ, kernels/ie_iqraw.inc)
  *    against the formula of ggml's dequantize_row_q2_0, with all four 2-bit
- *    codes (code 3 = +2 is unused by Ternary Bonsai but valid in the format). */
+ *    codes (code 3 = +2 is unused by Ternary Bonsai but valid in the format);
+ *  - the Hadamard rotation of core/ie_hadq.h (OP_HADQ before its Q8) against
+ *    the dense normalized Sylvester-Walsh-Hadamard product in double, with and
+ *    without the GDN tiled -> grouped permutation, and its round trips. */
 #include <math.h>
 #include <string.h>
 
 #include "../core/ie_core.h"
 #include "../core/ie_ext.h"
+#include "../core/ie_hadq.h"
 #include "../src/backend.h"
 #include "../src/common.h"
 
@@ -68,6 +72,13 @@ static double w_q2_0(const uint8_t *b, int j) {
   memcpy(&h, b, 2);
   const int c = (b[2 + j / 4] >> (2 * (j % 4))) & 3;
   return (double)ie_f16_to_f32(h) * (c - 1);
+}
+
+/* (-1)^popcount(r & c): the sign of H[r][c] */
+static double h_sign(uint32_t r, uint32_t c) {
+  uint32_t v = r & c, p = 0;
+  for (; v; v >>= 1) p ^= v & 1u;
+  return p ? -1.0 : 1.0;
 }
 
 /* src/cpu.c: the MAT_RAWQ GEMV (not in backend.h; cpu_gemv_any dispatches to it) */
@@ -172,6 +183,65 @@ int main(void) {
     if (!c3) tf++; /* the random data must reach code 3 */
     printf("ext_test: Q2_0 GEMV (raw blocks), %u shapes, %u weights with code 3, max rel err (vs sum |terms|) %.2e, %s\n",
            (unsigned)(sizeof shapes / sizeof shapes[0]), c3, worst, tf ? "FAIL" : "pass");
+    fails += tf;
+  }
+
+  /* core/ie_hadq.h: y = H (D (P x)) against y[i] = sum_c H[i][c] d[c] xp[c] per block in double, H[i][c] =
+   * (-1)^popcount(i & c) / sqrt(bs), xp the input permuted by the explicit loop xp[(k rep + r) hd + d] =
+   * x[(r nk + k) hd + d] (tiled -> grouped, nk 0: none). Then H twice (no signs) gives x back, and the embedding
+   * inverse D (H z) followed by the forward H (D .) gives z back. */
+  {
+    static const uint32_t cases[][5] = {/* n, bs, nk, rep, hd */
+                                        {1024, 128, 0, 0, 0},   {2048, 1024, 0, 0, 0}, {1536, 128, 4, 3, 128},
+                                        {6144, 1024, 16, 3, 128}, {768, 256, 2, 3, 128}, {1024, 1024, 2, 2, 256}};
+    int tf = 0;
+    double worst = 0, worst_rt = 0;
+    for (unsigned cs = 0; cs < sizeof cases / sizeof cases[0]; cs++) {
+      const uint32_t n = cases[cs][0], bs = cases[cs][1], nk = cases[cs][2], rep = cases[cs][3], hd = cases[cs][4];
+      float *x = malloc(n * 4), *s = malloc(n * 4), *y = malloc(n * 4), *xp = malloc(n * 4), *z = malloc(n * 4);
+      for (uint32_t i = 0; i < n; i++) x[i] = 2.0f * frnd(), s[i] = (rnd() & 1u) ? -1.0f : 1.0f;
+      if (nk) {
+        for (uint32_t k = 0; k < nk; k++)
+          for (uint32_t r = 0; r < rep; r++)
+            for (uint32_t d = 0; d < hd; d++) xp[(k * rep + r) * hd + d] = x[(r * nk + k) * hd + d];
+      } else {
+        memcpy(xp, x, n * 4);
+      }
+      const float sc = ie_hadq_scale(bs);
+      ie_hadq_f32(x, s, y, n, bs, sc, nk, rep, hd);
+      for (uint32_t i = 0; i < n; i++) {
+        const uint32_t b0 = i / bs * bs;
+        double ref = 0, mag = 0;
+        for (uint32_t c = 0; c < bs; c++) {
+          const double t = h_sign(i - b0, c) / sqrt((double)bs) * s[b0 + c] * xp[b0 + c];
+          ref += t, mag += fabs(t);
+        }
+        const double err = fabs(ref - y[i]) / (mag > 0 ? mag : 1);
+        if (err > worst) worst = err;
+        if (err > 1e-5) tf++;
+      }
+      /* H H = I */
+      memcpy(z, x, n * 4);
+      ie_hadq_fwht(z, n, bs, sc);
+      ie_hadq_fwht(z, n, bs, sc);
+      for (uint32_t i = 0; i < n; i++) {
+        const double err = fabs((double)z[i] - x[i]) / (1.0 + fabs(x[i]));
+        if (err > worst_rt) worst_rt = err;
+        if (err > 1e-5) tf++;
+      }
+      /* the forward rotation (no permutation) undoes the embedding inverse */
+      memcpy(z, x, n * 4);
+      ie_hadq_inv_f32(z, s, n, bs, sc);
+      ie_hadq_f32(z, s, y, n, bs, sc, 0, 0, 0);
+      for (uint32_t i = 0; i < n; i++) {
+        const double err = fabs((double)y[i] - x[i]) / (1.0 + fabs(x[i]));
+        if (err > worst_rt) worst_rt = err;
+        if (err > 1e-5) tf++;
+      }
+      free(x), free(s), free(y), free(xp), free(z);
+    }
+    printf("ext_test: Hadamard rotation (core/ie_hadq.h), %u cases, max rel err (vs sum |terms|) %.2e, round trips %.2e, %s\n",
+           (unsigned)(sizeof cases / sizeof cases[0]), worst, worst_rt, tf ? "FAIL" : "pass");
     fails += tf;
   }
   return fails != 0;

@@ -16,6 +16,7 @@
 
 #include "../core/ie_core.h"
 #include "../core/ie_ext.h"
+#include "../core/ie_hadq.h"
 #include "backend.h"
 #include "common.h"
 
@@ -39,6 +40,7 @@ typedef struct {
   float *snap_ring[IE_SNAP_MAX], *snap_st[IE_SNAP_MAX]; /* the prompt cache snapshots (cpu_snap) */
   float *snap_sc[IE_SNAP_MAX];
   float *snap_kv[IE_SNAP_MAX];                /* and the KV rings of the sliding window layers (flint) */
+  float *hq; /* OP_HADQ: the rotated f32 input before its Q8 (the largest n of the graph's OP_HADQ ops) */
   int dump; /* IE_DUMP_OPS=1: print every op's output (debug only) */
 } cpu_backend;
 
@@ -621,6 +623,10 @@ backend *cpu_open(const model *m, const graph *g) {
   b->ring = ie_alloc((size_t)m->n_rec * 4 * m->conv_dim * 4 + 4);
   b->st = ie_alloc((size_t)m->n_rec * m->n_vh * m->sd * m->sd * 4 + 4);
   b->sc_ring = ie_alloc((size_t)m->sc_tot * 4u * 4u + 4u);
+  u32 hq_n = 0;
+  for (u32 i = 0; i < g->n_ops; i++)
+    if (g->ops[i].kind == OP_HADQ && g->ops[i].n > hq_n) hq_n = g->ops[i].n;
+  b->hq = hq_n ? ie_alloc((size_t)hq_n * 4u) : NULL;
   return &b->base;
 }
 
@@ -632,6 +638,7 @@ static void cpu_close(backend *bk) {
   free(b->ring);
   free(b->st);
   free(b->sc_ring);
+  free(b->hq);
   for (int k = 0; k < IE_SNAP_MAX; k++) free(b->snap_ring[k]), free(b->snap_st[k]), free(b->snap_sc[k]), free(b->snap_kv[k]);
   free(b);
 }
@@ -670,6 +677,10 @@ static uint32_t cpu_step(backend *bk, uint32_t tok, uint32_t pos, float *logits,
         if (qo) cpu_quant_q8(bb, qo, o->n / 32);
         break;
       case OP_QUANT: cpu_quant_q8(a, (uint8_t *)bb, o->n / 32); break;
+      case OP_HADQ: /* the rotated input of a Hadamard-folded matrix (core/ie_hadq.h), then Q8 as OP_QUANT */
+        ie_hadq_f32(a, o->v->f, B->hq, o->n, o->hbs, o->escale, o->hnk, o->hrep, o->hhd);
+        cpu_quant_q8(B->hq, (uint8_t *)bb, o->n / 32);
+        break;
       case OP_GEMV_Q4:
       case OP_GEMV_IQ4NL:
       case OP_GEMV_Q4K:
