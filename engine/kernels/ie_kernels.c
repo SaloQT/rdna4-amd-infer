@@ -7286,6 +7286,23 @@ KERNEL_CALL ie_gemv_raw_iq3s_tr(const G u8 *q, const G u8 *xq, G float *y, u32 r
  * four ggml blocks (72 bytes; tag IE_RQ_Q2_0, kernels/ie_iqraw.inc). The one-token and the 2-to-8-token kernels, with
  * the arguments, row map and sums of the other raw types (ie_gemv_raw_iq3s, ie_gemv_raw_iq3s_tr), so the two agree
  * bitwise. src/hip.c launches nothing else for this type (no _tr4/_tr8/_tr16/_t16, GEMM, fused or multi-matrix kernel). */
+/* gemv_rawq_rows for Q2_0: the same row map, lane loop and wave sum, calling ie_rq_sub_q2_0 itself. The type switches
+ * of ie_iqraw.inc have no Q2_0 case on the device (see ie_rq_bs), so the kernels that switch on a runtime type keep
+ * their code. */
+static inline void gemv_q2_0_rows(u32 g, const G u8 *q, const G u8 *xq, G float *y, u32 rows, u32 nb, const G float *bias,
+                                  const G float *res) {
+  const u32 wv = (u32)__builtin_amdgcn_readfirstlane(tid() >> 5);
+  const u32 r = ie_gemv_row(g, wv), l = lane();
+  if (r < rows) {
+    const u32 mb = nb / 8u;
+    const G u8 *row = rq_uniform(q + (unsigned long)r * mb * IE_RQ_Q2_0_BS);
+    xq = rq_uniform(xq);
+    float acc = 0.0f;
+    for (u32 b = l; b < nb; b += 32u) acc += ie_rq_sub_q2_0(row, (b >> 3u) * IE_RQ_Q2_0_BS, xq, nb, b);
+    acc = wave_tree_f(acc);
+    if (l == 0u) y[r] = epilogue(acc, r, bias, res);
+  }
+}
 KERNEL ie_gemv_raw_q2_0(const G u8 *q, const G u8 *xq, G float *y, u32 rows, u32 nb, u32 type,
                         const G float *bias, const G float *res, const G float *nw, G float *ny, G u8 *nq,
                         float eps, G u32 *count, u32 xs, u32 ys, u32 rs) {
@@ -7293,7 +7310,7 @@ KERNEL ie_gemv_raw_q2_0(const G u8 *q, const G u8 *xq, G float *y, u32 rows, u32
   const G u8 *x = TOKC(xq, xs);
   G float *yy = TOK(y, ys);
   const G float *rr = res ? (const G float *)((const G u8 *)res + (unsigned long)tokid() * rs) : res;
-  gemv_rawq_rows(wgid(), q, x, yy, rows, nb, IE_RQ_Q2_0, bias, rr);
+  gemv_q2_0_rows(wgid(), q, x, yy, rows, nb, bias, rr);
   if (nw) gemv_norm_tail(yy, rows, nw, ny, nq, eps, count);
 }
 KERNEL ie_gemv_raw_q2_0_tr(const G u8 *q, const G u8 *xq, G float *y, u32 rows, u32 nb, u32 T,
@@ -7302,20 +7319,19 @@ KERNEL ie_gemv_raw_q2_0_tr(const G u8 *q, const G u8 *xq, G float *y, u32 rows, 
   (void)nw, (void)ny, (void)nq, (void)eps, (void)count; /* no fused norm */
   const u32 r = ie_gemv_row(wgid(), (u32)__builtin_amdgcn_readfirstlane(tid() >> 5)), l = lane();
   if (r >= rows || T == 0u) return;
-  const u32 mb = nb / 8u, bs = ie_rq_bs(IE_RQ_Q2_0);
+  const u32 mb = nb / 8u, bs = IE_RQ_Q2_0_BS;
   const G u8 *row = q + (unsigned long)r * mb * bs;
   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
   for (u32 b = l; b < nb; b += 32u) { /* the row kernel's sub-block map: all 32 lanes busy */
-    const u32 qb = b >> 3u, sb = b & 7u;
-    const G u8 *blk = row + (unsigned long)qb * bs;
-    if (T > 0u) a0 += ie_rq_dot_sub(IE_RQ_Q2_0, blk, xq, nb, qb, sb);
-    if (T > 1u) a1 += ie_rq_dot_sub(IE_RQ_Q2_0, blk, xq + (unsigned long)xs, nb, qb, sb);
-    if (T > 2u) a2 += ie_rq_dot_sub(IE_RQ_Q2_0, blk, xq + (unsigned long)2u * xs, nb, qb, sb);
-    if (T > 3u) a3 += ie_rq_dot_sub(IE_RQ_Q2_0, blk, xq + (unsigned long)3u * xs, nb, qb, sb);
-    if (T > 4u) a4 += ie_rq_dot_sub(IE_RQ_Q2_0, blk, xq + (unsigned long)4u * xs, nb, qb, sb);
-    if (T > 5u) a5 += ie_rq_dot_sub(IE_RQ_Q2_0, blk, xq + (unsigned long)5u * xs, nb, qb, sb);
-    if (T > 6u) a6 += ie_rq_dot_sub(IE_RQ_Q2_0, blk, xq + (unsigned long)6u * xs, nb, qb, sb);
-    if (T > 7u) a7 += ie_rq_dot_sub(IE_RQ_Q2_0, blk, xq + (unsigned long)7u * xs, nb, qb, sb);
+    const G u8 *blk = row + (unsigned long)(b >> 3u) * bs;
+    if (T > 0u) a0 += ie_rq_sub_q2_0(blk, 0u, xq, nb, b);
+    if (T > 1u) a1 += ie_rq_sub_q2_0(blk, 0u, xq + (unsigned long)xs, nb, b);
+    if (T > 2u) a2 += ie_rq_sub_q2_0(blk, 0u, xq + (unsigned long)2u * xs, nb, b);
+    if (T > 3u) a3 += ie_rq_sub_q2_0(blk, 0u, xq + (unsigned long)3u * xs, nb, b);
+    if (T > 4u) a4 += ie_rq_sub_q2_0(blk, 0u, xq + (unsigned long)4u * xs, nb, b);
+    if (T > 5u) a5 += ie_rq_sub_q2_0(blk, 0u, xq + (unsigned long)5u * xs, nb, b);
+    if (T > 6u) a6 += ie_rq_sub_q2_0(blk, 0u, xq + (unsigned long)6u * xs, nb, b);
+    if (T > 7u) a7 += ie_rq_sub_q2_0(blk, 0u, xq + (unsigned long)7u * xs, nb, b);
   }
   const float v0 = T > 0u ? wave_tree_f(a0) : 0.0f;
   const float v1 = T > 1u ? wave_tree_f(a1) : 0.0f;

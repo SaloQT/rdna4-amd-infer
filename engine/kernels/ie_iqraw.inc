@@ -67,11 +67,14 @@ typedef unsigned long long ie_rq_u64;
  * free value 31 instead (mat.sub; model.c maps the file type). common.h defines the same macro for the host code
  * that does not include this file. A Q2_0 "block" here is four ggml blocks of 64 weights: 4 x 18 = 72 bytes. */
 #define IE_RQ_Q2_0 31u
+#define IE_RQ_Q2_0_BS 72u
 
 /* Bytes of one 256-weight block, 0 if not handled. */
 static inline ie_rq_u32 ie_rq_bs(ie_rq_u32 type) {
   switch (type) {
-    case IE_RQ_Q2_0: return 72u;
+#ifndef __AMDGCN__ /* host only: the Q2_0 kernels use IE_RQ_Q2_0_BS and ie_rq_sub_q2_0 directly, so that the kernels that */
+    case IE_RQ_Q2_0: return 72u; /* switch on a runtime type (ie_gexp_raw*) keep the code they had before Q2_0 */
+#endif
     case IE_RQ_Q2_K: return 84u;
     case IE_RQ_IQ2_XXS: return 66u;
     case IE_RQ_IQ2_XS: return 74u;
@@ -1564,7 +1567,9 @@ static inline float ie_rq_dot_sub(ie_rq_u32 type, IE_RQP *p, IE_RQP *xq, ie_rq_u
     case IE_RQ_IQ3_S: acc += ie_rq_sub_iq3s(p, 0u, xq, nb, b); break;
     case IE_RQ_IQ1_S: acc += ie_rq_sub_iq1s(p, 0u, xq, nb, b); break;
     case IE_RQ_IQ1_M: acc += ie_rq_sub_iq1m(p, 0u, xq, nb, b); break;
+#ifndef __AMDGCN__ /* host only, see ie_rq_bs */
     case IE_RQ_Q2_0: acc += ie_rq_sub_q2_0(p, 0u, xq, nb, b); break;
+#endif
     default: return 0.0f;
   }
   return acc;
@@ -1582,7 +1587,9 @@ static inline float ie_rq_dot_row(ie_rq_u32 type, IE_RQP *row, IE_RQP *xq, ie_rq
     case IE_RQ_IQ3_S: return ie_rq_sub_iq3s(row, (b >> 3u) * 110u, xq, nb, b);
     case IE_RQ_IQ1_S: return ie_rq_sub_iq1s(row, (b >> 3u) * 50u, xq, nb, b);
     case IE_RQ_IQ1_M: return ie_rq_sub_iq1m(row, (b >> 3u) * 56u, xq, nb, b);
-    case IE_RQ_Q2_0: return ie_rq_sub_q2_0(row, (b >> 3u) * 72u, xq, nb, b);
+#ifndef __AMDGCN__ /* host only, see ie_rq_bs */
+    case IE_RQ_Q2_0: return ie_rq_sub_q2_0(row, (b >> 3u) * IE_RQ_Q2_0_BS, xq, nb, b);
+#endif
     default: return 0.0f;
   }
 }
