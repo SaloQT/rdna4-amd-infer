@@ -7281,6 +7281,105 @@ KERNEL_CALL ie_gemv_raw_iq3s_tr(const G u8 *q, const G u8 *xq, G float *y, u32 r
   }
 }
 
+#ifndef IE_MEGA /* Q2_0 runs as separate launches only: no megakernel set lists these */
+/* Q2_0 (Ternary Bonsai: 64 weights in 18 bytes, codes -1/0/+1 times one f16 scale), read as raw 256-weight blocks of
+ * four ggml blocks (72 bytes; tag IE_RQ_Q2_0, kernels/ie_iqraw.inc). The one-token and the 2-to-8-token kernels, with
+ * the arguments, row map and sums of the other raw types (ie_gemv_raw_iq3s, ie_gemv_raw_iq3s_tr), so the two agree
+ * bitwise. src/hip.c launches nothing else for this type (no _tr4/_tr8/_tr16/_t16, GEMM, fused or multi-matrix kernel). */
+KERNEL ie_gemv_raw_q2_0(const G u8 *q, const G u8 *xq, G float *y, u32 rows, u32 nb, u32 type,
+                        const G float *bias, const G float *res, const G float *nw, G float *ny, G u8 *nq,
+                        float eps, G u32 *count, u32 xs, u32 ys, u32 rs) {
+  (void)type;
+  const G u8 *x = TOKC(xq, xs);
+  G float *yy = TOK(y, ys);
+  const G float *rr = res ? (const G float *)((const G u8 *)res + (unsigned long)tokid() * rs) : res;
+  gemv_rawq_rows(wgid(), q, x, yy, rows, nb, IE_RQ_Q2_0, bias, rr);
+  if (nw) gemv_norm_tail(yy, rows, nw, ny, nq, eps, count);
+}
+KERNEL ie_gemv_raw_q2_0_tr(const G u8 *q, const G u8 *xq, G float *y, u32 rows, u32 nb, u32 T,
+                           const G float *bias, const G float *res, const G float *nw, G float *ny, G u8 *nq,
+                           float eps, G u32 *count, u32 xs, u32 ys, u32 rs) {
+  (void)nw, (void)ny, (void)nq, (void)eps, (void)count; /* no fused norm */
+  const u32 r = ie_gemv_row(wgid(), (u32)__builtin_amdgcn_readfirstlane(tid() >> 5)), l = lane();
+  if (r >= rows || T == 0u) return;
+  const u32 mb = nb / 8u, bs = ie_rq_bs(IE_RQ_Q2_0);
+  const G u8 *row = q + (unsigned long)r * mb * bs;
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+  for (u32 b = l; b < nb; b += 32u) { /* the row kernel's sub-block map: all 32 lanes busy */
+    const u32 qb = b >> 3u, sb = b & 7u;
+    const G u8 *blk = row + (unsigned long)qb * bs;
+    if (T > 0u) a0 += ie_rq_dot_sub(IE_RQ_Q2_0, blk, xq, nb, qb, sb);
+    if (T > 1u) a1 += ie_rq_dot_sub(IE_RQ_Q2_0, blk, xq + (unsigned long)xs, nb, qb, sb);
+    if (T > 2u) a2 += ie_rq_dot_sub(IE_RQ_Q2_0, blk, xq + (unsigned long)2u * xs, nb, qb, sb);
+    if (T > 3u) a3 += ie_rq_dot_sub(IE_RQ_Q2_0, blk, xq + (unsigned long)3u * xs, nb, qb, sb);
+    if (T > 4u) a4 += ie_rq_dot_sub(IE_RQ_Q2_0, blk, xq + (unsigned long)4u * xs, nb, qb, sb);
+    if (T > 5u) a5 += ie_rq_dot_sub(IE_RQ_Q2_0, blk, xq + (unsigned long)5u * xs, nb, qb, sb);
+    if (T > 6u) a6 += ie_rq_dot_sub(IE_RQ_Q2_0, blk, xq + (unsigned long)6u * xs, nb, qb, sb);
+    if (T > 7u) a7 += ie_rq_dot_sub(IE_RQ_Q2_0, blk, xq + (unsigned long)7u * xs, nb, qb, sb);
+  }
+  const float v0 = T > 0u ? wave_tree_f(a0) : 0.0f;
+  const float v1 = T > 1u ? wave_tree_f(a1) : 0.0f;
+  const float v2 = T > 2u ? wave_tree_f(a2) : 0.0f;
+  const float v3 = T > 3u ? wave_tree_f(a3) : 0.0f;
+  const float v4 = T > 4u ? wave_tree_f(a4) : 0.0f;
+  const float v5 = T > 5u ? wave_tree_f(a5) : 0.0f;
+  const float v6 = T > 6u ? wave_tree_f(a6) : 0.0f;
+  const float v7 = T > 7u ? wave_tree_f(a7) : 0.0f;
+  if (l == 0u) {
+    G float *y0 = (G float *)((G u8 *)y);
+    if (T > 0u) ((G float *)((G u8 *)y0 + 0ul * ys))[r] = epilogue(v0, r, bias, res ? (const G float *)((const G u8 *)res + 0ul * rs) : res);
+    if (T > 1u) ((G float *)((G u8 *)y0 + ys))[r] = epilogue(v1, r, bias, res ? (const G float *)((const G u8 *)res + rs) : res);
+    if (T > 2u) ((G float *)((G u8 *)y0 + 2ul * ys))[r] = epilogue(v2, r, bias, res ? (const G float *)((const G u8 *)res + 2ul * rs) : res);
+    if (T > 3u) ((G float *)((G u8 *)y0 + 3ul * ys))[r] = epilogue(v3, r, bias, res ? (const G float *)((const G u8 *)res + 3ul * rs) : res);
+    if (T > 4u) ((G float *)((G u8 *)y0 + 4ul * ys))[r] = epilogue(v4, r, bias, res ? (const G float *)((const G u8 *)res + 4ul * rs) : res);
+    if (T > 5u) ((G float *)((G u8 *)y0 + 5ul * ys))[r] = epilogue(v5, r, bias, res ? (const G float *)((const G u8 *)res + 5ul * rs) : res);
+    if (T > 6u) ((G float *)((G u8 *)y0 + 6ul * ys))[r] = epilogue(v6, r, bias, res ? (const G float *)((const G u8 *)res + 6ul * rs) : res);
+    if (T > 7u) ((G float *)((G u8 *)y0 + 7ul * ys))[r] = epilogue(v7, r, bias, res ? (const G float *)((const G u8 *)res + 7ul * rs) : res);
+  }
+}
+#endif
+
+#ifndef IE_MEGA /* OP_HADQ runs as a separate launch only: no megakernel set lists it */
+/* ie_hadq_src of core/ie_hadq.h: the input element that element i reads under the tiled -> grouped head order of the
+ * Gated DeltaNet output (nk key heads, rep value heads per key head, hd values per head; nk == 0: i itself). */
+static inline u32 hadq_src(u32 i, u32 nk, u32 rep, u32 hd) {
+  if (!nk) return i;
+  const u32 d = i % hd, g = i / hd;
+  return ((g % rep) * nk + g / rep) * hd + d;
+}
+/* OP_HADQ (src/model.h): the Q8 input of a Hadamard-folded matrix (Ternary Bonsai), y = H (D (P x)) quantized as
+ * ie_quant_q8 quantizes, with the float operations of the host model core/ie_hadq.h in its order, so the record is
+ * the one cpu_quant_q8 writes from ie_hadq_f32. Workgroup g of token tokid() (grid y, byte strides xs and qs) does
+ * Hadamard block g: the hbs consecutive elements from g hbs (hbs a power of two, 32 .. 4096, held in hq_y):
+ *  1. element j of the block = x[hadq_src(g hbs + j)] * s[g hbs + j], an exact multiply by +-1, into LDS;
+ *  2. the butterfly stages h = 1, 2, .., hbs / 2: pair p < hbs / 2 is (j, j + h) with
+ *     j = ((p & ~(h - 1)) << 1) | (p & (h - 1)), so the pairs of the stage are those with (j & h) == 0, each once
+ *     (any thread order gives the same values); (u, v) becomes (u + v, u - v), one rounding each; a barrier ends
+ *     every stage;
+ *  3. wave w quantizes sub-blocks w, w + 8, .. of 32 elements with quant_wave, each element first multiplied by
+ *     scale (the host's last step), into Q8 block g hbs / 32 + sub-block of the record of the n-element vector. */
+static LDS float hq_y[4096];
+KERNEL ie_hadq(const G float *x, const G float *s, G u8 *q, u32 n, u32 hbs, float scale, u32 nk, u32 rep, u32 hd,
+               u32 xs, u32 qs) {
+#pragma clang fp contract(off)
+  x = TOKC(x, xs), q = TOK(q, qs);
+  const u32 b0 = wgid() * hbs;
+  for (u32 j = tid(); j < hbs; j += NT) hq_y[j] = x[hadq_src(b0 + j, nk, rep, hd)] * s[b0 + j];
+  lbarrier();
+  for (u32 h = 1u; h < hbs; h <<= 1) {
+    for (u32 p = tid(); p < (hbs >> 1); p += NT) {
+      const u32 j = ((p & ~(h - 1u)) << 1) | (p & (h - 1u));
+      const float u = hq_y[j], v = hq_y[j + h];
+      hq_y[j] = u + v;
+      hq_y[j + h] = u - v;
+    }
+    lbarrier();
+  }
+  const u32 nb = n >> 5, sb = hbs >> 5;
+  for (u32 k = tid() >> 5; k < sb; k += 8u) quant_wave(hq_y[k * 32u + lane()] * scale, wgid() * sb + k, q, nb);
+}
+#endif
+
 #ifndef IE_MEGA /* not in the megakernel (its sets list the _tr kernels; src/hip.c keeps those for megakernel runs) */
 #ifndef IE_RQ_Q8_0
 #define IE_RQ_Q8_0 8u

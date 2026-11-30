@@ -283,6 +283,8 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_GEMV_RAW_TR16_M, K_GEMV_RAW_SWIGLU_TR16, K_ATTN_LONG_MP, K_Q_SCALE_F16, K_GEMV_Q4K_SWIGLU,
        K_GEMV_IQ4NL, K_GEMV_IQ4NL_TR, K_GEXP_RAW, K_GEXP_RAW_T, K_GEMM_RQ_EXP_IQ3XXS, K_ADD_T, K_KV_T,
        K_VCLIP, K_ATTN_RES, K_LOOP_GATE, K_SCONV, K_SCONV_RING, K_REL_ATTN, K_REL_ATTN_PF, K_SITU, K_LOGIT_CAP,
+       K_GEMV_RAW_Q2_0, K_GEMV_RAW_Q2_0_TR, /* Q2_0: its own pair, outside the raw families' ranges and offsets */
+       K_HADQ, /* OP_HADQ: the rotated Q8 input of Hadamard-folded weights */
        K_SALUKI_LORA_B, K_SALUKI_IQ2XXS_TR8, K_SALUKI_ATTN_LONG_MP, K_SALUKI_IQ1S_Q8_TR8, K_SALUKI_GDN1P,
        K_SALUKI_IQ2S_TR8, K_SALUKI_IQ1S_TR8, K_SALUKI_IQ1S_DOWN_TR8, K_SALUKI_LORA_B_T32, K_SALUKI_IQ2XXS_TR9,
        K_SALUKI_LORA_A_T4, K_SALUKI_LORA_A_T1, K_SALUKI_LORA_A_V4,
@@ -431,6 +433,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_gemv_iq4nlq8", "ie_gemv_iq4nlq8_tr", "ie_gexp_raw", "ie_gexp_raw_t", "ie_gemm_rq_exp_iq3xxs",
                "ie_add_t", "ie_kv_store_t", "ie_vclip", "ie_attn_res", "ie_loop_gate", "ie_sconv",
                "ie_sconv_ring_store", "ie_rel_attn", "ie_rel_attn_pf", "ie_situ", "ie_logit_cap",
+               "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
                "ie_saluki_lora_b", "ie_saluki_iq2xxs_tr8_r4", "ie_saluki_attn_long_mp", "ie_saluki_iq1s_q8_tr8", "ie_saluki_gdn1p",
                "ie_saluki_iq2s_tr8", "ie_saluki_iq1s_tr8", "ie_saluki_iq1s_down_tr8", "ie_saluki_lora_b_t32", "ie_saluki_iq2xxs_tr9",
                "ie_saluki_lora_a_t4", "ie_saluki_lora_a_t1", "ie_saluki_lora_a_v4",
@@ -822,6 +825,8 @@ typedef struct {
   int has_swiglu_tr16;     /* the code object has ie_gemv_raw_swiglu_tr16 (fused gate+up+SwiGLU+Q8, 10..16 tokens) */
   int has_q_scale_f16;     /* the code object has ie_q_scale_f16 (scaled fp16 Q prepass for 4-WG/WGP ie_attn_pl) */
   int has_q4k_swiglu;      /* the code object has ie_gemv_q4k_swiglu (fused MAT_Q4K gate+up+SwiGLU+Q8, T <= 16) */
+  int has_q20;             /* the code object has ie_gemv_raw_q2_0 and ie_gemv_raw_q2_0_tr (Q2_0 raw weights) */
+  int has_hadq;            /* the code object has ie_hadq (OP_HADQ: Hadamard-rotated weights) */
   int attn_long;           /* use ie_attn_long for the tokens at positions >= long_min (hd 256; IE_ATTN_LONG=0: never) */
   u32 long_min;            /* IE_ATTN_LONG_MIN: the first position that ie_attn_long computes */
   u32 *at_gcount;          /* ie_attn_long: finished splits per group, [token][head][group] (device, zero) */
@@ -3101,7 +3106,24 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_q4k_swiglu = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
     }
+    if (i == K_GEMV_RAW_Q2_0 || i == K_GEMV_RAW_Q2_0_TR) { /* optional: only Q2_0 models need them */
+      const int ok = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
+      b->has_q20 = i == K_GEMV_RAW_Q2_0 ? ok : b->has_q20 && ok;
+      continue;
+    }
+    if (i == K_HADQ) { /* optional: only models with Hadamard-rotated weights need it */
+      b->has_hadq = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
+      continue;
+    }
     HIP(H.ModuleGetFunction(&b->k[i], b->mod, kname[i]));
+  }
+  for (uint32_t i = 0; i < g->n_ops; i++) { /* the graph is fixed: refuse an OP_HADQ that ie_hadq cannot run, before any upload */
+    const op *o = &g->ops[i];
+    if (o->kind != OP_HADQ) continue;
+    if (!b->has_hadq) ie_die("Hadamard-rotated weights need ie_hadq, which this ie_kernels.hsaco lacks: rebuild the kernels");
+    if (o->hbs < 32u || o->hbs > 4096u || (o->hbs & (o->hbs - 1u)) || o->n % o->hbs)
+      ie_die("OP_HADQ: Hadamard block size %u of width %u: ie_hadq takes a power of two from 32 to 4096 that divides the width",
+             o->hbs, o->n);
   }
   hsaco_parse_kmeta_mem(b, (const uint8_t *)img, (size_t)sz, 0, K_SALUKI_LORA_B);
   free(img);
@@ -3468,6 +3490,8 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
   const char *mkie = m->arch == ARCH_INKLING2 ? getenv("IE_MK_INKLING") : NULL;
   int mkon = mkie ? (mkie[0] == '1') : (mke && mke[0] == '1');
   if (b->kvq8 || b->kvq4 || b->kvb != 2u || b->kvrot) mkon = 0;
+  if (mkon && m->had_bs) /* ie_hadq and the Q2_0 GEMVs are in no megakernel set: every run would leave it at the first */
+    ie_die("IE_MK=1 does not work with Hadamard-rotated weights (prism.hadamard): run without IE_MK");
   if (mkon) {
     const char *sl = strrchr(hsaco, '/'), *sb = strrchr(hsaco, '\\');
     if (!sl || (sb && sb > sl)) sl = sb;
@@ -4978,7 +5002,9 @@ static u32 tr_tmax(void) {
   return n;
 }
 
-/* The raw-block GEMV kernel of a ggml type (one kernel per format). */
+/* The raw-block GEMV kernel of a ggml type (one kernel per format). The families reached by offsets from it
+ * (_tr, _tr4, _tr8, _tr16, the GEMMs) cover these eight types only; Q2_0 (IE_RQ_Q2_0) has its own two kernels,
+ * K_GEMV_RAW_Q2_0 and K_GEMV_RAW_Q2_0_TR, launched by OP_GEMV_RAW before any of those paths. */
 static int raw_kernel(u32 type) {
   switch (type) {
     case GGML_Q2_K: return K_GEMV_RAW_Q2K;
@@ -4989,7 +5015,7 @@ static int raw_kernel(u32 type) {
     case GGML_IQ2_S: return K_GEMV_RAW_IQ2S;
     case GGML_IQ1_M: return K_GEMV_RAW_IQ1M;
     case GGML_IQ3_S: return K_GEMV_RAW_IQ3S;
-    case IE_RQ_Q2_0: ie_die("Q2_0 weights have no GPU kernels yet: run with --backend cpu");
+    case IE_RQ_Q2_0: ie_die("MAT_RAWQ: Q2_0 weights reached a GPU path that has no Q2_0 kernel");
     default: ie_die("MAT_RAWQ: no GEMV kernel for ggml type %u", type);
   }
 }
@@ -5107,7 +5133,7 @@ static int iq4_tr8_on(void) {
 static int tr8m_type(u32 type) {
   static u32 m = 0;
   if (!m) m = getenv("IE_TR8M_TYPES") ? (u32)strtoul(getenv("IE_TR8M_TYPES"), NULL, 16) : 0x206F0400u;
-  return type < 32u && (m >> type & 1u);
+  return type < 32u && type != IE_RQ_Q2_0 && (m >> type & 1u); /* Q2_0: no multi-matrix kernel, whatever the mask */
 }
 static int tr4m_on(void) {
   static int on = -1;
@@ -5117,7 +5143,7 @@ static int tr4m_on(void) {
 static int tr4m_type(u32 type) {
   static u32 m = 0;
   if (!m) m = getenv("IE_TR4M_TYPES") ? (u32)strtoul(getenv("IE_TR4M_TYPES"), NULL, 16) : 0x206F0400u;
-  return type < 32u && (m >> type & 1u);
+  return type < 32u && type != IE_RQ_Q2_0 && (m >> type & 1u); /* Q2_0: no multi-matrix kernel, whatever the mask */
 }
 static unsigned tr8m_rpw(u32 T) { /* rows per wave of ie_gemv_raw_tr8_m: those of Q2_K (IQ1_S and IQ1_M too at 8 tokens) */
   return tr8_rpw(T, GGML_Q2_K);
@@ -5383,7 +5409,7 @@ static u32 raw_t16_multi(gpu_backend *b, u32 i, u32 i1, u32 T) {
 #define IE_RQ32_T 64u
 #endif
 static int raw_gemm_ok(u32 T, u32 nb, u32 type) {
-  (void)type;
+  if (type == IE_RQ_Q2_0) return 0; /* no Q2_0 GEMM: its prompt chunks take the _tr loop */
   static int on = -1, gmin = -1, rmin = -1;
   if (on < 0) on = !(getenv("IE_RAW_GEMM") && getenv("IE_RAW_GEMM")[0] == '0');
   if (gmin < 0) gmin = getenv("IE_GEMM_MIN") ? atoi(getenv("IE_GEMM_MIN")) : 17;
@@ -5869,6 +5895,13 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         u32 nb = n / 32u, xs = g->bufs[o->a].stride, qs = g->bufs[o->b].stride;
         void *args[] = {&A, &B, &nb, &xs, &qs};
         launch_t(b, K_QUANT, (nb + 7u) / 8u, T, args);
+        break;
+      }
+      case OP_HADQ: { /* one workgroup per Hadamard block and token; gpu_open checked ie_hadq and the block size */
+        u32 hbs = o->hbs, hnk = o->hnk, hrep = o->hrep, hhd = o->hhd, xs = g->bufs[o->a].stride, qs = g->bufs[o->b].stride;
+        float sc = o->escale;
+        void *args[] = {&A, &w0, &B, &n, &hbs, &sc, &hnk, &hrep, &hhd, &xs, &qs};
+        launch_t(b, K_HADQ, n / hbs, T, args);
         break;
       }
       case OP_GEMV_Q4: {
@@ -6389,6 +6422,27 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         u32 rs = o->res >= 0 ? g->bufs[o->res].stride : 0u;
         if (T > 1u && NW) ie_die("MAT_RAWQ GEMV of several tokens: no fused norm");
         void *args[] = {&w1, &A, &B, &rows, &nb, &type, &bias, &R, &NW, &NY, &NQ, &eps, &b->gm_count, &xs, &ys, &rs};
+        if (type == IE_RQ_Q2_0) {
+          /* Q2_0 has two kernels: one token, and up to tr_tmax() tokens per weight read, looped over a verify run or
+           * prompt chunk. None of the paths below (GEMM, t16, _tr4/_tr8/_tr16, Saluki kernels) take this type. */
+          if (!b->has_q20)
+            ie_die("Q2_0 weights need ie_gemv_raw_q2_0 and ie_gemv_raw_q2_0_tr, which this ie_kernels.hsaco lacks: rebuild the kernels");
+          if (T == 1u) {
+            launch(b, K_GEMV_RAW_Q2_0, gemv_groups(rows), args);
+            break;
+          }
+          const u32 tmax = tr_tmax();
+          for (u32 t0 = 0; t0 < T;) {
+            u32 TT = T - t0 < tmax ? T - t0 : tmax;
+            void *At = (void *)((uint8_t *)A + (size_t)t0 * xs);
+            void *Bt = (void *)((uint8_t *)B + (size_t)t0 * ys);
+            void *Rt = R ? (void *)((uint8_t *)R + (size_t)t0 * rs) : NULL;
+            void *ta[] = {&w1, &At, &Bt, &rows, &nb, &TT, &bias, &Rt, &NW, &NY, &NQ, &eps, &b->gm_count, &xs, &ys, &rs};
+            launch(b, K_GEMV_RAW_Q2_0_TR, gemv_groups(rows), ta);
+            t0 += TT;
+          }
+          break;
+        }
         if (T > 1u && raw_gemm_ok(T, nb, type)) {
           /* prompt chunk: ie_gemm_rq_<type> / ie_gemm_rq32_<type>, a weight tile decoded once and multiplied with
            * IE_RQ_T (64) or IE_RQ32_T (32) tokens by the matrix cores (kernels/ie_gemm_raw.inc). */
@@ -6610,6 +6664,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
       case OP_GEMV_EXP: {
         const mat *w = o->w;
         if (w->kind == MAT_RAWQ) {
+          if (w->sub == IE_RQ_Q2_0) ie_die("OP_GEMV_EXP: Q2_0 expert matrices have no GPU kernel");
           if (b->ink_iq3_flute && w->sub == 18u)
             ie_die("OP_GEMV_EXP: FLUTE IQ3_XXS repacked weights reached AoS fallback (T=%u)", T);
           u32 rows = w->rows, nb = w->nb, as = o->astr, bs = o->bstr, type = w->sub, q_bytes = (u32)ie_rawq_bytes(w);
@@ -11460,7 +11515,7 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
                                  k == OP_VCLIP || k == OP_ATTN_RES || k == OP_LOOP_GATE || k == OP_SCONV ||
                                  k == OP_REL_ATTN || k == OP_LOGIT_CAP)
                               :
-                    k == OP_GDN || ((k == OP_GEMV_Q8 || k == OP_GEMV_Q4K || k == OP_GEMV_Q6K || k == OP_GEMV_F32 || k == OP_GEMV_RAW || k == OP_GEMV_IQ4XS) && !nobatch) || k == OP_RMSNORM || k == OP_QUANT || k == OP_SWIGLU ||
+                    k == OP_GDN || ((k == OP_GEMV_Q8 || k == OP_GEMV_Q4K || k == OP_GEMV_Q6K || k == OP_GEMV_F32 || k == OP_GEMV_RAW || k == OP_GEMV_IQ4XS) && !nobatch) || k == OP_RMSNORM || k == OP_QUANT || k == OP_HADQ || k == OP_SWIGLU ||
                     k == OP_QKN_ROPE_KV || k == OP_COPY || k == OP_DF_CONV || k == OP_DF_QKV || k == OP_DF_ATTN || (k == OP_ATTN && (int)T >= gmin) /* the fast (not bitwise) prefill path */
                     || (k == OP_ATTN && b->attn_split && T <= b->at_tmax && b->at_part); /* verify: ie_attn_split_t (bitwise) */
     if (all) launch_op(b, i, 0, toks[0], pos, T, slot, wfrom);
@@ -14689,6 +14744,7 @@ static int op_kernel(const gpu_backend *b, const op *o) {
     case OP_GDN: return K_GDN;
     case OP_RMSNORM: return K_RMSNORM;
     case OP_QUANT: return K_QUANT;
+    case OP_HADQ: return K_HADQ;
     case OP_GEMV_Q4: return K_GEMV_Q4;
     case OP_GEMV_IQ4NL: return K_GEMV_IQ4NL;
     case OP_GEMV_Q4K: return K_GEMV_Q4K;
@@ -14710,7 +14766,7 @@ static int op_kernel(const gpu_backend *b, const op *o) {
     case OP_MOE_SUM: return K_MOE_SUM;
     case OP_MOE_SWIGLU: return K_SWIGLU;
     case OP_GEMV_EXP: return o->w->kind == MAT_RAWQ ? K_GEXP_RAW : K_GEXP;
-    case OP_GEMV_RAW: return raw_kernel(o->w->sub);
+    case OP_GEMV_RAW: return o->w->sub == IE_RQ_Q2_0 ? K_GEMV_RAW_Q2_0 : raw_kernel(o->w->sub);
     case OP_VCLIP: return K_VCLIP;
     case OP_ATTN_RES: return K_ATTN_RES;
     case OP_LOOP_GATE: return K_LOOP_GATE;
