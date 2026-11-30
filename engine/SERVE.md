@@ -32,11 +32,23 @@ On Windows, the two launchers in `engine/` start a server on port 8090:
 ```
 powershell -File serve-inkling2.ps1     # Inkling-2-Mini
 powershell -File serve-saluki.ps1       # Saluki-27B
+powershell -File serve-bonsai.ps1       # Ternary Bonsai 2.5 27B
 ```
 
 `serve-inkling2.ps1` serves `models\Inkling-2-Mini-Uncensored-IQ3_XXS[-fast].gguf` (`-Model PATH` for another file) with a 96K context, f16 KV, 5 DSpark drafts, the split head and `-Effort high`. `-Ctx 262144` selects the 256K profile. DSpark is used only with `-Kv f16`: `-Kv q8` or `-Kv q4` turn it off. The projector is `models\mmproj-Inkling-2-Mini-Q8_0.gguf`, else `models\mmproj-Inkling-2-Mini-Uncensored-F16.gguf` (`-NoVision` skips it). No disk cache is kept unless `-DiskCache DIR` is given.
 
 `serve-saluki.ps1` serves Saluki-27B with a 128K context, q8 KV, `--draft 7 --draft-pmin 0.4`, `IE_MTP_EMBED=1` (the head reads its own token embedding), a disk cache in `cache\prompt`, and `models\mmproj-Underdog-Saluki-27B-1.0-Q8_0.gguf` when that file exists. `-OpenCodeAdapter` and `-OpenCodeThinking` select the coding-agent profiles.
+
+### Ternary Bonsai 2.5 27B (`Q2_0`)
+
+`serve-bonsai.ps1` serves `models\Ternary-Bonsai-2.5-27B-Q2_0.gguf` (`-Model PATH` for another file) with a 32K context (`-Ctx`), q8 KV (`-Kv q4` or `-Kv f16` select the others), `--draft 0`, and the model card's sampling: thinking requests at temperature 1.0 (`--think-temp 1.0`), requests without thinking at 0.7, both with top-k 20 and top-p 0.95. The engine has no presence penalty, so the card's presence-penalty values do not apply.
+
+The file is GGUF type `Q2_0` (64 weights in 18 bytes: an f16 scale and 2-bit codes meaning -1, 0, +1) with `prism.hadamard.*` metadata. The weights listed there were multiplied by sign vectors and a block-wise Walsh-Hadamard matrix before quantization, so the engine applies the same rotation to the activation in front of each of them (the `OP_HADQ` op: signs, then the transform per block, then the Q8 quantization) and to the token embedding rows after the lookup. `ssm_alpha` and `ssm_beta` are not rotated and read the plain activation. The `ssm_out` input is first permuted from the tiled to the grouped head order that file stores. The loader reads the block size, the sign vectors, the weight list and `gdn_v_grouped` from the file; it accepts `prism.hadamard.version` 1 with a separate `output.weight` on `qwen35` models.
+
+- `Q2_0` GEMV kernels: `ie_gemv_raw_q2_0` (one token) and `ie_gemv_raw_q2_0_tr` (up to 8 tokens). Prompts longer than 8 tokens run the second kernel in chunks, so prefill reads the weights once per 8 tokens.
+- `--mtp`, `--dflash`, `--dspark`, `--lora` and `IE_MK=1` stop with an error when the model has rotated weights.
+- The chat template is the Qwen3.8 one (ChatML, `<think>` generation prompt, effort text for `xhigh`, `medium` and `low`), so `--effort` and `--no-think` work as with Saluki.
+- `tools/make_tiny_bonsai_gguf.py` writes a small `qwen35` model with and without the rotation (`--variant plain|hadamard|both`); `tools/cmp_llama_logprobs.py` compares an `ie-run --dump-logits` file with a llama.cpp `llama-server` on the same tokens.
 
 Any model can also be started directly. This example runs Qwen3.8-27B with a DFlash 2 drafter on a 32 GB card:
 
