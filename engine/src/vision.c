@@ -8,6 +8,10 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <wincodec.h>
+#else
+#include <jpeglib.h>
+#include <png.h>
+#include <setjmp.h>
 #endif
 
 #include "backend.h"
@@ -651,9 +655,98 @@ done:
   return rgb;
 }
 #else
+/* Linux: decode PNG (libpng) and JPEG (libjpeg) to packed RGB24. */
+static uint8_t *decode_png_rgb(const uint8_t *data, size_t nbytes, uint32_t *ow, uint32_t *oh, char *err, size_t errn) {
+  png_image img;
+  memset(&img, 0, sizeof img);
+  img.version = PNG_IMAGE_VERSION;
+  if (!png_image_begin_read_from_memory(&img, data, nbytes)) {
+    snprintf(err, errn, "PNG: %s", img.message);
+    return NULL;
+  }
+  if (!img.width || !img.height || img.width > 16384u || img.height > 16384u) {
+    snprintf(err, errn, "invalid image dimensions %ux%u", (unsigned)img.width, (unsigned)img.height);
+    png_image_free(&img);
+    return NULL;
+  }
+  img.format = PNG_FORMAT_RGB;
+  uint8_t *rgb = malloc(PNG_IMAGE_SIZE(img));
+  if (!rgb) {
+    png_image_free(&img);
+    snprintf(err, errn, "out of memory for RGB image");
+    return NULL;
+  }
+  if (!png_image_finish_read(&img, NULL, rgb, 0, NULL)) {
+    snprintf(err, errn, "PNG: %s", img.message);
+    free(rgb);
+    png_image_free(&img);
+    return NULL;
+  }
+  *ow = img.width, *oh = img.height;
+  png_image_free(&img);
+  return rgb;
+}
+
+typedef struct {
+  struct jpeg_error_mgr pub;
+  jmp_buf jb;
+  char msg[JMSG_LENGTH_MAX];
+} ie_jpeg_err;
+
+static void ie_jpeg_error_exit(j_common_ptr cinfo) {
+  ie_jpeg_err *e = (ie_jpeg_err *)cinfo->err;
+  (*cinfo->err->format_message)(cinfo, e->msg);
+  longjmp(e->jb, 1);
+}
+
+static uint8_t *decode_jpeg_rgb(const uint8_t *data, size_t nbytes, uint32_t *ow, uint32_t *oh, char *err, size_t errn) {
+  struct jpeg_decompress_struct cinfo;
+  ie_jpeg_err jerr;
+  uint8_t *volatile rgb = NULL;
+  memset(&cinfo, 0, sizeof cinfo);
+  memset(&jerr, 0, sizeof jerr);
+  cinfo.err = jpeg_std_error(&jerr.pub);
+  jerr.pub.error_exit = ie_jpeg_error_exit;
+  if (setjmp(jerr.jb)) {
+    jpeg_destroy_decompress(&cinfo);
+    free(rgb);
+    snprintf(err, errn, "JPEG: %s", jerr.msg);
+    return NULL;
+  }
+  jpeg_create_decompress(&cinfo);
+  jpeg_mem_src(&cinfo, (unsigned char *)(uintptr_t)data, (unsigned long)nbytes);
+  jpeg_read_header(&cinfo, TRUE);
+  cinfo.out_color_space = JCS_RGB;
+  jpeg_start_decompress(&cinfo);
+  const uint32_t w = cinfo.output_width, h = cinfo.output_height;
+  if (!w || !h || w > 16384u || h > 16384u) {
+    jpeg_destroy_decompress(&cinfo);
+    snprintf(err, errn, "invalid image dimensions %ux%u", (unsigned)w, (unsigned)h);
+    return NULL;
+  }
+  const size_t stride = (size_t)w * 3u;
+  rgb = malloc(stride * h);
+  if (!rgb) {
+    jpeg_destroy_decompress(&cinfo);
+    snprintf(err, errn, "out of memory for RGB image");
+    return NULL;
+  }
+  while (cinfo.output_scanline < cinfo.output_height) {
+    uint8_t *row = rgb + (size_t)cinfo.output_scanline * stride;
+    JSAMPROW rows[1] = { row };
+    jpeg_read_scanlines(&cinfo, rows, 1);
+  }
+  jpeg_finish_decompress(&cinfo);
+  jpeg_destroy_decompress(&cinfo);
+  *ow = w, *oh = h;
+  return rgb;
+}
+
 static uint8_t *decode_image_rgb(vision_ctx *vc, const uint8_t *data, size_t nbytes, uint32_t *ow, uint32_t *oh, char *err, size_t errn) {
-  (void)vc; (void)data; (void)nbytes; (void)ow; (void)oh;
-  snprintf(err, errn, "image decoding requires Windows WIC");
+  (void)vc;
+  if (nbytes >= 8 && !memcmp(data, "\x89PNG\r\n\x1a\n", 8)) return decode_png_rgb(data, nbytes, ow, oh, err, errn);
+  if (nbytes >= 2 && data[0] == 0xFF && data[1] == 0xD8) return decode_jpeg_rgb(data, nbytes, ow, oh, err, errn);
+  snprintf(err, errn, "unsupported image format (PNG or JPEG expected)");
   return NULL;
 }
 #endif

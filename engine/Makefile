@@ -29,11 +29,12 @@ $(B):
 $(B)/ie-run: $(SRC) $(HDR) | $(B)
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDLIBS)
 
-# ie-serve: the OpenAI-compatible HTTP server (SERVE.md)
+# ie-serve: the OpenAI-compatible HTTP server (SERVE.md). Image input decodes
+# PNG and JPEG with libpng/libjpeg outside Windows.
 SERVE_SRC = $(ENGINE_SRC) src/tok.c src/json.c src/chat.c src/vision.c src/serve.c
 SERVE_HDR = $(HDR) src/tok.h src/tok_unicode.h src/json.h src/chat.h src/vision.h
 $(B)/ie-serve: $(SERVE_SRC) $(SERVE_HDR) | $(B)
-	$(CC) $(CFLAGS) -o $@ $(SERVE_SRC) $(LDLIBS) -lpthread
+	$(CC) $(CFLAGS) -o $@ $(SERVE_SRC) $(LDLIBS) -lpthread -lpng -ljpeg
 
 # The prompt cache of gen_run (also in make test, on the CPU)
 $(B)/cache_check: tools/cache_check.c $(ENGINE_SRC) $(HDR) | $(B)
