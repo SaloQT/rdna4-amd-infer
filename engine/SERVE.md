@@ -143,7 +143,7 @@ The loader reads expert tensors of type `IQ3_XXS`, `IQ4_NL`, `IQ4_XS`, `IQ3_S`, 
 
 ### Multimodal vision (`--mmproj`)
 
-When started with `--mmproj FILE`, `ie-serve` auto-detects the projector architecture from `clip.vision.projector_type` (`qwen3vl` for Qwen3.5/Saluki, `inkling2v` for Inkling-2-Mini) and accepts OpenAI `image_url` content parts (`data:image/...;base64,...` or `file://` URLs). Images are decoded with Windows WIC, so image input works on Windows only; on other systems the decoder reports "image decoding requires Windows WIC".
+When started with `--mmproj FILE`, `ie-serve` auto-detects the projector architecture from `clip.vision.projector_type` (`qwen3vl` for Qwen3.5/Saluki, `inkling2v` for Inkling-2-Mini) and accepts OpenAI `image_url` content parts (`data:image/...;base64,...` or `file://` URLs). Images are decoded with Windows WIC on Windows and with libpng/libjpeg on Linux, so image input works on every build; PNG and JPEG are supported and any other format is rejected.
 
 - **Inkling-2-Mini (`inkling2v` RDNA4 WMMA):** Uses 10 `gfx1201` WMMA kernels (`kernels/ie_vision_wmma_r14.inc`; `28.8 - 30.1 ms` @ `640x640`, `49.2 - 50.2 ms` @ `1040x1040`, `73.4 - 75.9 ms` @ `1280x1280` with `mmproj-Inkling-2-Mini-Q8_0.gguf`, up to `26.4x` faster than scalar ViT; see the [technical notes](../docs/technical-notes.md)). Double-buffered async H2D streaming borrows the idle LLM prefill arena (`0.00 MiB` persistent VRAM), keeping 64K FP16 and 256K `q4rot` + DSpark + H38 flat within 16 GB VRAM. `serve-inkling2.ps1` auto-detects `models\mmproj-Inkling-2-Mini-Q8_0.gguf` (`-Mmproj PATH` / `-NoVision` overrides).
 - **Prompt & disk caching:** Repeated images hit an 8-slot in-memory vision embedding LRU cache (`vision: cache hit`), and multi-turn follow-ups reuse cached vision KV rows in RAM. Disk checkpoints stop at the first image position so pre-image system prompts remain disk-cached without writing non-reconstructible vision KV rows to disk.
@@ -380,6 +380,6 @@ Environment variables for testing: `IE_EXTRA_STOP=ID` adds a stop token; `IE_SER
 
 - Only one request runs at a time. Other requests queue.
 - There is one KV cache: a request with another start writes over the positions past its first different token (the checkpoints before that token stay).
-- `stop` strings, `logprobs` and `n > 1` are not supported. `tool_choice` only recognizes `"none"`; forcing a call to a specific tool is not supported. Images require `--mmproj` and Windows (WIC decodes `data:image/...` / `file://` URLs).
+- `stop` strings, `logprobs` and `n > 1` are not supported. `tool_choice` only recognizes `"none"`; forcing a call to a specific tool is not supported. Images require `--mmproj`; PNG and JPEG are decoded from `data:image/...` / `file://` URLs.
 - Only GPT2 byte-level vocabularies are supported. Chat templates: ChatML (Qwen2, Qwen3.5, Qwen3.8), Inkling-2-Mini, flint and MiMo v2.6.
 - It listens on IPv4 addresses only.
