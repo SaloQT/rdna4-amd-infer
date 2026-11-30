@@ -14,7 +14,10 @@
 /* GGML tensor types that the engine reads. */
 enum { GGML_F32 = 0, GGML_F16 = 1, GGML_Q4_0 = 2, GGML_Q8_0 = 8, GGML_Q2_K = 10, GGML_Q4_K = 12, GGML_Q5_K = 13, GGML_Q6_K = 14,
        GGML_IQ2_XXS = 16, GGML_IQ2_XS = 17, GGML_IQ3_XXS = 18, GGML_IQ1_S = 19, GGML_IQ4_NL = 20, GGML_IQ3_S = 21, GGML_IQ2_S = 22, GGML_IQ4_XS = 23,
-       GGML_IQ1_M = 29, GGML_BF16 = 30 };
+       GGML_IQ1_M = 29, GGML_BF16 = 30, GGML_Q2_0 = 42 };
+/* The MAT_RAWQ tag (mat.sub) of GGML_Q2_0: the raw kernels select types with 32-bit masks, so type 42 is stored
+ * as 31. The same definition as in kernels/ie_iqraw.inc, which the GPU build includes without this header. */
+#define IE_RQ_Q2_0 31u
 
 /* Print a message and exit(1). */
 void ie_die(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));

@@ -49,6 +49,11 @@ typedef struct {
    * (the token embedding: one row per token, 1.3 GB of VRAM saved) */
   int host;
   struct mat_lora *lora;
+  /* A Hadamard-folded weight (prism.hadamard): 0 none, else 1 + the index in model.had_sign of the sign vector of
+   * width cols. Its GEMV reads the Q8 of OP_HADQ (the rotated f32 input), never the producer's Q8 copy (matvec_into).
+   * had_perm: OP_HADQ first permutes the input from the GDN's tiled head order to grouped order (ssm_out of a model
+   * with gdn_v_grouped). Merged matrices (concat_mats) have parts with equal flags and keep them. */
+  int had, had_perm;
 } mat;
 
 typedef struct mat_lora {
@@ -224,6 +229,16 @@ typedef struct {
   uint32_t n_tokens;
   char **tokens;
   uint64_t weight_bytes; /* bytes of all repacked/dequantized weights */
+  /* prism.hadamard (Ternary Bonsai): Hadamard-folded weights W_f = W D H, so W x = W_f (H (D x)) (core/ie_hadq.h).
+   * had_bs: the block size of the block-diagonal normalized Sylvester-Walsh-Hadamard H (0: no rotated weights, the
+   * model loads and runs as without these fields). had_sign[0 .. had_n): the +-1.0f sign vectors D, one per input
+   * width (all +1 for sign_mode "identity"); a rotated mat names its vector in mat.had. had_nw: the number of
+   * weights in prism.hadamard.weight_names (the loader flags each of them, or exits). had_emb: token_embd holds
+   * latent rows z and the embedding is h = D (H z), folded into tok at load (tok stays a plain Q8_0 table).
+   * had_grouped (gdn_v_grouped): ssm_out reads the GDN output in grouped head order (mat.had_perm). */
+  uint32_t had_bs, had_n, had_nw;
+  vec *had_sign;
+  int had_emb, had_grouped;
 } model;
 
 /* The tensor registry (ie-lab): where the loader put each GGUF tensor it read (load_mat, load_vec). A matrix
@@ -237,6 +252,10 @@ typedef struct {
   uint32_t r0, rows, cols; /* a vector: rows 1, cols its length */
   const gguf_tensor *src;
   int q8_ok, emb, q4q8;    /* load_mat_src's arguments and q4_as_q8 at the load */
+  /* a Hadamard-latent token embedding (model.had_emb): the sign vector of width dim and the block size the loader
+   * folded in (NULL: none), so that ie_tref_decode folds a patch the same way */
+  const vec *hsign;
+  uint32_t hbs;
 } ie_tref;
 extern ie_tref *ie_trefs;
 extern uint32_t ie_n_trefs;
@@ -406,6 +425,16 @@ enum {
    * for j < nh: b[j] = clamp > 0 ? clamp * tanh(a[j] / clamp) : a[j];
    * for nh <= j < n: b[j] = -1e30f. */
   OP_LOGIT_CAP,
+  /* The input of a Hadamard-folded matrix (mat.had; core/ie_hadq.h has the host model and its float order):
+   * a = the f32 input, n floats per token at aoff (n == the matrix's cols, a multiple of 32 and of hbs);
+   * b = the Q8 activation record of the result (q8_bytes(n / 32), at boff), written exactly as OP_QUANT
+   * (cpu_quant_q8) writes it from y, where y = H (D (P x)):
+   *   P: y0[i] = x[ie_hadq_src(i, hnk, hrep, hhd)] (hnk == 0: no permutation; else hnk * hrep * hhd == n);
+   *   D: the +-1.0f signs v->f[0 .. n) (v->n == n);
+   *   H: blocks of hbs (a power of two) consecutive elements, butterfly stages h = 1 .. hbs / 2, then * escale
+   *      (escale = ie_hadq_scale(hbs), set by the graph).
+   * Tokens: as OP_QUANT, token t reads a + t * bufs[a].stride and writes b + t * bufs[b].stride. */
+  OP_HADQ,
 };
 
 typedef struct {
@@ -452,6 +481,9 @@ typedef struct {
   /* Logical KV index (0 .. m->n_kvl - 1) for OP_KV / OP_ATTN / OP_ROPE_KV / OP_QKN_ROPE_KV / OP_REL_ATTN;
    * sconv channel offset (scoff) in sc_ring; float offset (roff) into v->f for OP_ATTN_RES. */
   uint32_t kvi, scoff, roff;
+  /* OP_HADQ: the Hadamard block size and the tiled -> grouped permutation (key heads, value heads per key head,
+   * values per head; hnk == 0: none). The scale 1 / sqrt(hbs) is in escale. */
+  uint32_t hbs, hnk, hrep, hhd;
 } op;
 
 /* Activation buffers. Each has a size in bytes and, after planning, an

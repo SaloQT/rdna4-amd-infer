@@ -63,6 +63,7 @@ python ../scripts/inkling2_dspark_convert.py \
 powershell -File serve-inkling2.ps1              # Inkling-2-Mini (96K f16 KV + DSpark + shortlist)
 powershell -File serve-inkling2.ps1 -Ctx 262144  # Inkling-2-Mini (256K q4rot global KV + DSpark)
 powershell -File serve-saluki.ps1                # Saluki-27B (128K q8 KV + MTP7)
+powershell -File serve-bonsai.ps1                # Ternary Bonsai 2.5 27B (32K q8 KV)
 ```
 
 ### Linux (ROCm + AMD clang 22 or newer)
@@ -73,6 +74,8 @@ cd engine && make                # GPU_CC=/path/to/clang if the AMD clang is not
 ```
 
 Model weights are not included. For Inkling-2-Mini, put [`Inkling-2-Mini-Uncensored-AD-IQ3_XXS.gguf`](https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF) (or the [plain one](https://huggingface.co/AtomicChat/Inkling-2-Mini-GGUF)) in `models/` and pass it with `-Model`, or save it as `models/Inkling-2-Mini-Uncensored-IQ3_XXS.gguf`, the name `serve-inkling2.ps1` and step 2 above look for. llama.cpp-converted and this repo's GGUF layouts both load ([details](engine/SERVE.md#inkling-2-mini-gguf-layouts)). Long-context and vision options are in the [technical notes](docs/technical-notes.md).
+
+For Ternary Bonsai 2.5 27B, save [`Ternary-Bonsai-2.5-27B-Q2_0.gguf`](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) as `models/Ternary-Bonsai-2.5-27B-Q2_0.gguf`, the name `serve-bonsai.ps1` looks for (`-Model` for another path). Details: [`engine/SERVE.md`](engine/SERVE.md#ternary-bonsai-25-27b-q2_0).
 
 ## <img src="docs/icons/gauge.svg" width="20" height="20" align="absmiddle" alt=""/> RX 9070 XT benchmarks
 
@@ -184,6 +187,21 @@ Setup details:
 
 </details>
 
+### Ternary Bonsai 2.5 27B (`Q2_0`, 16 GB)
+
+The 7.7 GB `Q2_0` file (ternary weights, Hadamard-folded) is read as 2-bit blocks on the CPU and the GPU: the GEMV kernels take the 72-byte super-blocks directly, and `ie_hadq` rotates each activation (signs, then a block-wise Walsh-Hadamard transform) before its Q8 quantization.
+
+| Metric | Value |
+|---|---:|
+| Plain `T=1` decode, `ie-run` | **71.2 tok/s** (`14.05 ms` GPU, 519 GB/s) |
+| Live `ie-serve` decode (65-token prompt) | **65-66 tok/s** greedy and sampled |
+| Prefill, 120 tokens (`ie-run`) / 65 tokens (`ie-serve`) | **276 / 246 tok/s** |
+| VRAM free after load | **8.5 GB** of 17.1 GB (q8 KV, 4096 context) |
+| Top-1 vs llama.cpp `b11669` (CPU, 12 prompt positions) | **12 / 12** |
+| GPU vs CPU logits (same positions) | top-1 **12 / 12**, largest logit difference 0.10, mean KL 5.5e-5 |
+
+One RX 9070 XT on 2026-11-30, `IE_KV_Q8=1`, no drafts. Prefill runs the 8-token GEMV kernel, so the weights are read once per 8 prompt tokens.
+
 ## Go deeper
 
 - [Interactive dashboard](https://saloqt.github.io/rdna4-amd-infer/): hover tooltips, frontier lines, 256K charts and a filterable ledger for every round (`R00-R89`)
@@ -199,7 +217,7 @@ Setup details:
 | [`engine/kernels/`](engine/kernels) | Custom `gfx1201` kernels: 218 Inkling-2, 81 Saluki-27B, 16 vision (10 WMMA) |
 | [`engine/core/`](engine/core) & [`engine/laws/`](engine/laws) | Formally verified indexing/quantization core from [`hanw/amd.c`](https://github.com/hanw/amd.c) |
 | [`engine/tools/`](engine/tools) & [`engine/tests/`](engine/tests) | Build scripts, `objdump` spill checks, CPU, DRY, shortlist, vision and cache tests |
-| [`engine/serve-inkling2.ps1`](engine/serve-inkling2.ps1) · [`engine/serve-saluki.ps1`](engine/serve-saluki.ps1) | Server launchers with the tuned defaults |
+| [`engine/serve-inkling2.ps1`](engine/serve-inkling2.ps1) · [`engine/serve-saluki.ps1`](engine/serve-saluki.ps1) · [`engine/serve-bonsai.ps1`](engine/serve-bonsai.ps1) | Server launchers with the tuned defaults |
 | [`data/inkling2-shortlist/`](data/inkling2-shortlist) | Portable DSpark vocabulary shortlists (112 KB + 240 KB) |
 | [`scripts/`](scripts) | Requantizer, shortlist builder, benchmark harness, dashboard and chart generators |
 | [`docs/`](docs) | GitHub Pages dashboard, round ledger, charts, research notes |
@@ -233,7 +251,7 @@ The custom kernels target the RDNA4 `gfx1201` (Radeon RX 9070 XT / RX 9070) with
 <details>
 <summary><b>What is upstream and what was added here?</b></summary>
 
-The C11 engine, verified core, Lean laws, base `gfx1201` kernels and `ie-serve` come from [`hanw/amd.c`](https://github.com/hanw/amd.c). This repo adds the Windows 11 WDDM port, raw `IQ1_S`/`IQ1_M`/`IQ2_*`/`IQ3_XXS`/`Q2_K` loaders, the 315 custom kernels, DSpark with the vocabulary shortlist, 256K long context and zero-VRAM vision.
+The C11 engine, verified core, Lean laws, base `gfx1201` kernels and `ie-serve` come from [`hanw/amd.c`](https://github.com/hanw/amd.c). This repo adds the Windows 11 WDDM port, raw `IQ1_S`/`IQ1_M`/`IQ2_*`/`IQ3_XXS`/`Q2_K`/`Q2_0` loaders, Hadamard-rotated weights (Ternary Bonsai), the 315 custom kernels, DSpark with the vocabulary shortlist, 256K long context and zero-VRAM vision.
 </details>
 
 <details>

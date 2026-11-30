@@ -7,6 +7,7 @@
 
 #include "../core/ie_core.h"
 #include "../core/ie_ext.h"
+#include "../core/ie_hadq.h"
 #include "common.h"
 #include "iq3s_grid.h"
 
@@ -23,6 +24,9 @@ uint64_t ie_rawq_bytes(const mat *w) {
 }
 /* Bytes of one 256-weight block of a ggml type (0 if not a MAT_RAWQ kind). */
 uint32_t ie_rawq_bs(uint32_t type) { return ie_rq_bs(type); }
+/* The MAT_RAWQ tag of a GGUF tensor type: the type itself, except Q2_0 (42), which is stored as IE_RQ_Q2_0 (31) to
+ * fit the 32-bit type masks. A file type of 31 is no raw type, so it does not alias Q2_0. */
+static uint32_t rq_tag(uint32_t ttype) { return ttype == GGML_Q2_0 ? IE_RQ_Q2_0 : ttype == IE_RQ_Q2_0 ? 0u : ttype; }
 
 /* ---------------------------------------------------------------- loading */
 
@@ -81,7 +85,7 @@ static void dequant_iq_block(uint32_t type, const uint8_t *blk, float *y) {
   }
 }
 
-/* Dequantize n elements of tensor data (F32 / F16 / BF16 / Q8_0 / Q4_0 / Q4_K / Q5_K / Q6_K / IQ4_XS / IQ3_S) to float. */
+/* Dequantize n elements of tensor data (F32 / F16 / BF16 / Q8_0 / Q4_0 / Q2_0 / Q4_K / Q5_K / Q6_K / IQ4_XS / IQ3_S) to float. */
 static void dequant_raw(uint32_t type, const uint8_t *p, const char *name, uint64_t first, uint64_t n, float *out) {
   switch (type) {
     case GGML_F32: memcpy(out, p + first * 4, n * 4); break;
@@ -127,6 +131,16 @@ static void dequant_raw(uint32_t type, const uint8_t *p, const char *name, uint6
         memcpy(&h, blk, 2);
         uint32_t j = (uint32_t)(e % 32), q = j < 16 ? (blk[2 + j] & 15u) : (blk[2 + j - 16] >> 4);
         out[i] = ie_f16_to_f32(h) * (float)(int)(int8_t)ie_kv_byte(q);
+      }
+      break;
+    case GGML_Q2_0: /* blocks of 64: f16 d, qs[16]; weight j is bits 2 (j % 4) of qs[j / 4], (code - 1) d */
+      for (uint64_t i = 0; i < n; i++) {
+        uint64_t e = first + i;
+        const uint8_t *blk = p + e / 64 * 18;
+        uint16_t h;
+        memcpy(&h, blk, 2);
+        const uint32_t j = (uint32_t)(e % 64), q = (blk[2 + j / 4] >> (2 * (j % 4))) & 3u;
+        out[i] = (float)((int)q - 1) * ie_f16_to_f32(h);
       }
       break;
     case GGML_Q6_K: {
@@ -230,6 +244,12 @@ static void dequant_raw(uint32_t type, const uint8_t *p, const char *name, uint6
 }
 static void dequant(const gguf_tensor *t, uint64_t first, uint64_t n, float *out) { dequant_raw(t->type, t->data, t->name, first, n, out); }
 
+/* A Hadamard-latent token embedding (prism.hadamard.inverse_weight_names): load_mat_src folds h = D (H z) into the
+ * rows it loads with emb == 1, with this sign vector (width dim) and block size. Set by model_load_lora for the
+ * model it loads (NULL: a plain embedding) and by ie_tref_decode from the entry's hsign / hbs. */
+static const vec *emb_had;
+static uint32_t emb_had_bs;
+
 /* ---- the tensor registry (ie-lab; model.h) ---- */
 ie_tref *ie_trefs;
 uint32_t ie_n_trefs;
@@ -247,6 +267,7 @@ static void tref_add(const char *name, mat *w, vec *v, const gguf_tensor *t, uin
   memset(r, 0, sizeof *r);
   snprintf(r->name, sizeof r->name, "%s", name);
   r->w = w, r->v = v, r->src = t, r->rows = rows, r->cols = cols, r->q8_ok = q8_ok, r->emb = emb, r->q4q8 = q4q8;
+  r->hsign = emb == 1 ? emb_had : NULL, r->hbs = emb == 1 && emb_had ? emb_had_bs : 0u;
 }
 
 /* The rows of matrix from now are rows r0 .. of to (concat_mats, or a struct copy: r0 = 0). */
@@ -483,16 +504,56 @@ static int q4_as_q8;
  * flint keep their measured path; IE_Q5K_NATIVE=0/1 overrides) */
 static int native_q5k;
 
+/* n weights of GGUF Q2_0 data from weight `first` on (both multiples of 64): whole blocks of f16 d and 16 bytes of
+ * 2-bit codes, the values of dequant_raw's per-weight loop ((code - 1) d) without its per-weight block lookup. */
+static void dequant_q2_0_blocks(const uint8_t *p, uint64_t first, uint64_t n, float *out) {
+  for (uint64_t b = 0; b < n / 64; b++) {
+    const uint8_t *blk = p + (first / 64 + b) * 18;
+    uint16_t h;
+    memcpy(&h, blk, 2);
+    const float d = ie_f16_to_f32(h);
+    for (uint32_t j = 0; j < 64; j++) out[64 * b + j] = (float)((int)((blk[2 + j / 4] >> (2 * (j % 4))) & 3u) - 1) * d;
+  }
+}
+
+/* The token embedding of a model with a Hadamard-latent table (emb_had set): each row z, dequantized, becomes
+ * h = D (H z) (core/ie_hadq.h) and is stored as Q8_0, so tok is a plain MAT_Q8 table for OP_EMBED and the drafts. */
+static void load_emb_had(mat *w, uint32_t ttype, const uint8_t *data, const char *name, uint32_t rows, uint32_t cols,
+                         uint64_t *bytes, int q8_ok) {
+  if (!q8_ok || cols % 32u || !ie_q8_sizes_ok(rows, cols / 32)) ie_die("%s: a Hadamard-latent embedding must load as Q8_0", name);
+  if (emb_had->n != cols || cols % emb_had_bs) ie_die("%s: no Hadamard sign vector of width %u", name, cols);
+  w->kind = MAT_Q8;
+  w->nb = cols / 32;
+  const float sc = ie_hadq_scale(emb_had_bs);
+  float *row = ie_alloc((size_t)cols * 4);
+  uint8_t *q8 = ie_alloc((size_t)rows * w->nb * 34);
+  for (uint32_t r = 0; r < rows; r++) {
+    if (ttype == GGML_Q2_0 && cols % 64u == 0u) dequant_q2_0_blocks(data, (uint64_t)r * cols, cols, row);
+    else dequant_raw(ttype, data, name, (uint64_t)r * cols, cols, row);
+    ie_hadq_inv_f32(row, emb_had->f, cols, emb_had_bs, sc);
+    quant_q8_0_bytes(row, cols, q8 + (size_t)r * w->nb * 34);
+  }
+  repack_q8(w, q8);
+  free(row), free(q8);
+  *bytes += (uint64_t)rows * w->nb * 34;
+}
+
 /* Make matrix w of rows x cols from the GGUF bytes src of type ttype. A
  * Q8_0 matrix keeps its integer form (MAT_Q8) when q8_ok, else it becomes
  * f32; emb: 1 for the token embedding (no K or IQ kinds: OP_EMBED reads Q8,
- * Q4 or f32), 2 for MoE experts (repacked kinds + MAT_RAWQ). */
+ * Q4 or f32; a Hadamard-latent one: load_emb_had), 2 for MoE experts
+ * (repacked kinds + MAT_RAWQ). */
 static void load_mat_src(mat *w, uint32_t ttype, const uint8_t *data, const char *name, uint32_t rows, uint32_t cols,
                          uint64_t *bytes, int q8_ok, int emb) {
   memset(w, 0, sizeof *w);
   w->rows = rows;
   w->cols = cols;
+  if (emb == 1 && emb_had) {
+    load_emb_had(w, ttype, data, name, rows, cols, bytes, q8_ok);
+    return;
+  }
   const int kq = cols % 256 == 0 && ie_q4k_sizes_ok(rows, cols / 32) && emb != 1;
+  const uint32_t rqt = rq_tag(ttype); /* the MAT_RAWQ tag (mat.sub) of a raw type */
   if (ttype == GGML_Q4_0 && ie_sizes_ok(rows, cols / 32) && !q4_as_q8) {
     w->kind = MAT_Q4;
     w->nb = cols / 32;
@@ -550,22 +611,24 @@ static void load_mat_src(mat *w, uint32_t ttype, const uint8_t *data, const char
     w->nb = cols / 32;
     repack_iq4xs(w, data);
     *bytes += (uint64_t)rows * w->nb * 17;
-  } else if (ie_rq_bs(ttype) != 0u && kq && emb != 1 && !(ttype == GGML_IQ3_S && getenv("IE_IQ3S_Q8"))) {
+  } else if (ie_rq_bs(rqt) != 0u && kq && emb != 1 && !(ttype == GGML_IQ3_S && getenv("IE_IQ3S_Q8"))) {
     /* IE_IQ3S_Q8=1: keep the old load-time expansion of IQ3_S to Q8_0, so the
      * native dot can be A/B'd against the path it replaced without a rebuild. */
-    /* Q2_K and the IQ2/IQ1/IQ3_XXS blocks: kept raw (MAT_RAWQ), the kernels
-     * read the GGUF blocks directly (kernels/ie_iqraw.inc) */
-    const uint64_t n = (uint64_t)rows * (cols / 256u) * ie_rq_bs(ttype);
+    /* Q2_K, Q2_0 and the IQ2/IQ1/IQ3_XXS blocks: kept raw (MAT_RAWQ), the kernels
+     * read the GGUF blocks directly (kernels/ie_iqraw.inc). Q2_0 rows are whole
+     * 64-weight blocks, so with cols % 256 == 0 the GGUF bytes are the 72-byte
+     * super-block rows as they stand. */
+    const uint64_t n = (uint64_t)rows * (cols / 256u) * ie_rq_bs(rqt);
     if (n > 0xFFFFFFFFull) ie_die("%s: raw block array too large (%llu bytes)", name, (unsigned long long)n);
     w->kind = MAT_RAWQ;
-    w->sub = ttype;
+    w->sub = rqt;
     w->nb = cols / 32;
     w->qs = ie_alloc((size_t)n);
     memcpy(w->qs, data, (size_t)n);
     *bytes += n;
-  } else if (ie_rq_bs(ttype) != 0u && q8_ok && ie_q8_sizes_ok(rows, cols / 32)) {
-    /* the same blocks where the raw path does not apply (an embedding):
-     * dequantize and requantize to Q8_0 */
+  } else if (ie_rq_bs(rqt) != 0u && q8_ok && ie_q8_sizes_ok(rows, cols / 32)) {
+    /* the same blocks where the raw path does not apply (an embedding, or a
+     * Q2_0 width that is not a multiple of 256): dequantize and requantize to Q8_0 */
     w->kind = MAT_Q8;
     w->nb = cols / 32;
     float *row = ie_alloc((size_t)cols * 4);
@@ -619,6 +682,55 @@ void model_mat_from_gguf(mat *w, uint32_t ttype, const uint8_t *src, uint32_t ro
   native_q5k = n5;
 }
 
+/* prism.hadamard while model_load_lora runs: load_mat flags the weights named in names (the weight_names array;
+ * NULL: the model has no rotated weights), seen[i] marks name i as loaded. ident: sign_mode "identity" (the sign
+ * vectors are made on demand, all +1). */
+static struct {
+  const gguf_kv *names;
+  uint8_t *seen;
+  model *m;
+  int ident;
+} had_load;
+
+static int gstr_eq(gguf_str s, const char *c) {
+  const size_t n = strlen(c);
+  return s.n == n && memcmp(s.p, c, n) == 0;
+}
+
+/* The index in m->had_sign of the sign vector of this width; sign_mode "identity" adds an all +1 vector when there is
+ * none yet (model_load_lora sized had_sign for one per listed weight and the embedding). */
+static uint32_t had_sign_for(model *m, uint32_t width, const char *name) {
+  for (uint32_t i = 0; i < m->had_n; i++)
+    if (m->had_sign[i].n == width) return i;
+  if (!had_load.ident) ie_die("prism.hadamard: no sign vector of width %u (%s)", width, name);
+  if (width % m->had_bs) ie_die("prism.hadamard: block size %u does not divide width %u (%s)", m->had_bs, width, name);
+  vec *s = &m->had_sign[m->had_n];
+  s->n = width;
+  s->f = ie_alloc((size_t)width * 4);
+  for (uint32_t j = 0; j < width; j++) s->f[j] = 1.0f;
+  return m->had_n++;
+}
+
+/* If name is a rotated weight (prism.hadamard.weight_names), flag w: its sign vector, and the GDN head permutation
+ * of ssm_out (gdn_v_grouped). */
+static void had_mark(mat *w, const char *name) {
+  const gguf_kv *nm = had_load.names;
+  if (!nm) return;
+  uint64_t i = 0;
+  while (i < nm->arr_n && !gstr_eq(nm->arr_str[i], name)) i++;
+  if (i == nm->arr_n) return;
+  model *m = had_load.m;
+  if (had_load.seen[i]) ie_die("prism.hadamard: %s is loaded twice", name);
+  if (w->kind == MAT_F32) ie_die("prism.hadamard: %s loads as f32; rotated weights need a quantized kind", name);
+  had_load.seen[i] = 1;
+  w->had = (int)had_sign_for(m, w->cols, name) + 1;
+  w->had_perm = 0;
+  if (m->had_grouped && strstr(name, ".ssm_out.weight")) {
+    if (!m->n_kh || m->n_vh % m->n_kh || m->n_vh * m->sd != w->cols) ie_die("prism.hadamard: bad GDN head geometry for %s", name);
+    w->had_perm = m->n_vh / m->n_kh > 1u; /* one value head per key head: tiled and grouped orders are the same */
+  }
+}
+
 /* Load matrix `name` of rows x cols (GGUF ne = [cols, rows]). */
 static void load_mat(mat *w, gguf_file *g, const char *name, uint32_t rows, uint32_t cols, uint64_t *bytes, int q8_ok) {
   const gguf_tensor *t = need_tensor(g, name);
@@ -628,6 +740,7 @@ static void load_mat(mat *w, gguf_file *g, const char *name, uint32_t rows, uint
   const int emb = strcmp(name, "token_embd.weight") == 0;
   load_mat_src(w, t->type, t->data, name, rows, cols, bytes, q8_ok, emb);
   tref_add(name, w, NULL, t, rows, cols, q8_ok, emb, q4_as_q8);
+  had_mark(w, name);
 }
 
 typedef struct {
@@ -646,6 +759,7 @@ static void load_lora_mat(mat *w, gguf_file *g, const char *name, uint32_t rows,
   snprintf(key, sizeof key, "%s.lora_b", name);
   const gguf_tensor *b = gguf_tensor_find(lora->file, key);
   if (!a && !b) return;
+  if (w->had) ie_die("LoRA: %s is a Hadamard-rotated weight; LoRA on rotated weights is not supported", name);
   if (!a || !b || !a->data || !b->data || a->n_dims != 2 || b->n_dims != 2 ||
       (a->type != GGML_F16 && a->type != GGML_F32) || (b->type != GGML_F16 && b->type != GGML_F32) ||
       a->ne[0] != cols || !a->ne[1] || a->ne[1] > cols || a->ne[1] != b->ne[0] || b->ne[1] != rows)
@@ -663,9 +777,13 @@ static void load_lora_mat(mat *w, gguf_file *g, const char *name, uint32_t rows,
 int ie_tref_decode(const ie_tref *r, const uint8_t *data, mat *part) {
   uint64_t b = 0;
   const int keep = q4_as_q8;
+  const vec *keep_had = emb_had;
+  const uint32_t keep_bs = emb_had_bs;
   q4_as_q8 = r->q4q8;
+  emb_had = r->hsign, emb_had_bs = r->hbs;
   load_mat_src(part, r->src->type, data, r->name, r->rows, r->cols, &b, r->q8_ok, r->emb);
   q4_as_q8 = keep;
+  emb_had = keep_had, emb_had_bs = keep_bs;
   return part->kind == r->w->kind && part->sub == r->w->sub && part->nb == r->w->nb && part->cols == r->w->cols;
 }
 
@@ -738,8 +856,9 @@ static int load_experts(mat *w, gguf_file *g, const char *const *names, const ui
  * (r * nb + b) * W + w), so row r of part i becomes row off_i + r and the
  * index maps stay those of the verified core. The parts are freed. Returns
  * 0 (and changes nothing) if the kinds or widths differ or the sizes are
- * outside the verified limits. */
-static int concat_mats(mat *dst, mat *const *src, int n) {
+ * outside the verified limits. concat_mats (below) also requires equal
+ * Hadamard flags. */
+static int concat_mats_parts(mat *dst, mat *const *src, int n) {
   uint32_t rows = 0;
   for (int i = 0; i < n; i++) {
     if (src[i]->lora) return 0; /* each projection has its own low-rank update */
@@ -834,6 +953,15 @@ static int concat_mats(mat *dst, mat *const *src, int n) {
     free(w->qw), free(w->qs), free(w->f);
     w->qw = NULL, w->qs = NULL, w->f = NULL;
   }
+  return 1;
+}
+/* concat_mats_parts for parts with the same Hadamard flags (mat.had, had_perm): the merged GEMV reads one input,
+ * rotated or not, and the merged matrix keeps the flags. Parts that differ stay separate (returns 0). */
+static int concat_mats(mat *dst, mat *const *src, int n) {
+  for (int i = 1; i < n; i++)
+    if (src[i]->had != src[0]->had || src[i]->had_perm != src[0]->had_perm) return 0;
+  if (!concat_mats_parts(dst, src, n)) return 0;
+  dst->had = src[0]->had, dst->had_perm = src[0]->had_perm;
   return 1;
 }
 
@@ -1238,6 +1366,141 @@ static void inkling_layer(model *m, layer *L, gguf_file *g, uint32_t i, uint32_t
   sink_layer(m, L, i);
 }
 
+/* Integer element j of a GGUF array into *out; 0 if the array's elements are not integers. */
+static int gguf_arr_int(const gguf_kv *kv, uint64_t j, int64_t *out) {
+  switch (kv->arr_type) {
+    case GGUF_I8: { int8_t v; memcpy(&v, kv->arr_data + j, 1); *out = v; return 1; }
+    case GGUF_I16: { int16_t v; memcpy(&v, kv->arr_data + 2 * j, 2); *out = v; return 1; }
+    case GGUF_I32: { int32_t v; memcpy(&v, kv->arr_data + 4 * j, 4); *out = v; return 1; }
+    case GGUF_U32: { uint32_t v; memcpy(&v, kv->arr_data + 4 * j, 4); *out = v; return 1; }
+    case GGUF_I64: { int64_t v; memcpy(&v, kv->arr_data + 8 * j, 8); *out = v; return 1; }
+    default: return 0;
+  }
+}
+
+/* A weight name the qwen35 graph rotates through matvec_into: output.weight, or blk.N.<role>.weight with one of
+ * the projections below (ssm_alpha / ssm_beta are never folded). */
+static int had_role_ok(gguf_str s) {
+  static const char *const roles[] = {"attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_output",
+                                      "ffn_gate", "ffn_up", "ffn_down", "ssm_out"};
+  if (gstr_eq(s, "output.weight")) return 1;
+  if (s.n < 5 || memcmp(s.p, "blk.", 4) != 0) return 0;
+  uint64_t p = 4;
+  while (p < s.n && s.p[p] >= '0' && s.p[p] <= '9') p++;
+  if (p == 4 || p >= s.n || s.p[p] != '.') return 0;
+  p++;
+  for (unsigned k = 0; k < sizeof roles / sizeof roles[0]; k++) {
+    const size_t rn = strlen(roles[k]);
+    if (s.n - p == rn + 7 && memcmp(s.p + p, roles[k], rn) == 0 && memcmp(s.p + p + rn, ".weight", 7) == 0) return 1;
+  }
+  return 0;
+}
+
+/* prism.hadamard (PrismML Hadamard-folded checkpoints, Ternary Bonsai): check the metadata, fill m->had_* and arm
+ * had_load (load_mat flags the listed weights) and emb_had (the token embedding fold) for the weights loaded next.
+ * Without prism.hadamard.* keys nothing changes. */
+static void load_hadamard(model *m, gguf_file *g, int q35) {
+  int any = 0;
+  for (uint64_t i = 0; i < g->n_kv && !any; i++) any = strncmp(g->kv[i].key, "prism.hadamard.", 15) == 0;
+  if (!any) return;
+  if (!q35) ie_die("prism.hadamard: Hadamard-rotated weights are supported for qwen35 models only");
+  int64_t v;
+  if (!gguf_get_int(g, "prism.hadamard.version", &v) || v != 1)
+    ie_die("prism.hadamard.version: missing or not 1 (version 1, with a separate output.weight, is supported)");
+  if (gguf_get_int(g, "prism.hadamard.tied_output", &v) && v) ie_die("prism.hadamard.tied_output is not supported");
+  if (!gguf_get_int(g, "prism.hadamard.block_size", &v) || v <= 0 || v > 0x40000000 || (v & (v - 1)))
+    ie_die("prism.hadamard.block_size: missing or not a power of two");
+  m->had_bs = (uint32_t)v;
+  char *tr = gguf_get_str(g, "prism.hadamard.transform"), *ax = gguf_get_str(g, "prism.hadamard.axis");
+  char *sm = gguf_get_str(g, "prism.hadamard.sign_mode");
+  if (!tr || strcmp(tr, "normalized-sylvester-walsh-hadamard"))
+    ie_die("prism.hadamard.transform %s is not supported (normalized-sylvester-walsh-hadamard)", tr ? tr : "(missing)");
+  if (!ax || strcmp(ax, "input-last-dimension"))
+    ie_die("prism.hadamard.axis %s is not supported (input-last-dimension)", ax ? ax : "(missing)");
+  if (!sm || (strcmp(sm, "explicit") && strcmp(sm, "identity")))
+    ie_die("prism.hadamard.sign_mode %s is not supported (explicit, identity)", sm ? sm : "(missing)");
+  had_load.ident = strcmp(sm, "identity") == 0;
+  free(tr), free(ax), free(sm);
+
+  const gguf_kv *nm = gguf_find(g, "prism.hadamard.weight_names");
+  if (!nm || nm->type != GGUF_ARR || nm->arr_type != GGUF_STR || !nm->arr_n || nm->arr_n > 0x100000u)
+    ie_die("prism.hadamard.weight_names: missing, empty or not a string array");
+  for (uint64_t i = 0; i < nm->arr_n; i++) {
+    const gguf_str s = nm->arr_str[i];
+    if (!had_role_ok(s))
+      ie_die("prism.hadamard: weight %.*s is not supported (rotated weights: blk.N.attn_q/k/v/qkv/gate/output, "
+             "ffn_gate/up/down, ssm_out, and output.weight)", (int)s.n, s.p);
+    for (uint64_t j = 0; j < i; j++)
+      if (nm->arr_str[j].n == s.n && memcmp(nm->arr_str[j].p, s.p, s.n) == 0)
+        ie_die("prism.hadamard: weight %.*s is listed twice", (int)s.n, s.p);
+  }
+  m->had_nw = (uint32_t)nm->arr_n;
+
+  if (had_load.ident) { /* had_sign_for adds the vectors: at most one per listed weight, and the embedding's */
+    m->had_sign = ie_alloc((size_t)(nm->arr_n + 1u) * sizeof(vec));
+  } else {
+    const gguf_kv *sw = gguf_find(g, "prism.hadamard.sign_widths"), *sv = gguf_find(g, "prism.hadamard.sign_values");
+    int64_t t;
+    if (!sw || sw->type != GGUF_ARR || !sw->arr_n || !gguf_arr_int(sw, 0, &t) || !sv || sv->type != GGUF_ARR ||
+        !sv->arr_n || !gguf_arr_int(sv, 0, &t))
+      ie_die("prism.hadamard: sign_mode explicit needs the integer arrays sign_widths and sign_values");
+    m->had_sign = ie_alloc((size_t)sw->arr_n * sizeof(vec));
+    uint64_t off = 0;
+    for (uint64_t i = 0; i < sw->arr_n; i++) {
+      int64_t wd;
+      gguf_arr_int(sw, i, &wd);
+      if (wd <= 0 || wd > 0x7FFFFFFF || wd % m->had_bs || off + (uint64_t)wd > sv->arr_n)
+        ie_die("prism.hadamard: bad sign width %lld (block size %u, %llu sign values)", (long long)wd, m->had_bs,
+               (unsigned long long)sv->arr_n);
+      for (uint32_t k = 0; k < m->had_n; k++)
+        if (m->had_sign[k].n == (uint32_t)wd) ie_die("prism.hadamard: sign width %lld appears twice", (long long)wd);
+      vec *s = &m->had_sign[m->had_n++];
+      s->n = (uint32_t)wd;
+      s->f = ie_alloc((size_t)wd * 4);
+      for (uint32_t k = 0; k < s->n; k++) {
+        int64_t e;
+        gguf_arr_int(sv, off + k, &e);
+        if (e != 1 && e != -1) ie_die("prism.hadamard: sign value %lld (expected +1 or -1)", (long long)e);
+        s->f[k] = (float)e;
+      }
+      off += (uint64_t)wd;
+    }
+    if (off != sv->arr_n)
+      ie_die("prism.hadamard: sign_values has %llu entries, sign_widths add up to %llu", (unsigned long long)sv->arr_n,
+             (unsigned long long)off);
+  }
+
+  const gguf_kv *inv = gguf_find(g, "prism.hadamard.inverse_weight_names");
+  if (inv) {
+    if (inv->type != GGUF_ARR || inv->arr_type != GGUF_STR || inv->arr_n > 1u ||
+        (inv->arr_n == 1u && !gstr_eq(inv->arr_str[0], "token_embd.weight")))
+      ie_die("prism.hadamard.inverse_weight_names: only token_embd.weight is supported");
+    m->had_emb = inv->arr_n == 1u;
+  }
+  if (m->had_emb && !gguf_tensor_find(g, "output.weight"))
+    ie_die("prism.hadamard: a latent token_embd needs a separate output.weight");
+  if (gguf_get_int(g, "prism.hadamard.gdn_v_grouped", &v)) m->had_grouped = v != 0;
+
+  had_load.names = nm, had_load.m = m;
+  had_load.seen = ie_alloc((size_t)nm->arr_n);
+  memset(had_load.seen, 0, (size_t)nm->arr_n);
+  if (m->had_emb) emb_had = &m->had_sign[had_sign_for(m, m->dim, "token_embd.weight")], emb_had_bs = m->had_bs;
+}
+
+/* After the weights of model_load_lora: every listed weight was loaded and flagged (a name the engine does not load,
+ * such as an MTP layer's, is refused rather than left unrotated); disarm had_load. */
+static void had_finish(const model *m) {
+  const gguf_kv *nm = had_load.names;
+  if (!nm) return;
+  for (uint64_t i = 0; i < nm->arr_n; i++)
+    if (!had_load.seen[i])
+      ie_die("prism.hadamard: rotated weight %.*s is not one this model loads", (int)nm->arr_str[i].n, nm->arr_str[i].p);
+  free(had_load.seen);
+  memset(&had_load, 0, sizeof had_load);
+  fprintf(stderr, "prism.hadamard: %u rotated weights, block %u, %u sign vectors%s%s\n", m->had_nw, m->had_bs, m->had_n,
+          m->had_emb ? ", latent token_embd folded into Q8_0" : "", m->had_grouped ? ", ssm_out in grouped head order" : "");
+}
+
 void model_load(model *m, gguf_file *g) {
   model_load_lora(m, g, NULL);
 }
@@ -1267,6 +1530,7 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
     free(arch_lora), free(type), free(kind);
   }
   q4_as_q8 = q35;
+  emb_had = NULL, emb_had_bs = 0; /* load_hadamard sets them for a Hadamard-latent embedding */
   native_q5k = fl || ric; /* ricursive: attn_output and the output matrix are Q5_K */
   if (getenv("IE_Q5K_NATIVE")) native_q5k = getenv("IE_Q5K_NATIVE")[0] == '1';
 
@@ -1420,6 +1684,7 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
             opt_u32(g, arch, "attention.sliding_window", 0));
   }
 
+  load_hadamard(m, g, q35);
   const gguf_tensor *te = need_tensor(g, "token_embd.weight");
   m->vocab = (uint32_t)te->ne[1];
   uint64_t wb = 0;
@@ -1589,6 +1854,7 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
     }
     m->sc_tot = m->n_visits * (2u * kvd + 2u * m->dim);
   }
+  had_finish(m);
 
   if (adapter) {
     if (!lora.matched || lora.matched != adapter->n_tensors)
@@ -1649,6 +1915,7 @@ int model_load_mtp(model *m, gguf_file *g) {
     if (sscanf(g->t[i].name, "blk.%u.%63s", &n, tail) == 2 && !strcmp(tail, "nextn.eh_proj.weight")) il = (int)n;
   }
   if (il < 0) return 0;
+  if (m->had_bs) ie_die("mtp: MTP heads are not supported with Hadamard-rotated weights yet");
   const uint32_t qd = m->n_head * m->hd, kvd = m->n_kv * m->hd;
   layer *L = &m->l[m->n_layer];
   memset(L, 0, sizeof *L);
@@ -1704,6 +1971,7 @@ int model_load_dflash(model *m, gguf_file *g) {
   const int ok = arch && !strcmp(arch, "dflash");
   free(arch);
   if (!ok) return 0;
+  if (m->had_bs) ie_die("dflash: DFlash drafts are not supported with Hadamard-rotated weights yet");
   if (m->arch != ARCH_QWEN35 && !m->qk_norm) ie_die("dflash: the target must be a qwen35 or qwen3 model");
   dflash *d = calloc(1, sizeof *d);
   if (!d) ie_die("out of memory");
@@ -2346,6 +2614,7 @@ static uint32_t *build_draft_shortlist(const model *m, gguf_file *g, uint32_t ta
 }
 
 void model_make_draft_head(model *m, gguf_file *g) {
+  if (m->had_bs) ie_die("draft head: drafts are not supported with Hadamard-rotated weights yet");
   const gguf_tensor *t = gguf_tensor_find(g, "output.weight");
   if (!t) t = need_tensor(g, "token_embd.weight"); /* tied */
   mat *w = &m->out_draft;
@@ -2357,7 +2626,7 @@ void model_make_draft_head(model *m, gguf_file *g) {
    * copy, zero requantization loss, full _tr/_tr4/_tr8/t16 speed), q2_k (MAT_RAWQ GGML_Q2_K), q4_0 (MAT_Q4), or q8_0 (MAT_Q8).
    * IE_DRAFT_VOCAB: default 64k corpus-ranked manifest when present for 248k Qwen vocab (else 65536 shortlist); 0 = full vocab. */
   const char *qt = getenv("IE_DRAFT_QTYPE");
-  const uint32_t src_rbs = (m->dim % 256u == 0u) ? ie_rq_bs(t->type) : 0u;
+  const uint32_t src_rbs = (m->dim % 256u == 0u) ? ie_rq_bs(rq_tag(t->type)) : 0u;
   int want_q = src_rbs ? 1 : (m->dim % 256u == 0u ? 2 : 4); /* 1: exact raw MAT_RAWQ, 2: Q2_K, 4: Q4_0, 8: Q8_0 */
   if (qt && (!strcmp(qt, "q2_k") || !strcmp(qt, "Q2_K") || !strcmp(qt, "q2"))) want_q = 2;
   else if (qt && (!strcmp(qt, "q4_0") || !strcmp(qt, "Q4_0") || !strcmp(qt, "q4"))) want_q = 4;
@@ -2404,7 +2673,7 @@ void model_make_draft_head(model *m, gguf_file *g) {
   }
   if (want_q == 1) {
     const size_t rb = (size_t)(m->dim / 256u) * src_rbs, tot = (size_t)w->rows * rb;
-    w->kind = MAT_RAWQ, w->sub = t->type;
+    w->kind = MAT_RAWQ, w->sub = rq_tag(t->type);
     w->qs = ie_alloc(tot);
     uint8_t *dst = (uint8_t *)w->qs;
     const uint8_t *src = (const uint8_t *)t->data;
@@ -2484,6 +2753,9 @@ void model_free(model *m) {
   free(m->out_norm.f);
   free(m->tok_norm.f), free(m->out_res_q.f), free(m->loop_res_q.f), free(m->loop_kv_res_q.f);
   free(m->ones_dim.f), free(m->ones_hd.f), free(m->kv_win);
+  if (m->had_emb) emb_had = NULL, emb_had_bs = 0; /* it pointed into had_sign */
+  for (uint32_t i = 0; i < m->had_n; i++) free(m->had_sign[i].f);
+  free(m->had_sign);
   for (uint32_t i = 0; i < m->n_layer; i++) {
     layer *L = &m->l[i];
     free(L->attn_norm.f), free(L->ffn_norm.f), free(L->bq.f), free(L->bk.f), free(L->bv.f), free(L->bqkv.f);
@@ -2570,6 +2842,12 @@ typedef struct {
   graph *g;
   uint32_t cap_ops;
   int layer; /* the layer of the ops emitted now (-1: outside the layers) */
+  const model *m;
+  /* The OP_HADQ outputs that later rotated GEMVs can still read: the Q8 q of f32 buffer x with sign vector had and
+   * permutation perm (had_input). emit forgets them at any op that is neither a GEMV nor OP_HADQ, so a rotation is
+   * shared only by the GEMVs of one input (q/k/v, gate/up, qkv/z) and never outlives a write to x. */
+  struct { int x, had, perm, q; } hq[8];
+  uint32_t n_hq;
 } gb;
 
 static int new_buf(graph *g, const char *name, uint32_t bytes) {
@@ -2780,6 +3058,10 @@ static op *emit(gb *B, int kind, int a, int b, int c) {
   o->gt = -1;
   touch(g, a, g->n_ops), touch(g, b, g->n_ops), touch(g, c, g->n_ops);
   g->n_ops++;
+  const int keep_hq = kind == OP_HADQ || kind == OP_GEMV_Q4 || kind == OP_GEMV_IQ4NL || kind == OP_GEMV_Q8 ||
+                      kind == OP_GEMV_Q4K || kind == OP_GEMV_Q6K || kind == OP_GEMV_Q5K || kind == OP_GEMV_IQ4XS ||
+                      kind == OP_GEMV_RAW || kind == OP_GEMV_F32;
+  if (!keep_hq) B->n_hq = 0;
   return o;
 }
 
@@ -2788,11 +3070,34 @@ static void use_last(gb *B, int id) {
   if (id >= 0) touch(B->g, id, B->g->n_ops - 1);
 }
 
+/* The Q8 input of a Hadamard-folded matrix w (w->had): OP_HADQ of its f32 input xf (permutation, signs, block
+ * Hadamard, then Q8 as OP_QUANT), emitted once and shared by the GEMVs of the same input (gb.hq). */
+static int had_input(gb *B, const mat *w, int xf) {
+  const model *m = B->m;
+  if (xf < 0) ie_die("a Hadamard-rotated matrix (%u x %u) has no f32 input", w->rows, w->cols);
+  for (uint32_t i = 0; i < B->n_hq; i++)
+    if (B->hq[i].x == xf && B->hq[i].had == w->had && B->hq[i].perm == w->had_perm) return B->hq[i].q;
+  const vec *s = &m->had_sign[w->had - 1];
+  if (s->n != w->cols || w->cols % 32u || w->cols % m->had_bs) ie_die("OP_HADQ: bad width %u", w->cols);
+  const int q = new_buf(B->g, "hadq", (uint32_t)q8_bytes(w->cols / 32));
+  op *o = emit(B, OP_HADQ, xf, q, -1);
+  o->n = w->cols, o->v = s, o->hbs = m->had_bs, o->escale = ie_hadq_scale(m->had_bs);
+  if (w->had_perm) o->hnk = m->n_kh, o->hrep = m->n_vh / m->n_kh, o->hhd = m->sd;
+  const uint32_t k = B->n_hq < 8u ? B->n_hq++ : 7u; /* full: the newest replaces the last entry */
+  B->hq[k].x = xf, B->hq[k].had = w->had, B->hq[k].perm = w->had_perm, B->hq[k].q = q;
+  return q;
+}
+
 /* y = W x (+ bias) (+ res), where xq is the Q8 copy of x (or -1) and xf the
  * f32 x. bias may be NULL or empty; res is a buffer id or -1. The result goes
- * to buffer `into` at byte offset `off`, or (into < 0) to a new buffer. */
+ * to buffer `into` at byte offset `off`, or (into < 0) to a new buffer. A
+ * Hadamard-folded w ignores xq and reads the rotated Q8 of xf (had_input). */
 static int matvec_into(gb *B, const mat *w, int xf, int xq, int into, uint32_t off, const char *name, const vec *bias,
                        int res) {
+  if (w->had) {
+    if (w->lora) ie_die("LoRA on a Hadamard-rotated weight is not supported");
+    xq = had_input(B, w, xf);
+  }
   int y = into >= 0 ? into : new_buf(B->g, name, w->rows * 4);
   int base = w->lora ? new_buf(B->g, "lora_base", w->rows * 4) : y;
   const int quant_in = w->kind != MAT_F32;
@@ -2873,13 +3178,17 @@ static int quant(gb *B, int x, uint32_t n, const char *name) {
   return q;
 }
 
+/* Does the GEMV of w read the producer's Q8 copy of its input? Not an f32 matrix, and not a Hadamard-folded one
+ * (it reads the Q8 of its own OP_HADQ, made from the f32 input). */
+static int reads_q8(const mat *w) { return w->kind != MAT_F32 && !w->had; }
+
 static int any_q4(const mat *a, const mat *b, const mat *c) {
-  return a->kind != MAT_F32 || (b && b->kind != MAT_F32) || (c && c->kind != MAT_F32);
+  return reads_q8(a) || (b && reads_q8(b)) || (c && reads_q8(c));
 }
 
 /* Does the first GEMV of layer L read a Q8 copy of its input? */
 static int layer_in_q8(const layer *L) {
-  if (L->rec) return any_q4(&L->wlqkv, &L->wz, &L->wbeta) || L->walpha.kind != MAT_F32;
+  if (L->rec) return any_q4(&L->wlqkv, &L->wz, &L->wbeta) || reads_q8(&L->walpha);
   return any_q4(&L->wq, &L->wk, &L->wv);
 }
 
@@ -2942,7 +3251,7 @@ static int attn_block(gb *B, const model *m, const layer *L, int x, int xn, int 
       use_last(B, qkv);
     }
     int aq = -1;
-    if (L->wo.kind != MAT_F32) aq = m->hd % 32 == 0 && m->hd <= 256 ? fuse_quant(B, qd, "attn_q8") : quant(B, att, qd, "attn_q8");
+    if (reads_q8(&L->wo)) aq = m->hd % 32 == 0 && m->hd <= 256 ? fuse_quant(B, qd, "attn_q8") : quant(B, att, qd, "attn_q8");
     return matvec(B, &L->wo, att, aq, "x", NULL, x); /* x = x + Wo att */
 }
 
@@ -2963,7 +3272,7 @@ static int ffn_block(gb *B, const model *m, const layer *L, int x) {
   }
   o = emit(B, OP_SWIGLU, gu, gu, -1); /* gate = silu(gate) * up */
   o->n = m->ffn, o->boff = m->ffn * 4;
-  int gq = L->wdown.kind != MAT_F32 ? fuse_quant(B, m->ffn, "ffn_mid_q8") : -1;
+  int gq = reads_q8(&L->wdown) ? fuse_quant(B, m->ffn, "ffn_mid_q8") : -1;
   use_last(B, hq); /* raw_swiglu_fuse reads hq and writes gq in one launch */
   return matvec(B, &L->wdown, gu, gq, "x", NULL, x); /* x = x + Wdown gate */
 }
@@ -3539,9 +3848,10 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
   g->i_mtp_wq = -1;
   g->df_feat = g->df_logits = g->df_sel = g->df_cap = -1;
   g->ds_feat = -1;
-  gb B = {g, 0, -1};
+  gb B = {.g = g, .cap_ops = 0, .layer = -1, .m = m};
   uint32_t dim = m->dim;
   if (mtp && !m->has_mtp && !m->df && !m->ds) ie_die("the model has no MTP head");
+  if (mtp && m->had_bs) ie_die("drafts (MTP, DFlash, DSpark) are not supported with Hadamard-rotated weights yet");
   const int df = mtp && m->df;
   const int ds = mtp && m->ds;
   if (df) g->df_feat = new_buf(g, "df_feat", m->df->n_tl * dim * 4);
@@ -3606,7 +3916,7 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
       }
       int go = new_buf(g, "gdn", inner * 4);
       o = emit(&B, OP_GDN, lin, go, -1), o->n = inner;
-      int gq = L->wo.kind != MAT_F32 ? fuse_quant(&B, inner, "gdn_q8") : -1;
+      int gq = reads_q8(&L->wo) ? fuse_quant(&B, inner, "gdn_q8") : -1;
       x = matvec(&B, &L->wo, go, gq, "x", NULL, x); /* x = x + Wout gdn */
     } else {
     x = attn_block(&B, m, L, x, xn, xq, n_ctx);
@@ -3616,7 +3926,7 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
       const layer *N = &m->l[l + 1];
       xn = fuse_norm(&B, &N->attn_norm, dim, "attn_in", layer_in_q8(N), "attn_in_q8", &xq);
     } else {
-      xn = fuse_norm(&B, &m->out_norm, dim, "out_in", m->out.kind != MAT_F32, "out_in_q8", &xq);
+      xn = fuse_norm(&B, &m->out_norm, dim, "out_in", reads_q8(&m->out), "out_in_q8", &xq);
     }
     if (df) /* DFlash: the outputs of the target layers, side by side */
       for (uint32_t j = 0; j < m->df->n_tl; j++)

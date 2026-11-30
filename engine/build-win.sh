@@ -198,7 +198,7 @@ echo "== kernel_test (CPU GEMV vs plain dot products, repack vs GGUF)"
 "$GCC" $HOST_CFLAGS -o "$B/kernel_test.exe" tests/kernel_test.c src/common.c src/gguf.c src/model.c src/cpu.c -lm
 "$(w "$ROOT/$B/kernel_test.exe")"
 
-echo "== ext_test (Q5_K, IQ4_XS: core/ie_ext.h)"
+echo "== ext_test (Q5_K, IQ4_XS: core/ie_ext.h; Q2_0 raw blocks)"
 "$GCC" $HOST_CFLAGS -o "$B/ext_test.exe" tests/ext_test.c src/common.c src/gguf.c src/model.c src/cpu.c -lm
 "$(w "$ROOT/$B/ext_test.exe")"
 
