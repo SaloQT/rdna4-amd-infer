@@ -2,7 +2,7 @@
 
 **Inkling-2-Mini 26B IQ3_XXS / Saluki-27B Qwen3.8 IQ2-mix using a 16 GB RX 9070 XT, No ROCm install.** Inkling-2-Mini 26B decodes at up to **221 tok/s** and Saluki-27B (Qwen3.8) at **163 tok/s**, behind an OpenAI-compatible API.
 
-[**Live dashboard**](https://saloqt.github.io/rdna4-amd-infer/) · [Watch the demo](#live-demo) · [Quick start](#quick-start-windows--linux) · [Benchmarks](#rx-9070-xt-benchmarks) · [FAQ](#faq)
+[**Live dashboard**](https://saloqt.github.io/rdna4-amd-infer/) · [Fast defaults](#fast-defaults-16-gb-vram) · [Watch the demo](#live-demo) · [Quick start](#quick-start-windows--linux) · [Benchmarks](#rx-9070-xt-benchmarks) · [FAQ](#faq)
 
   <a href="https://saloqt.github.io/rdna4-amd-infer/">
     <img src="docs/hero-scoreboard.svg" alt="RX 9070 XT 16GB Matched Live Benchmarks: Inkling-2-Mini 26B IQ3_XXS 221.3 tok/s snake decode and 5,396 tok/s 24.1K OMP prefill; Saluki-27B Qwen3.8 IQ2-mix 162.9 tok/s snake decode and 1,349 tok/s 19.8K OMP prefill" width="100%"/>
@@ -19,6 +19,22 @@
 - **Drop-in server:** `ie-serve` speaks the OpenAI API (`/v1/chat/completions`, streaming, tool calls) and works with Open WebUI, OpenCode, OMP, Cline and the OpenAI SDKs.
 - **Windows-native:** builds with user-space ROCm wheels on the normal Adrenalin driver. Linux ROCm works too.
 - **315 custom `gfx1201` kernels** (218 Inkling-2-Mini, 81 Saluki-27B, 16 vision) on top of Han Wang's [`hanw/amd.c`](https://github.com/hanw/amd.c) ([credit and license note](#credit-and-license)).
+
+## Fast defaults (16 GB VRAM)
+
+Pick the context profile that matches the session length you actually need. Larger contexts trade VRAM for host-RAM expert streaming or KV quantization, so running the 256K profile for short prompts is slower than 96K.
+
+| Model / context | Command (from repo root) | What it sets | Why use it |
+|---|---|---|---|
+| **Inkling-2-Mini 96K** *(default)* | `powershell -File engine\serve-inkling2.ps1` | `f16` KV, `--chunk 1024`, `--draft 5` (`pmin 0.6`), `IE_DS_SPLIT=1`, 2-tier shortlist, `--think-temp 1.0`, `--top-k 20`, `--dry-multiplier 0.8` | **Fastest everyday setup.** All 24 physical layers stay in VRAM (no PCIe streaming), leaving ~3.7-3.9 GB free: ~221-320 tok/s decode and ~5,400-6,100 tok/s cold prefill. |
+| **Inkling-2-Mini 128K** | `powershell -File engine\serve-inkling2.ps1 -Ctx 131072 -GlobKv q4rot -DsGlobWin 8192 -MoeCacheSlots auto` | 8 global KV layers `q4rot` (40 SWA stay `f16`), 8K DSpark global window, `H38` auto SLRU MoE cache, `--draft 5` | Fits 128K filled context with ~2 GiB DXGI headroom (~90 tok/s live at 130K) by backing the 12 outer MoE layers in host RAM behind a VRAM cache. |
+| **Inkling-2-Mini 256K** | `powershell -File engine\serve-inkling2.ps1 -Ctx 262144` | Auto-enables `q4rot` global KV, 8K DSpark window, `IE_DS_ROPE_OTF=1`, `H38` auto SLRU MoE cache, `--draft 7` (`pmin 0.45`), DXGI-guarded `--chunk 1024` | Fits 256K filled context + DSpark inside 16 GB WDDM (+1.7-2.1 GiB reserve, 0 swap; ~107-156 tok/s decode, ~1.1-2.5K tok/s prefill). Slower than 96K on short prompts because outer-layer MoE misses stream over PCIe (and low VRAM clamps `--chunk` to 512). |
+| **Saluki-27B 128K** *(default)* | `powershell -File engine\serve-saluki.ps1` | `q8` KV (4.85 GB at 128K), `--draft 7` (`pmin 0.4`), `IE_MTP_EMBED=1`, `cache\prompt` disk cache, `--think-temp 0.6`, `--dry-multiplier 0.8` | `q8` KV avoids the long-session loops seen on `-Kv q4` while cutting KV VRAM 60% vs `f16`; `IE_MTP_EMBED=1` reads Q8_0 embeddings from the MTP file (+18.5% greedy speed). Add `-OpenCodeThinking` (and `-OpenCodeAdapter` for the pi LoRA) for coding agents. |
+| **Ternary Bonsai 2.5 27B 32K** *(default)* | `powershell -File engine\serve-bonsai.ps1` | `q8` KV, `--draft 0`, `--think-temp 1.0`, `--temp 0.7`, `--top-k 20`, `--top-p 0.95` | `Q2_0` Hadamard-folded weights leave ~8.5 GB VRAM free with `q8` KV (no speculative head). |
+
+Keep these on for Inkling-2-Mini speed and stability:
+- **Requantize `output.weight` to `Q4_K` and use a `Q4_K` DSpark drafter:** Step 2 (`inkling2_requant.py` -> `*-fast.gguf`) does more than save 231 MB VRAM: the 2-tier vocabulary shortlist and zero-sync `Q4_K` split head require `output.weight` to be `Q4_K`, and the fused DSpark layer kernels require `Q4_K` drafter weights (`inkling2_dspark_convert.py` default). Using `Q8_0` for either skips those fast paths.
+- **Keep sampling on (`temperature > 0`) for normal use and DSpark benchmarks:** At `temperature=0`, `ie-serve` turns off the DRY loop penalty (`--dry-multiplier`) and drops DSpark from probabilistic rejection sampling (`use_ds_prob`) to strict greedy exact-token matching, which hurts draft acceptance (especially when pairing a fine-tune like `Uncensored` with a base-trained drafter) and allows repetition loops. Leave the launcher's sampling defaults alone (`--tool-temp 0` only applies to non-thinking tool calls).
 
 ## Live demo
 
@@ -45,7 +61,7 @@ On a PC with an integrated GPU, `scripts/env-rocm.ps1` looks for the gfx1201 dev
 # 1. Build host engine + all 315 custom gfx1201 kernels (0 Inkling-2/vision spills)
 cd engine && sh build-win.sh
 
-# 2. Optional: shrink Inkling-2 output.weight Q8_0 -> Q4_K (-231 MB VRAM)
+# 2. Recommended: shrink Inkling-2 output.weight Q8_0 -> Q4_K (-231 MB VRAM; enables DSpark shortlist + Q4_K split head)
 #    --ggml-dir: folder of a llama.cpp release (has ggml-base.dll)
 python ../scripts/inkling2_requant.py \
   ../models/Inkling-2-Mini-Uncensored-IQ3_XXS.gguf \
