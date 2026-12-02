@@ -22,19 +22,40 @@
 
 ## Fast defaults (16 GB VRAM)
 
-Pick the context profile that matches the session length you actually need. Larger contexts trade VRAM for host-RAM expert streaming or KV quantization, so running the 256K profile for short prompts is slower than 96K.
+Pick the context profile that matches the session length you actually need. Larger contexts trade VRAM for host-RAM expert streaming or KV quantization, so running 256K for short prompts is slower than 96K.
 
-| Model / context | Command (from repo root) | What it sets | Why use it |
-|---|---|---|---|
-| **Inkling-2-Mini 96K** *(default)* | `powershell -File engine\serve-inkling2.ps1` | `f16` KV, `--chunk 1024`, `--draft 5` (`pmin 0.6`), `IE_DS_SPLIT=1`, 2-tier shortlist, `--think-temp 1.0`, `--top-k 20`, `--dry-multiplier 0.8` | **Fastest everyday setup.** All 24 physical layers stay in VRAM (no PCIe streaming), leaving ~3.7-3.9 GB free: ~221-320 tok/s decode and ~5,400-6,100 tok/s cold prefill. |
-| **Inkling-2-Mini 128K** | `powershell -File engine\serve-inkling2.ps1 -Ctx 131072 -GlobKv q4rot -DsGlobWin 8192 -MoeCacheSlots auto` | 8 global KV layers `q4rot` (40 SWA stay `f16`), 8K DSpark global window, `H38` auto SLRU MoE cache, `--draft 5` | Fits 128K filled context with ~2 GiB DXGI headroom (~90 tok/s live at 130K) by backing the 12 outer MoE layers in host RAM behind a VRAM cache. |
-| **Inkling-2-Mini 256K** | `powershell -File engine\serve-inkling2.ps1 -Ctx 262144` | Auto-enables `q4rot` global KV, 8K DSpark window, `IE_DS_ROPE_OTF=1`, `H38` auto SLRU MoE cache, `--draft 7` (`pmin 0.45`), DXGI-guarded `--chunk 1024` | Fits 256K filled context + DSpark inside 16 GB WDDM (+1.7-2.1 GiB reserve, 0 swap; ~107-156 tok/s decode, ~1.1-2.5K tok/s prefill). Slower than 96K on short prompts because outer-layer MoE misses stream over PCIe (and low VRAM clamps `--chunk` to 512). |
-| **Saluki-27B 128K** *(default)* | `powershell -File engine\serve-saluki.ps1` | `q8` KV (4.85 GB at 128K), `--draft 7` (`pmin 0.4`), `IE_MTP_EMBED=1`, `cache\prompt` disk cache, `--think-temp 0.6`, `--dry-multiplier 0.8` | `q8` KV avoids the long-session loops seen on `-Kv q4` while cutting KV VRAM 60% vs `f16`; `IE_MTP_EMBED=1` reads Q8_0 embeddings from the MTP file (+18.5% greedy speed). Add `-OpenCodeThinking` (and `-OpenCodeAdapter` for the pi LoRA) for coding agents. |
-| **Ternary Bonsai 2.5 27B 32K** *(default)* | `powershell -File engine\serve-bonsai.ps1` | `q8` KV, `--draft 0`, `--think-temp 1.0`, `--temp 0.7`, `--top-k 20`, `--top-p 0.95` | `Q2_0` Hadamard-folded weights leave ~8.5 GB VRAM free with `q8` KV (no speculative head). |
+### Inkling-2-Mini 26B (`IQ3_XXS`)
 
-Keep these on for Inkling-2-Mini speed and stability:
-- **Requantize `output.weight` to `Q4_K` and use a `Q4_K` DSpark drafter:** Step 2 (`inkling2_requant.py` -> `*-fast.gguf`) does more than save 231 MB VRAM: the 2-tier vocabulary shortlist and zero-sync `Q4_K` split head require `output.weight` to be `Q4_K`, and the fused DSpark layer kernels require `Q4_K` drafter weights (`inkling2_dspark_convert.py` default). Using `Q8_0` for either skips those fast paths.
-- **Keep sampling on (`temperature > 0`) for normal use and DSpark benchmarks:** At `temperature=0`, `ie-serve` turns off the DRY loop penalty (`--dry-multiplier`) and drops DSpark from probabilistic rejection sampling (`use_ds_prob`) to strict greedy exact-token matching, which hurts draft acceptance (especially when pairing a fine-tune like `Uncensored` with a base-trained drafter) and allows repetition loops. Leave the launcher's sampling defaults alone (`--tool-temp 0` only applies to non-thinking tool calls).
+**96K (default, fastest everyday setup):** all 24 physical layers stay in VRAM (~3.7-3.9 GB free; ~221-320 tok/s decode, ~5,400-6,100 tok/s cold prefill). Uses `f16` KV, `--chunk 1024`, `--draft 5` (`pmin 0.6`), `IE_DS_SPLIT=1`, 2-tier shortlist, `--think-temp 1.0`, `--top-k 20`, `--dry-multiplier 0.8`.
+```powershell
+powershell -File engine\serve-inkling2.ps1
+```
+
+**128K (low-VRAM long context):** quantizes only the 8 global KV layers to `q4rot` (40 SWA stay `f16`), caps DSpark's global window at 8K, and backs the 12 outer MoE layers in host RAM behind an SLRU VRAM cache (`H38`), keeping ~2 GiB DXGI reserve (~90 tok/s live at 130K).
+```powershell
+powershell -File engine\serve-inkling2.ps1 -Ctx 131072 -GlobKv q4rot -DsGlobWin 8192 -MoeCacheSlots auto
+```
+
+**256K (max context in 16 GB):** auto-enables `q4rot` global KV, 8K DSpark window, `IE_DS_ROPE_OTF=1`, `H38` auto slots, `--draft 7` (`pmin 0.45`), and DXGI-guarded `--chunk 1024` (+1.7-2.1 GiB reserve, 0 swap; ~107-156 tok/s decode, ~1.1-2.5K tok/s prefill). Slower than 96K on short prompts because outer-layer MoE misses stream over PCIe (and tight VRAM clamps `--chunk` to 512).
+```powershell
+powershell -File engine\serve-inkling2.ps1 -Ctx 262144
+```
+
+> **Inkling-2 fast paths:**
+> - **Keep `output.weight` and DSpark at `Q4_K`:** Step 2 (`inkling2_requant.py` -> `*-fast.gguf`) saves 231 MB VRAM and unlocks the 2-tier shortlist and zero-sync `Q4_K` split head; the fused DSpark layer kernels also require `Q4_K` drafter weights (`inkling2_dspark_convert.py` default). Using `Q8_0` for either skips those fast paths.
+> - **Avoid `temperature=0` for normal use and DSpark benchmarks:** At `temp=0`, `ie-serve` turns off the DRY loop penalty and drops DSpark from probabilistic rejection sampling to strict greedy matching, hurting draft acceptance (especially `Uncensored` with a base-trained drafter) and allowing repetition loops. Leave the launcher's sampling defaults on (`--tool-temp 0` only applies to non-thinking tool calls).
+
+### Saluki-27B (`Qwen3.8 IQ2-mix`) and Ternary Bonsai 2.5 27B (`Q2_0`)
+
+**Saluki-27B 128K (default):** `q8` KV (4.85 GB at 128K; avoids the long-session loops seen on `-Kv q4`), `--draft 7` (`pmin 0.4`), `IE_MTP_EMBED=1` (+18.5% greedy speed), `cache\prompt` disk cache, `--think-temp 0.6`, `--dry-multiplier 0.8`. Add `-OpenCodeThinking` (and `-OpenCodeAdapter` for the pi LoRA) for coding agents.
+```powershell
+powershell -File engine\serve-saluki.ps1
+```
+
+**Ternary Bonsai 2.5 27B 32K (default):** `q8` KV (~8.5 GB VRAM free), `--draft 0`, `--think-temp 1.0`, `--temp 0.7`, `--top-k 20`, `--top-p 0.95`.
+```powershell
+powershell -File engine\serve-bonsai.ps1
+```
 
 ## Live demo
 
