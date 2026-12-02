@@ -1426,8 +1426,9 @@ static void mtp_draft_tree(backend *b, const model *m, const graph *g, const sam
    *    spec_rej_step's without-replacement conditional verification preserves the exact target distribution and
    *    accepts any drafted child at a node with full sum_r p_target(child_r) probability. */
   uint32_t max_d = max_d_env > 0 ? (uint32_t)max_d_env
-                                 : (samp ? (P >= 16384u ? (ep0_arr[0] >= 0.32f ? D : (D > 5u ? 5u : D))
-                                                        : (ep0_arr[0] >= 0.58f ? D : (D > 4u ? 4u : D)))
+                                 : (samp ? ((P >= 16384u || m->had_bs > 0u)
+                                                ? (ep0_arr[0] >= 0.28f ? D : (D > 5u ? 5u : D))
+                                                : (ep0_arr[0] >= 0.58f ? D : (D > 4u ? 4u : D)))
                                          : (D >= 5u ? D + 1u : D));
   if (max_d + 1u > mtp_cap) max_d = mtp_cap - 1u;
   const uint32_t lk_cap = (mp_q8 && (P >= 32768u || nl < 11u) && max_tn > 8u) ? 8u : max_tn;
@@ -1511,7 +1512,8 @@ static void mtp_draft_tree(backend *b, const model *m, const graph *g, const sam
       break;
     }
 
-    const int keep_trunk = (dep < D) ? (ep0 >= p_keep) : (ep0 >= p_keep && cp0 >= p_deep_eff);
+    const float cp_min = (m->had_bs > 0u && samp) ? (nt == 4u ? 0.28f : 0.20f) : 0.0f;
+    const int keep_trunk = (dep < D) ? (ep0 >= p_keep && cp0 >= cp_min) : (ep0 >= p_keep && cp0 >= p_deep_eff);
     if (!keep_trunk) {
       for (uint32_t r = 0u; r < 3u && r < cnt0 && nsib < 48u; r++) {
         const uint32_t rtok = qd_u0.n > 0u ? qd_u0.id[r] : ci[r];
@@ -1598,7 +1600,7 @@ static void mtp_draft_tree(backend *b, const model *m, const graph *g, const sam
       const uint32_t npg_nxt = (grp * (nt + 1u) + kv_pgrp - 1u) / kv_pgrp;
       float p_req = p_ch_eff;
       if (nt == 4u) {
-        const float g8 = samp ? 0.09f : p_t9;
+        const float g8 = samp ? (m->had_bs > 0u ? 0.16f : 0.09f) : p_t9;
         if (p_req < g8) p_req = g8;
       }
       if (nt == 8u || nt == 9u) {
