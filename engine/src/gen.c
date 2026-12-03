@@ -5486,6 +5486,33 @@ static uint32_t dp_places(const gen_ctx *c, const gen_params *p, const uint32_t 
   return n;
 }
 
+static void rope_row(const model *m, const double *inv_f, uint32_t pos, float *rc, float *rs) {
+  const uint32_t h2 = m->n_rot / 2u;
+  for (uint32_t i = 0; i < h2; i++) {
+    const double th = (double)pos * inv_f[i];
+    rc[i] = (float)cos(th);
+    rs[i] = (float)sin(th);
+  }
+}
+
+/* Restore canonically computed RoPE rows. The CPU backend's table is also its only
+ * backing store, so copying g->rope_cos back onto itself cannot undo a custom image range. */
+static void rope_restore(backend *b, const model *m, uint32_t pos0, uint32_t n) {
+  const uint32_t h2 = m->n_rot / 2u, chunk = 1024u;
+  double *inv_f = malloc((size_t)h2 * sizeof(double));
+  float *cs = malloc((size_t)chunk * h2 * 4u), *sn = malloc((size_t)chunk * h2 * 4u);
+  if (!inv_f || !cs || !sn) ie_die("mrope: out of memory");
+  for (uint32_t i = 0; i < h2; i++) inv_f[i] = pow((double)m->rope_base, -2.0 * (double)i / (double)m->n_rot);
+  for (uint32_t off = 0; off < n;) {
+    const uint32_t nr = n - off < chunk ? n - off : chunk;
+    for (uint32_t r = 0; r < nr; r++)
+      rope_row(m, inv_f, pos0 + off + r, cs + (size_t)r * h2, sn + (size_t)r * h2);
+    b->set_rope(b, pos0 + off, nr, cs, sn);
+    off += nr;
+  }
+  free(inv_f), free(sn), free(cs);
+}
+
 static void gen_setup_mrope(gen_ctx *c, const gen_params *p, uint32_t n_prompt) {
   backend *b = c->b;
   const model *m = c->m;
@@ -5494,7 +5521,7 @@ static void gen_setup_mrope(gen_ctx *c, const gen_params *p, uint32_t n_prompt) 
   const uint32_t h2 = m->n_rot / 2u;
   if (!p->n_imgs) {
     if (c->rope_custom_n) {
-      b->set_rope(b, 0, c->rope_custom_n, g->rope_cos, g->rope_sin);
+      rope_restore(b, m, 0, c->rope_custom_n);
       c->rope_custom_n = 0;
     }
     return;
@@ -5529,18 +5556,15 @@ static void gen_setup_mrope(gen_ctx *c, const gen_params *p, uint32_t n_prompt) 
       }
       plog += im->ny > im->nx ? im->ny : im->nx;
     } else {
-      memcpy(cs + (size_t)kv * h2, g->rope_cos + (size_t)plog * h2, (size_t)h2 * 4u);
-      memcpy(sn + (size_t)kv * h2, g->rope_sin + (size_t)plog * h2, (size_t)h2 * 4u);
+      rope_row(m, inv_f, plog, cs + (size_t)kv * h2, sn + (size_t)kv * h2);
       kv++, plog++;
     }
   }
-  for (uint32_t kv = n_prompt; kv < n_rope; kv++, plog++) {
-    memcpy(cs + (size_t)kv * h2, g->rope_cos + (size_t)plog * h2, (size_t)h2 * 4u);
-    memcpy(sn + (size_t)kv * h2, g->rope_sin + (size_t)plog * h2, (size_t)h2 * 4u);
-  }
+  for (uint32_t kv = n_prompt; kv < n_rope; kv++, plog++)
+    rope_row(m, inv_f, plog, cs + (size_t)kv * h2, sn + (size_t)kv * h2);
   b->set_rope(b, 0, n_rope, cs, sn);
   if (c->rope_custom_n > n_rope)
-    b->set_rope(b, n_rope, c->rope_custom_n - n_rope, g->rope_cos + (size_t)n_rope * h2, g->rope_sin + (size_t)n_rope * h2);
+    rope_restore(b, m, n_rope, c->rope_custom_n - n_rope);
   c->rope_custom_n = n_rope;
   free(inv_f), free(sn), free(cs);
 }
