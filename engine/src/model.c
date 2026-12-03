@@ -1915,7 +1915,16 @@ int model_load_mtp(model *m, gguf_file *g) {
     if (sscanf(g->t[i].name, "blk.%u.%63s", &n, tail) == 2 && !strcmp(tail, "nextn.eh_proj.weight")) il = (int)n;
   }
   if (il < 0) return 0;
-  if (m->had_bs) ie_die("mtp: MTP heads are not supported with Hadamard-rotated weights yet");
+  if (m->had_bs) {
+    const gguf_kv *nm = gguf_find(g, "prism.hadamard.weight_names");
+    if (nm && nm->type == GGUF_ARR && nm->arr_type == GGUF_STR) {
+      char pfx[32];
+      const int pl = snprintf(pfx, sizeof pfx, "blk.%d.", il);
+      for (uint64_t i = 0; i < nm->arr_n; i++)
+        if ((int)nm->arr_str[i].n > pl && memcmp(nm->arr_str[i].p, pfx, (size_t)pl) == 0)
+          ie_die("mtp: Hadamard-rotated MTP layer weight %.*s is not supported", (int)nm->arr_str[i].n, nm->arr_str[i].p);
+    }
+  }
   const uint32_t qd = m->n_head * m->hd, kvd = m->n_kv * m->hd;
   layer *L = &m->l[m->n_layer];
   memset(L, 0, sizeof *L);
@@ -2541,6 +2550,9 @@ void model_make_ds_head(model *m, gguf_file *g) {
   fprintf(stderr, "dspark: head Q8_0 over draft vocabulary (%u of %u rows, %.2f MB)\n", w->rows, m->vocab, (double)w->rows * w->nb * 34 / 1e6);
 }
 
+static int gpt2_byte(uint32_t cp);
+static uint32_t utf8_next(const unsigned char **s);
+
 /* 1 if token v decodes exclusively to 7-bit ASCII bytes (0x00 .. 0x7F).
  * In GPT-2 byte-level BPE (m->tok_gpt2), printable ASCII 33..126 are literal single bytes and
  * ASCII 0..32, 127 (\t, \n, \r, ' ', etc.) map to U+0100..U+0121 (UTF-8 0xC4 0x80..0xA1). */
@@ -2553,6 +2565,57 @@ static int tok_is_ascii(const model *m, uint32_t v) {
     else return 0;
   }
   return 1;
+}
+
+/* Number of Unicode codepoints (1..4) if token v is valid UTF-8 made of CJK ideographs, CJK/fullwidth punctuation,
+ * general/mathematical symbols (U+2000..U+22FF), and optional ASCII; 0 otherwise. */
+static uint32_t tok_cjk_len(const model *m, uint32_t v) {
+  if (!m->tokens || v >= m->n_tokens || !m->tokens[v] || !m->tokens[v][0]) return 0u;
+  unsigned char raw[16];
+  uint32_t nb = 0u;
+  if (m->tok_gpt2) {
+    const unsigned char *p = (const unsigned char *)m->tokens[v];
+    while (*p) {
+      int b = gpt2_byte(utf8_next(&p));
+      if (b < 0 || nb >= 12u) return 0u;
+      raw[nb++] = (unsigned char)b;
+    }
+  } else {
+    const size_t sl = strlen(m->tokens[v]);
+    if (sl == 0u || sl > 12u) return 0u;
+    memcpy(raw, m->tokens[v], sl);
+    nb = (uint32_t)sl;
+  }
+  if (!nb) return 0u;
+  uint32_t ncp = 0u, has_cjk = 0u;
+  for (uint32_t i = 0u; i < nb;) {
+    const unsigned char c0 = raw[i];
+    uint32_t cp = 0u;
+    if (c0 < 0x80u) {
+      cp = c0, i += 1u;
+    } else if ((c0 & 0xE0u) == 0xC0u) {
+      if (i + 1u >= nb || (raw[i + 1u] & 0xC0u) != 0x80u) return 0u;
+      cp = ((uint32_t)(c0 & 0x1Fu) << 6) | (uint32_t)(raw[i + 1u] & 0x3Fu);
+      if (cp < 0x80u) return 0u;
+      i += 2u;
+    } else if ((c0 & 0xF0u) == 0xE0u) {
+      if (i + 2u >= nb || (raw[i + 1u] & 0xC0u) != 0x80u || (raw[i + 2u] & 0xC0u) != 0x80u) return 0u;
+      cp = ((uint32_t)(c0 & 0x0Fu) << 12) | ((uint32_t)(raw[i + 1u] & 0x3Fu) << 6) | (uint32_t)(raw[i + 2u] & 0x3Fu);
+      if (cp < 0x800u) return 0u;
+      i += 3u;
+    } else {
+      return 0u;
+    }
+    if (cp >= 0x80u) {
+      const int ok = (cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0x3400u && cp <= 0x4DBFu) ||
+                     (cp >= 0x3000u && cp <= 0x303Fu) || (cp >= 0xFF00u && cp <= 0xFFEFu) ||
+                     (cp >= 0x2000u && cp <= 0x22FFu) || cp == 0x00B7u || cp == 0x00D7u || cp == 0x00F7u;
+      if (!ok) return 0u;
+      has_cjk = 1u;
+    }
+    ncp++;
+  }
+  return has_cjk ? ncp : 0u;
 }
 
 /* Build an ascending draft-vocab shortlist of `target` token IDs (< m->vocab) that always retains:
@@ -2596,11 +2659,25 @@ static uint32_t *build_draft_shortlist(const model *m, gguf_file *g, uint32_t ta
     }
   }
   const int raw_pfx = getenv("IE_DRAFT_VOCAB_PREFIX") && getenv("IE_DRAFT_VOCAB_PREFIX")[0] == '1';
-  const uint32_t core = raw_pfx ? target : target / 2u;
-  for (uint32_t v = 0; v < core && v < m->vocab && cnt < target; v++) KEEP_ID(v);
-  if (!raw_pfx) {
+  const int want_cjk = !raw_pfx && ((getenv("IE_DRAFT_VOCAB_CJK") && getenv("IE_DRAFT_VOCAB_CJK")[0] == '1') ||
+                                    (m->had_bs > 0u && target >= 81920u));
+  if (want_cjk) {
+    const uint32_t core = 16384u < target / 4u ? 16384u : target / 4u;
+    for (uint32_t v = 0; v < core && v < m->vocab && cnt < target; v++) KEEP_ID(v);
+    for (uint32_t v = 0; v < m->vocab && cnt < target; v++)
+      if (tok_cjk_len(m, v) == 1u) KEEP_ID(v);
+    const uint32_t cjk2_cap = cnt + (target * 27u) / 100u;
+    for (uint32_t v = 0; v < m->vocab && cnt < target && cnt < cjk2_cap; v++)
+      if (tok_cjk_len(m, v) == 2u) KEEP_ID(v);
     for (uint32_t v = core; v < m->vocab && cnt < target; v++)
       if (tok_is_ascii(m, v)) KEEP_ID(v);
+  } else {
+    const uint32_t core = raw_pfx ? target : target / 2u;
+    for (uint32_t v = 0; v < core && v < m->vocab && cnt < target; v++) KEEP_ID(v);
+    if (!raw_pfx) {
+      for (uint32_t v = core; v < m->vocab && cnt < target; v++)
+        if (tok_is_ascii(m, v)) KEEP_ID(v);
+    }
   }
   for (uint32_t v = 0; v < m->vocab && cnt < target; v++) KEEP_ID(v);
 #undef KEEP_ID
@@ -2614,12 +2691,13 @@ static uint32_t *build_draft_shortlist(const model *m, gguf_file *g, uint32_t ta
 }
 
 void model_make_draft_head(model *m, gguf_file *g) {
-  if (m->had_bs) ie_die("draft head: drafts are not supported with Hadamard-rotated weights yet");
-  const gguf_tensor *t = gguf_tensor_find(g, "output.weight");
-  if (!t) t = need_tensor(g, "token_embd.weight"); /* tied */
+  if (m->had_bs && (m->df || m->ds)) ie_die("draft head: DFlash/DSpark drafts are not supported with Hadamard-rotated weights yet");
+  const gguf_tensor *out_t = gguf_tensor_find(g, "output.weight");
+  const gguf_tensor *t = out_t ? out_t : need_tensor(g, "token_embd.weight"); /* tied */
   mat *w = &m->out_draft;
   memset(w, 0, sizeof *w);
   w->rows = m->vocab, w->cols = m->dim, w->nb = m->dim / 32;
+  if (out_t) w->had = m->out.had, w->had_perm = m->out.had_perm;
   /* the rows come from the model file's output matrix (the MTP file's own copy is identical): vocab rows of dim */
   if (t->ne[0] != m->dim || t->ne[1] * t->ne[2] * t->ne[3] < m->vocab) ie_die("draft head: %s is %llu x %llu, expected %u x %u", t->name, (unsigned long long)t->ne[0], (unsigned long long)t->ne[1], m->dim, m->vocab);
   /* IE_DRAFT_QTYPE: raw (default when output.weight is already a MAT_RAWQ type and dim % 256 == 0: exact raw GGUF row
@@ -2639,7 +2717,7 @@ void model_make_draft_head(model *m, gguf_file *g) {
   const char *dv = getenv("IE_DRAFT_VOCAB");
   char mpath[1024];
   const int sl = dv && draft_vocab_manifest(dv, mpath, sizeof mpath);
-  uint32_t N = dv ? (uint32_t)atoi(dv) : 65536u;
+  uint32_t N = dv ? (uint32_t)atoi(dv) : (m->had_bs > 0u ? 98304u : 65536u);
   if (sl) {
     char err[600];
     uint32_t n = 0;
@@ -2647,7 +2725,7 @@ void model_make_draft_head(model *m, gguf_file *g) {
     if (!m->dv_map) ie_die("IE_DRAFT_VOCAB=%s: %s", dv, err);
     w->rows = n;
     fprintf(stderr, "mtp: draft vocabulary: %u of %u tokens from %s (ids sha256 checked)\n", n, m->vocab, mpath);
-  } else if (!dv && m->vocab == 248320u && draft_vocab_manifest("64k", mpath, sizeof mpath)) {
+  } else if (!dv && !m->had_bs && m->vocab == 248320u && draft_vocab_manifest("64k", mpath, sizeof mpath)) {
     char err[600];
     uint32_t n = 0;
     m->dv_map = ie_load_vocab_shortlist(mpath, m->vocab, &n, err, sizeof err);
@@ -2672,6 +2750,15 @@ void model_make_draft_head(model *m, gguf_file *g) {
     return;
   }
   if (want_q == 1) {
+    if (m->had_bs > 0u && rq_tag(t->type) == IE_RQ_Q2_0 && m->out.d1 && m->dv_map &&
+        !(getenv("IE_BONSAI_KERNELS") && getenv("IE_BONSAI_KERNELS")[0] == '0') &&
+        !(getenv("IE_DRAFT_COPY") && getenv("IE_DRAFT_COPY")[0] == '1')) {
+      w->kind = MAT_RAWQ, w->sub = IE_RQ_Q2_0;
+      w->d0 = m->out.d0, w->d1 = m->out.d1;
+      fprintf(stderr, "mtp: draft head %s (%u rows zero-copy indexed from output.weight, %.2f MB map)\n",
+              ggml_type_name(t->type), w->rows, (double)w->rows * 4.0 / 1e6);
+      return;
+    }
     const size_t rb = (size_t)(m->dim / 256u) * src_rbs, tot = (size_t)w->rows * rb;
     w->kind = MAT_RAWQ, w->sub = rq_tag(t->type);
     w->qs = ie_alloc(tot);
@@ -3851,7 +3938,7 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
   gb B = {.g = g, .cap_ops = 0, .layer = -1, .m = m};
   uint32_t dim = m->dim;
   if (mtp && !m->has_mtp && !m->df && !m->ds) ie_die("the model has no MTP head");
-  if (mtp && m->had_bs) ie_die("drafts (MTP, DFlash, DSpark) are not supported with Hadamard-rotated weights yet");
+  if (mtp && m->had_bs && (m->df || m->ds)) ie_die("DFlash/DSpark drafts are not supported with Hadamard-rotated weights yet");
   const int df = mtp && m->df;
   const int ds = mtp && m->ds;
   if (df) g->df_feat = new_buf(g, "df_feat", m->df->n_tl * dim * 4);
@@ -3978,7 +4065,7 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
     g->mtp_g = new_buf(g, "mtp_g", dim * 4);
     o = emit(&B, OP_RMSNORM, x2, g->mtp_g, -1), o->n = dim, o->v = &m->head_norm;
     const mat *md = m->out_draft.rows ? &m->out_draft : &m->out;
-    int gq2 = md->kind != MAT_F32 ? fuse_quant(&B, dim, "mtp_g_q8") : -1;
+    int gq2 = reads_q8(md) ? fuse_quant(&B, dim, "mtp_g_q8") : -1;
     B.layer = -1;
     g->i_mtp_head = g->n_ops;
     g->i_mtp_kv = g->i_mtp_head;

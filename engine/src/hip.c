@@ -151,9 +151,19 @@ static int dxgi_local_mem(uint64_t *budget_out, uint64_t *usage_out) {
   if (usage_out) *usage_out = (uint64_t)lo.usage;
   return 1;
 }
+typedef long(__stdcall *ie_svmr)(void *, unsigned, int, unsigned long long);
+static void dxgi_reserve_vram(void) {
+  uint64_t b = 0, u = 0;
+  if (!dxgi_local_mem(&b, &u) || !vt_ad3) return;
+  ie_vmi lo = {0};
+  const ie_qvmi q = (ie_qvmi)(*(void ***)vt_ad3)[14];
+  const ie_svmr sv = (ie_svmr)(*(void ***)vt_ad3)[15];
+  if (q(vt_ad3, 0, 0, &lo) == 0 && lo.avail > 0ULL) sv(vt_ad3, 0, 0, lo.avail);
+}
 #else
 static void vram_trace(const char *what, size_t bytes) { (void)what, (void)bytes; }
 static int dxgi_local_mem(uint64_t *budget_out, uint64_t *usage_out) { (void)budget_out, (void)usage_out; return 0; }
+static void dxgi_reserve_vram(void) {}
 #endif
 
 /* The live device allocations (hipMalloc, hipMemCreate), printed after loading: Windows lowers the VRAM budget of a
@@ -312,7 +322,10 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_SALUKI_RQ128_IQ2XXS_R11, K_SALUKI_RQ128_IQ2S_R11, K_SALUKI_GEMM_Q8R_R11,
        K_SALUKI_QKN_ROPE_KV_R11, K_SALUKI_ATTN_LONG_MP_R11, K_SALUKI_GDN_WY_WMMA_R11,
        K_SALUKI_GEMV_RAW_TR8_M_R11, K_SALUKI_Q2K_TR9_R11, K_SALUKI_LORA_B_R11,
-       K_SALUKI_TOPK_R11, K_SALUKI_END,
+       K_SALUKI_TOPK_R11,
+       K_SALUKI_Q20_R4_T1, K_SALUKI_Q20_R4_T4, K_SALUKI_Q20_R4_T8, K_SALUKI_Q20_R2_T16, K_SALUKI_RQ128_Q20,
+       K_SALUKI_HADQ_1024, K_SALUKI_RMSNORM_HADQ_1024, K_SALUKI_SWIGLU_HADQ_1024,
+       K_SALUKI_END,
        K_INK_REL_ATTN_PF = K_SALUKI_END, K_INK_REL_ATTN_DEC,
        K_INK_GEXP_RAW_IQ3XXS, K_INK_GEMM_RQ_EXP_IQ3XXS,
        K_INK_GEXP_IQ4NL, K_INK_GEMM_IQ4NL_EXP,
@@ -462,6 +475,8 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_saluki_qkn_rope_kv_r11", "ie_saluki_attn_long_mp_r11", "ie_saluki_gdn_wy_wmma_r11",
                "ie_saluki_gemv_raw_tr8_m_r11", "ie_saluki_q2k_tr9_r11", "ie_saluki_lora_b_r11",
                "ie_saluki_topk_r11",
+               "ie_saluki_q20_r4_t1", "ie_saluki_q20_r4_t4", "ie_saluki_q20_r4_t8", "ie_saluki_q20_r2_t16", "ie_saluki_gemm_rq128_q20",
+               "ie_saluki_hadq_1024", "ie_saluki_rmsnorm_hadq_1024", "ie_saluki_swiglu_hadq_1024",
                "ie_inkling_rel_attn_pf_r1", "ie_inkling_rel_attn_dec_r1",
                "ie_inkling_gexp_raw_iq3xxs_r1", "ie_inkling_gemm_rq_exp_iq3xxs_r1",
                "ie_inkling_gexp_iq4nl_r1", "ie_inkling_gemm_iq4nl_exp_r1",
@@ -675,6 +690,8 @@ typedef struct {
   float *tk_buf;           /* top K: candidates (TK_ROWS x TK_NG x TK_MAX values, then indices), results */
   float *tk_pin;           /* top K: pinned host readback buffer (TK_ROWS * TK_MAX * 2 floats = 8 KiB) */
   size_t at_part_floats;   /* allocated capacity of at_part in floats */
+  size_t at_part_max;      /* max needed capacity of at_part across full n_ctx */
+  u32 *dv_map_dev;         /* zero-copy draft head shortlist row map into m->out */
   u32 at_pstride, at_tmax;
   u32 at_lstride, at_ltmax; /* ie_attn_long: floats of partial results per token, tokens per launch (at_part is shared) */
   int at_lpack;             /* IE_ATTN_LONG_PACK (default 1; 0: off): a launch's tokens at the stride of its own positions */
@@ -895,6 +912,7 @@ typedef struct {
   int ink_graph_cap;        /* 1 while capturing T=1 decode graph -> emit *_ctx kernels */
   int in_step;              /* 1 while inside gpu_step() T=1 decode run_ops */
   int in_verify;            /* 1 while inside gpu_run() T=2..16 verify run_ops (R40 H19) */
+  uint8_t *bns_dead;        /* 1 per op i when [OP_RMSNORM|OP_SWIGLU, OP_HADQ] intermediate f32 buffer is dead after i+1 */
   u32 ink_swa_nsplit, ink_glob_nsplit;
   /* R34: Low-VGPR (<=64) WDDM-guarded sub-span persistent glue dispatcher (bit 90) */
   void *ink_sp_dev;         /* 64 * 16 * 80 B = 80 KiB device task ring */
@@ -2912,6 +2930,44 @@ static void hsaco_parse_kmeta_file(gpu_backend *b, const char *path, int k_first
   free(buf);
 }
 
+static int bonsai_kernels_on(void) {
+  static int on = -1;
+  if (on < 0) on = !(getenv("IE_BONSAI_KERNELS") && getenv("IE_BONSAI_KERNELS")[0] == '0');
+  return on;
+}
+
+static int is_bonsai_kernel(int ki) {
+  return ki >= K_SALUKI_Q20_R4_T1 && ki <= K_SALUKI_SWIGLU_HADQ_1024;
+}
+
+static const char *saluki_sibling_path(const char *hsaco, char *buf, size_t cap) {
+  const char *sl1 = strrchr(hsaco, '/'), *sl2 = strrchr(hsaco, '\\');
+  const char *sl = sl1 && sl2 ? (sl1 > sl2 ? sl1 : sl2) : (sl1 ? sl1 : sl2);
+  if (!sl) return "ie_saluki_kernels.hsaco";
+  const size_t dlen = (size_t)(sl - hsaco) + 1u;
+  if (dlen + sizeof("ie_saluki_kernels.hsaco") >= cap) return NULL;
+  memcpy(buf, hsaco, dlen);
+  strcpy(buf + dlen, "ie_saluki_kernels.hsaco");
+  return buf;
+}
+
+static void at_part_ensure(gpu_backend *b, size_t need_floats, size_t max_floats) {
+  if (need_floats <= b->at_part_floats) return;
+  size_t new_pf = b->at_part_floats ? b->at_part_floats : (4u << 20);
+  while (new_pf < need_floats && new_pf < max_floats) {
+    if (new_pf > max_floats / 2u) { new_pf = max_floats; break; }
+    new_pf *= 2u;
+  }
+  if (new_pf > max_floats) new_pf = max_floats;
+  if (mk.rec) mk_flush();
+  HIP(H.DeviceSynchronize());
+  HIP(H.Free(b->at_part));
+  b->at_part = NULL;
+  b->at_part_floats = 0u;
+  HIP(H.Malloc((void **)&b->at_part, new_pf * 4u));
+  b->at_part_floats = new_pf;
+}
+
 backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
   hip_load();
   HIP(H.Init(0));
@@ -3127,12 +3183,16 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
   }
   hsaco_parse_kmeta_mem(b, (const uint8_t *)img, (size_t)sz, 0, K_SALUKI_LORA_B);
   free(img);
+  char saluki_auto[1024];
   const char *saluki_path = getenv("IE_SALUKI_KERNELS");
+  if (!(saluki_path && *saluki_path) && m->arch == ARCH_QWEN35 && m->had_bs > 0u && bonsai_kernels_on()) {
+    saluki_path = saluki_sibling_path(hsaco, saluki_auto, sizeof(saluki_auto));
+  }
   const char *saluki_mask = getenv("IE_SALUKI_KERNEL_MASK");
   const char *saluki_mask_hi = getenv("IE_SALUKI_KERNEL_MASK_HI");
   const u32 saluki_base_bits = (u32)(K_SALUKI_RQ128_Q2K - K_SALUKI_LORA_B);          /* bits 0..20 */
-  const u32 saluki_ext_bits = (u32)(K_SALUKI_END - K_SALUKI_ATTN_PL);                 /* bits 23..30 (R8), 31..42 (R9), 43..56 (R10), 57..66 (R11) */
-  const u32 saluki_total_bits = saluki_base_bits + 2u + saluki_ext_bits;             /* 67 bits (0..66) */
+  const u32 saluki_ext_bits = (u32)(K_SALUKI_END - K_SALUKI_ATTN_PL);                 /* bits 23..30 (R8), 31..42 (R9), 43..56 (R10), 57..66 (R11), 67..74 (Bonsai) */
+  const u32 saluki_total_bits = saluki_base_bits + 2u + saluki_ext_bits;             /* 75 bits (0..74) */
   const uint64_t saluki_all_lo = saluki_total_bits >= 64u ? ~0ULL : ((1ULL << (saluki_total_bits & 63u)) - 1ULL);
   const uint64_t saluki_all_hi = saluki_total_bits <= 64u ? 0ULL :
                                  (saluki_total_bits >= 128u ? ~0ULL : ((1ULL << ((saluki_total_bits - 64u) & 63u)) - 1ULL));
@@ -3157,9 +3217,17 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     | (1ULL << (saluki_base_bits + 2u + (u32)(K_SALUKI_QKN_ROPE_KV_R11 - K_SALUKI_ATTN_PL)))
     | (1ULL << (saluki_base_bits + 2u + (u32)(K_SALUKI_ATTN_LONG_MP_R11 - K_SALUKI_ATTN_PL)))
     | (1ULL << (saluki_base_bits + 2u + (u32)(K_SALUKI_GDN_WY_WMMA_R11 - K_SALUKI_ATTN_PL)));
-  const uint64_t saluki_r11_win8_hi =                                                /* 0x6 (R11 bits 65, 66 -> combined 0x67e8de841ffffffff) */
+  const uint64_t saluki_r11_win8_hi =                                                /* R11 bits 65, 66 + Bonsai Q2_0/HADQ bits 67..74 */
       (1ULL << ((saluki_base_bits + 2u + (u32)(K_SALUKI_LORA_B_R11 - K_SALUKI_ATTN_PL)) - 64u))
-    | (1ULL << ((saluki_base_bits + 2u + (u32)(K_SALUKI_TOPK_R11 - K_SALUKI_ATTN_PL)) - 64u));
+    | (1ULL << ((saluki_base_bits + 2u + (u32)(K_SALUKI_TOPK_R11 - K_SALUKI_ATTN_PL)) - 64u))
+    | (1ULL << ((saluki_base_bits + 2u + (u32)(K_SALUKI_Q20_R4_T1 - K_SALUKI_ATTN_PL)) - 64u))
+    | (1ULL << ((saluki_base_bits + 2u + (u32)(K_SALUKI_Q20_R4_T4 - K_SALUKI_ATTN_PL)) - 64u))
+    | (1ULL << ((saluki_base_bits + 2u + (u32)(K_SALUKI_Q20_R4_T8 - K_SALUKI_ATTN_PL)) - 64u))
+    | (1ULL << ((saluki_base_bits + 2u + (u32)(K_SALUKI_Q20_R2_T16 - K_SALUKI_ATTN_PL)) - 64u))
+    | (1ULL << ((saluki_base_bits + 2u + (u32)(K_SALUKI_RQ128_Q20 - K_SALUKI_ATTN_PL)) - 64u))
+    | (1ULL << ((saluki_base_bits + 2u + (u32)(K_SALUKI_HADQ_1024 - K_SALUKI_ATTN_PL)) - 64u))
+    | (1ULL << ((saluki_base_bits + 2u + (u32)(K_SALUKI_RMSNORM_HADQ_1024 - K_SALUKI_ATTN_PL)) - 64u))
+    | (1ULL << ((saluki_base_bits + 2u + (u32)(K_SALUKI_SWIGLU_HADQ_1024 - K_SALUKI_ATTN_PL)) - 64u));
   const uint64_t saluki_default_lo = saluki_r11_win8_lo;                             /* 64 adapted kernels (R11-win8) */
   const uint64_t saluki_default_hi = saluki_r11_win8_hi;
   uint64_t mask_lo = saluki_default_lo, mask_hi = saluki_default_hi;
@@ -3204,7 +3272,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
                          : (b_idx < 128u) ? ((mask_hi & (1ULL << ((b_idx - 64u) & 63u))) != 0ULL)
                                           : 0;
         hipFunction_t fn;
-        if (bit_on &&
+        if (bit_on && !(is_bonsai_kernel(i) && !bonsai_kernels_on()) &&
             H.ModuleGetFunction(&fn, b->saluki_mod, kname[i]) == 0) {
           b->k[i] = fn;
           fprintf(stderr, "gpu: enabled %s\n", kname[i]);
@@ -3220,19 +3288,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
   if (!b->k[K_SALUKI_TOPK_R11] && !(saluki_path && *saluki_path) && !(saluki_mask && !mask_lo && !mask_hi) &&
       !(getenv("IE_TOPK_R11") && getenv("IE_TOPK_R11")[0] == '0')) {
     char tk_auto[1024];
-    const char *tk_path = NULL;
-    const char *sl1 = strrchr(hsaco, '/'), *sl2 = strrchr(hsaco, '\\');
-    const char *sl = sl1 && sl2 ? (sl1 > sl2 ? sl1 : sl2) : (sl1 ? sl1 : sl2);
-    if (sl) {
-      const size_t dlen = (size_t)(sl - hsaco) + 1u;
-      if (dlen + sizeof("ie_saluki_kernels.hsaco") < sizeof(tk_auto)) {
-        memcpy(tk_auto, hsaco, dlen);
-        strcpy(tk_auto + dlen, "ie_saluki_kernels.hsaco");
-        tk_path = tk_auto;
-      }
-    } else {
-      tk_path = "ie_saluki_kernels.hsaco";
-    }
+    const char *tk_path = saluki_sibling_path(hsaco, tk_auto, sizeof(tk_auto));
     if (tk_path && !b->saluki_mod && H.ModuleLoad(&b->saluki_mod, tk_path) != 0) b->saluki_mod = NULL;
     if (b->saluki_mod) {
       hipFunction_t fn;
@@ -3240,6 +3296,15 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
         b->k[K_SALUKI_TOPK_R11] = fn;
         fprintf(stderr, "gpu: enabled %s\n", kname[K_SALUKI_TOPK_R11]);
         if (tk_path) hsaco_parse_kmeta_file(b, tk_path, K_SALUKI_TOPK_R11, K_SALUKI_TOPK_R11 + 1);
+      }
+      if (m->had_bs > 0u && bonsai_kernels_on()) {
+        for (int ki = K_SALUKI_Q20_R4_T1; ki <= K_SALUKI_SWIGLU_HADQ_1024; ki++) {
+          if (!b->k[ki] && H.ModuleGetFunction(&fn, b->saluki_mod, kname[ki]) == 0) {
+            b->k[ki] = fn;
+            fprintf(stderr, "gpu: enabled %s\n", kname[ki]);
+          }
+        }
+        if (tk_path) hsaco_parse_kmeta_file(b, tk_path, K_SALUKI_Q20_R4_T1, K_SALUKI_SWIGLU_HADQ_1024 + 1);
       }
     }
   }
@@ -3694,9 +3759,10 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
               mk.np[MKSET_DECODE], mk.mtp >= 0 && mk.mtp <= 3 ? mkm[mk.mtp] : "?", mk.np[MKSET_MTP]);
   }
 
+  dxgi_reserve_vram();
   HIP(H.Malloc((void **)&b->arena, g->arena));
   HIP(H.Memset(b->arena, 0, g->arena));
-  if (m->arch == ARCH_INKLING2) {
+  if (m->arch == ARCH_INKLING2 || m->arch == ARCH_QWEN35) {
     vis_borrow_base = b->arena;
     vis_borrow_size = g->arena;
     vis_borrow_used = 0;
@@ -3914,8 +3980,11 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     size_t pf = po > pl ? po : pl;
     if (pi > pf) pf = pi;
     if (pf) {
-      HIP(H.Malloc((void **)&b->at_part, pf * 4u));
-      b->at_part_floats = pf;
+      size_t init_pf = (!is_ink && pf > (4u << 20)) ? (4u << 20) : pf;
+      if (init_pf < po) init_pf = po;
+      HIP(H.Malloc((void **)&b->at_part, init_pf * 4u));
+      b->at_part_floats = init_pf;
+      b->at_part_max = pf;
     }
   }
   /* IE_GDN_RECORDS=0: a state slot per verify token (ie_gdn1 writes them all). Default: one slot, and a
@@ -4199,6 +4268,11 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->d[i].bias = upload(b, L->ssm_a.f, L->ssm_a.n * 4);
       b->d[i].nw = upload(b, L->ssm_norm.f, L->ssm_norm.n * 4);
     }
+  }
+  if (m->out_draft.d1 && m->out_draft.d1 == m->out.d1 && m->dv_map && m->out_draft.rows && m->out_draft.rows < m->vocab) {
+    if (!b->k[K_SALUKI_Q20_R4_T1] || !b->k[K_SALUKI_Q20_R4_T4] || !b->k[K_SALUKI_Q20_R4_T8])
+      ie_die("zero-copy Q2_0 out_draft requires ie_saluki_kernels.hsaco (or set IE_DRAFT_COPY=1)");
+    b->dv_map_dev = (u32 *)upload(b, m->dv_map, (size_t)m->out_draft.rows * 4u);
   }
   g_weights_loaded = 1;
   /* R76 H39 (IE_INK_SLAB_COLOR=1, opt-in OFF): pack resident blk.6..17 weights contiguously into sdev_hot (0 net VRAM). */
@@ -4681,6 +4755,35 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       if (pf != 0u) {
         b->ink_sp_poisoned = 1;
         fprintf(stderr, "gpu: H17/H16 startup co-residency probe FAILED (flag=%u) -> latching off\n", pf);
+      }
+    }
+  }
+  if (g->n_ops > 0u) {
+    b->bns_dead = calloc(g->n_ops, 1u);
+    if (b->bns_dead) {
+      const int keep_ids[] = {g->logits, g->argmax, g->h_out, g->mtp_h, g->mtp_g, g->mtp_logits, g->mtp_argmax,
+                              g->df_feat, g->df_logits, g->df_sel, g->df_cap, g->ds_feat, g->mtp_r, g->mtp_a, g->mtp_y};
+      for (uint32_t i = 0u; i + 1u < g->n_ops; i++) {
+        const op *p = &g->ops[i], *nx = &g->ops[i + 1u];
+        if (nx->kind != OP_HADQ) continue;
+        if (p->kind != OP_RMSNORM && p->kind != OP_SWIGLU) continue;
+        if (p->qo >= 0 || p->nv != NULL) continue;
+        const int bid = p->kind == OP_SWIGLU ? p->a : p->b;
+        if (bid <= 0 || bid == g->x) continue;
+        int kept = 0;
+        for (unsigned k = 0u; k < sizeof keep_ids / sizeof keep_ids[0]; k++)
+          if (bid == keep_ids[k]) { kept = 1; break; }
+        if (kept) continue;
+        int used = 0;
+        for (uint32_t j = i + 2u; j < g->n_ops; j++) {
+          const op *q = &g->ops[j];
+          if (q->a == bid || q->b == bid || q->c == bid || q->res == bid || q->gt == bid ||
+              q->qo == bid || q->nout == bid || q->nq == bid) {
+            used = 1;
+            break;
+          }
+        }
+        if (!used) b->bns_dead[i] = 1u;
       }
     }
   }
@@ -5408,8 +5511,8 @@ static u32 raw_t16_multi(gpu_backend *b, u32 i, u32 i1, u32 T) {
 #ifndef IE_RQ32_T
 #define IE_RQ32_T 64u
 #endif
-static int raw_gemm_ok(u32 T, u32 nb, u32 type) {
-  if (type == IE_RQ_Q2_0) return 0; /* no Q2_0 GEMM: its prompt chunks take the _tr loop */
+static int raw_gemm_ok(const gpu_backend *b, u32 T, u32 nb, u32 type) {
+  if (type == IE_RQ_Q2_0 && (!b || !b->k[K_SALUKI_RQ128_Q20])) return 0;
   static int on = -1, gmin = -1, rmin = -1;
   if (on < 0) on = !(getenv("IE_RAW_GEMM") && getenv("IE_RAW_GEMM")[0] == '0');
   if (gmin < 0) gmin = getenv("IE_GEMM_MIN") ? atoi(getenv("IE_GEMM_MIN")) : 17;
@@ -5452,7 +5555,7 @@ static u32 raw_swiglu_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
     else if (es && es[0] == '1') psw_max = 65536;
     else psw_max = 0;
   }
-  const int is_pf = T > 1u && raw_gemm_ok(T, nb, f->w->sub);
+  const int is_pf = T > 1u && raw_gemm_ok(b, T, nb, f->w->sub);
   if (is_pf && (!b->has_rq_swiglu || psw_max <= 0 || (int)T > psw_max)) return 0;
   const int is_t16 = !is_pf && rqt16_min() > 0 && T >= (u32)rqt16_min() && T <= 16u && b->has_rqt16_swiglu;
   const int is_tr16 = !is_pf && !is_t16 && T >= 10u && T <= 16u && b->has_swiglu_tr16 && tr16_on() && !mk.rec;
@@ -5480,7 +5583,7 @@ static u32 raw_swiglu_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
     ffn = sw->n;
     if (!ffn || ffn % 32u != 0u || f->w->rows != ffn || u->w->rows != ffn || u->w->nb != nb) return 0;
     if (b->d[i + 1u].nw || b->d[i + 1u].bias || u->res >= 0 || !raw_swiglu_type(u->w->sub)) return 0;
-    if ((T > 1u && raw_gemm_ok(T, nb, u->w->sub)) != is_pf) return 0;
+    if ((T > 1u && raw_gemm_ok(b, T, nb, u->w->sub)) != is_pf) return 0;
     if (u->a != f->a || u->aoff != f->aoff || u->b != f->b || u->boff != ffn * 4u) return 0;
     if (sw->a != f->b || sw->aoff != 0u || sw->b != f->b || sw->boff != ffn * 4u || sw->qo < 0 || sw->clamp != 0.0f) return 0;
     type0 = f->w->sub;
@@ -5901,7 +6004,8 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         u32 hbs = o->hbs, hnk = o->hnk, hrep = o->hrep, hhd = o->hhd, xs = g->bufs[o->a].stride, qs = g->bufs[o->b].stride;
         float sc = o->escale;
         void *args[] = {&A, &w0, &B, &n, &hbs, &sc, &hnk, &hrep, &hhd, &xs, &qs};
-        launch_t(b, K_HADQ, n / hbs, T, args);
+        const int kh = (hbs == 1024u && b->k[K_SALUKI_HADQ_1024] && !mk.rec) ? K_SALUKI_HADQ_1024 : K_HADQ;
+        launch_t(b, kh, n / hbs, T, args);
         break;
       }
       case OP_GEMV_Q4: {
@@ -6423,27 +6527,56 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         if (T > 1u && NW) ie_die("MAT_RAWQ GEMV of several tokens: no fused norm");
         void *args[] = {&w1, &A, &B, &rows, &nb, &type, &bias, &R, &NW, &NY, &NQ, &eps, &b->gm_count, &xs, &ys, &rs};
         if (type == IE_RQ_Q2_0) {
-          /* Q2_0 has two kernels: one token, and up to tr_tmax() tokens per weight read, looped over a verify run or
-           * prompt chunk. None of the paths below (GEMM, t16, _tr4/_tr8/_tr16, Saluki kernels) take this type. */
           if (!b->has_q20)
             ie_die("Q2_0 weights need ie_gemv_raw_q2_0 and ie_gemv_raw_q2_0_tr, which this ie_kernels.hsaco lacks: rebuild the kernels");
-          if (T == 1u) {
-            launch(b, K_GEMV_RAW_Q2_0, gemv_groups(rows), args);
+          void *rmap = (o->w == &m->out_draft && b->dv_map_dev) ? (void *)b->dv_map_dev : NULL;
+          if (!rmap && T > 1u && raw_gemm_ok(b, T, nb, type) && !mk.rec) {
+            const buf *ba = &g->bufs[o->a], *bb = &g->bufs[o->b];
+            if (!ba->stride || !bb->stride || T > g->T) ie_die("MAT_RAWQ GEMM: %u tokens, strides %u / %u, graph T %u", T, ba->stride, bb->stride, g->T);
+            if ((size_t)o->aoff + 40u * nb > xs || xs % 16u || o->aoff % 16u || (size_t)T * xs > ba->size) ie_die("MAT_RAWQ GEMM: activation offset %u + %u blocks of 40 bytes in a stride of %u, %u tokens (buffer %u)", o->aoff, nb, xs, T, ba->size);
+            if ((size_t)o->boff + 4u * rows > ys || ys % 4u || o->boff % 4u || (size_t)T * ys > bb->size) ie_die("MAT_RAWQ GEMM: output offset %u + %u rows in a stride of %u, %u tokens (buffer %u)", o->boff, rows, ys, T, bb->size);
+            if (o->res >= 0 && (rs < 4u * rows || rs % 4u || (size_t)T * rs > g->bufs[o->res].size)) ie_die("MAT_RAWQ GEMM: residual stride %u for %u rows, %u tokens", rs, rows, T);
+            const u32 nrt = (rows + 127u) / 128u, ntt128 = (T + 127u) / 128u;
+            if (!rows || (uint64_t)nrt * ntt128 > 0x7fffffffull) ie_die("MAT_RAWQ GEMM: grid of %u x %u workgroups", nrt, ntt128);
+            const u32 g128 = nrt * ntt128;
+            void *ga[] = {&w1, &A, &B, &rows, &nb, &T, &bias, &R, &xs, &ys, &rs};
+            launch(b, K_SALUKI_RQ128_Q20, g128 >= 253u && g128 <= 256u ? 257u : g128, ga);
             break;
           }
-          const u32 tmax = tr_tmax();
+          const u32 tmax = (!mk.rec && b->k[K_SALUKI_Q20_R2_T16] && T >= 9u) ? 16u : tr_tmax();
           for (u32 t0 = 0; t0 < T;) {
             u32 TT = T - t0 < tmax ? T - t0 : tmax;
             void *At = (void *)((uint8_t *)A + (size_t)t0 * xs);
             void *Bt = (void *)((uint8_t *)B + (size_t)t0 * ys);
             void *Rt = R ? (void *)((uint8_t *)R + (size_t)t0 * rs) : NULL;
-            void *ta[] = {&w1, &At, &Bt, &rows, &nb, &TT, &bias, &Rt, &NW, &NY, &NQ, &eps, &b->gm_count, &xs, &ys, &rs};
-            launch(b, K_GEMV_RAW_Q2_0_TR, gemv_groups(rows), ta);
+            if (TT == 1u) {
+              if (!NW && b->k[K_SALUKI_Q20_R4_T1] && !mk.rec) {
+                void *t1a[] = {&w1, &At, &Bt, &rows, &nb, &type, &bias, &Rt, &NW, &NY, &NQ, &eps, &b->gm_count, &xs, &ys, &rs, &rmap};
+                launch(b, K_SALUKI_Q20_R4_T1, (rows + 31u) / 32u, t1a);
+              } else {
+                if (rmap) ie_die("zero-copy out_draft requires ie_saluki_q20_r4_t1");
+                void *t1g[] = {&w1, &At, &Bt, &rows, &nb, &type, &bias, &Rt, &NW, &NY, &NQ, &eps, &b->gm_count, &xs, &ys, &rs};
+                launch(b, K_GEMV_RAW_Q2_0, gemv_groups(rows), t1g);
+              }
+            } else if (TT <= 4u && b->k[K_SALUKI_Q20_R4_T4] && !mk.rec) {
+              void *ta[] = {&w1, &At, &Bt, &rows, &nb, &TT, &bias, &Rt, &NW, &NY, &NQ, &eps, &b->gm_count, &xs, &ys, &rs, &rmap};
+              launch(b, K_SALUKI_Q20_R4_T4, (rows + 31u) / 32u, ta);
+            } else if (TT <= 8u && b->k[K_SALUKI_Q20_R4_T8] && !mk.rec) {
+              void *ta[] = {&w1, &At, &Bt, &rows, &nb, &TT, &bias, &Rt, &NW, &NY, &NQ, &eps, &b->gm_count, &xs, &ys, &rs, &rmap};
+              launch(b, K_SALUKI_Q20_R4_T8, (rows + 31u) / 32u, ta);
+            } else if (TT <= 16u && b->k[K_SALUKI_Q20_R2_T16] && !mk.rec) {
+              void *ta[] = {&w1, &At, &Bt, &rows, &nb, &TT, &bias, &Rt, &NW, &NY, &NQ, &eps, &b->gm_count, &xs, &ys, &rs, &rmap};
+              launch(b, K_SALUKI_Q20_R2_T16, (rows + 15u) / 16u, ta);
+            } else {
+              if (rmap) ie_die("zero-copy out_draft requires ie_saluki_q20_r4_t*");
+              void *tg[] = {&w1, &At, &Bt, &rows, &nb, &TT, &bias, &Rt, &NW, &NY, &NQ, &eps, &b->gm_count, &xs, &ys, &rs};
+              launch(b, K_GEMV_RAW_Q2_0_TR, gemv_groups(rows), tg);
+            }
             t0 += TT;
           }
           break;
         }
-        if (T > 1u && raw_gemm_ok(T, nb, type)) {
+        if (T > 1u && raw_gemm_ok(b, T, nb, type)) {
           /* prompt chunk: ie_gemm_rq_<type> / ie_gemm_rq32_<type>, a weight tile decoded once and multiplied with
            * IE_RQ_T (64) or IE_RQ32_T (32) tokens by the matrix cores (kernels/ie_gemm_raw.inc). */
           const buf *ba = &g->bufs[o->a], *bb = &g->bufs[o->b];
@@ -7372,7 +7505,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           const u32 grp = nhd / nkv;
           u32 qst = g->bufs[o->a].stride, ost = g->bufs[o->b].stride, oqst = o->qo >= 0 ? g->bufs[o->qo].stride : 0u;
           u32 gst = o->gt >= 0 ? g->bufs[o->gt].stride : 0u;
-          const size_t area = (size_t)b->at_lstride * b->at_ltmax; /* floats of the part area (T > 1) */
+          const size_t area = b->at_part_max ? b->at_part_max : ((size_t)b->at_lstride * b->at_ltmax); /* floats of the part area (T > 1) */
           static int mwin = -1;
           if (mwin < 0) mwin = getenv("IE_MTP_DRAFT_WIN") ? atoi(getenv("IE_MTP_DRAFT_WIN")) : 2048;
           for (u32 s = j0, Tl = 0; s < T; s += Tl) {
@@ -7409,6 +7542,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             if (!Tl || !kspan || p0 + kspan > g->n_ctx || (use_atp && ((size_t)nhd * (smx + (smx + IE_ATL_G - 1u) / IE_ATL_G) * IE_ATL_PSZ > pst ||
                                                                        (size_t)pst * Tl > area)))
               ie_die("ie_attn_long: positions %u .. %u, %u tokens: beyond the context (%u) or the part area", p0, p0 + kspan - 1u, Tl, g->n_ctx);
+            if (use_atp) at_part_ensure(b, (size_t)pst * Tl, area);
             void *GL = ogt ? (T == 1u ? GT : b->arena + g->bufs[o->gt].off + o->gtoff) : NULL;
             if (GL) GL = (char *)GL + (size_t)s * gst;
             void *QL = (char *)A + (size_t)s * qst, *OL = (skip_att_b && hd == 256u) ? NULL : (char *)B + (size_t)s * ost, *OQ = Q ? (char *)Q + (size_t)s * oqst : NULL;
@@ -11283,6 +11417,52 @@ static u32 ink_r2_fuse(gpu_backend *b, u32 i, u32 i1, const u32 *toks, u32 T, u3
   return 0u;
 }
 
+/* Fused [OP_RMSNORM, OP_HADQ(1024)] and [OP_SWIGLU, OP_HADQ(1024)] for Hadamard models (Ternary Bonsai). */
+static u32 bonsai_hadq_fuse(gpu_backend *b, uint32_t i, uint32_t i1, u32 T) {
+  static int on = -1;
+  if (on < 0) on = !(getenv("IE_BONSAI_FUSE") && getenv("IE_BONSAI_FUSE")[0] == '0');
+  if (!on || i + 1u >= i1) return 0u;
+  const graph *g = b->g;
+  if (b->hs_on && g->ops[i].layer != g->ops[i + 1u].layer) return 0u;
+  const op *o0 = &g->ops[i], *o1 = &g->ops[i + 1u];
+  if (o1->kind != OP_HADQ || o1->hbs != 1024u || o1->hnk != 0u || o1->aoff != 0u || o1->boff != 0u) return 0u;
+  if (o0->qo >= 0 || o0->nv != NULL || o0->n != o1->n || (o0->n & 1023u) != 0u || o0->n == 0u) return 0u;
+  const size_t a0_off = g->bufs[o0->a].off, a0_end = a0_off + g->bufs[o0->a].size;
+  const size_t b1_off = g->bufs[o1->b].off, b1_end = b1_off + g->bufs[o1->b].size;
+  if (a0_off < b1_end && b1_off < a0_end) return 0u;
+  void *hs = b->d[i + 1u].w0;
+  void *Qout = b->arena + b1_off;
+  u32 n = o0->n, qs = g->bufs[o1->b].stride;
+  float hsc = o1->escale;
+  const int dead_f32 = (b->bns_dead && b->bns_dead[i] && deadb_on()) ? 1 : 0;
+  if (o0->kind == OP_RMSNORM && b->k[K_SALUKI_RMSNORM_HADQ_1024] &&
+      o0->b == o1->a && o0->aoff == 0u && o0->boff == 0u && n <= 8192u) {
+    void *Xin = b->arena + a0_off;
+    void *nw = b->d[i].w0;
+    void *Yout = dead_f32 ? NULL : (b->arena + g->bufs[o0->b].off);
+    if (Yout && o0->a == o0->b) return 0u;
+    u32 xs = g->bufs[o0->a].stride, ys = g->bufs[o0->b].stride;
+    float eps = b->m->eps;
+    void *args[] = {&Xin, &nw, &Yout, &hs, &Qout, &n, &eps, &hsc, &xs, &ys, &qs};
+    tr_span(g, i, 2u);
+    launch_t(b, K_SALUKI_RMSNORM_HADQ_1024, n / 1024u, T, args);
+    return 2u;
+  }
+  if (o0->kind == OP_SWIGLU && b->k[K_SALUKI_SWIGLU_HADQ_1024] &&
+      o0->a == o0->b && o0->a == o1->a && o0->aoff == 0u && o0->boff > 0u) {
+    void *Gate = b->arena + a0_off;
+    void *Up = b->arena + a0_off + o0->boff;
+    void *Gout = dead_f32 ? NULL : Gate;
+    u32 gs = g->bufs[o0->a].stride;
+    float cl = o0->clamp;
+    void *args[] = {&Gate, &Up, &Gout, &hs, &Qout, &n, &hsc, &cl, &gs, &qs};
+    tr_span(g, i, 2u);
+    launch_t(b, K_SALUKI_SWIGLU_HADQ_1024, n / 1024u, T, args);
+    return 2u;
+  }
+  return 0u;
+}
+
 /* Run the ops [i0, i1) for T tokens toks at positions pos .. pos + T - 1. */
 static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u32 T, u32 pos, u32 wfrom) {
   const u32 slot = b->slot;
@@ -11391,6 +11571,19 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
     /* Inkling-2 R2 consecutive-op fusions (g09, g10, g11, g12, g13, g14) */
     if (b->m->arch == ARCH_INKLING2 && !nobatch && !gdump_on() && !(chunk && i >= g->i_head && i < g->n_main)) {
       const u32 nf = ink_r2_fuse(b, i, i1, toks, T, pos, slot, wfrom);
+      if (nf) {
+        if (b->prof)
+          for (u32 j = i; j < i + nf; j++)
+            if (j < g->n_main || b->prof == 3) HIP(H.EventRecord(b->pev[j], NULL));
+        i += nf - 1u;
+        continue;
+      }
+    }
+    /* Ternary Bonsai consecutive-op Hadamard fusions ([OP_RMSNORM, OP_HADQ] and [OP_SWIGLU, OP_HADQ]) */
+    if (b->m->had_bs == 1024u && (k == OP_RMSNORM || k == OP_SWIGLU) && !nobatch && !mk.rec && !gdump_on() &&
+        !(chunk && i + 1u >= g->i_head && i < g->n_main) &&
+        !(T > 1u && !mtr->on && g->mtp_logits >= 0 && i + 1u >= g->i_mtp_head && i < g->n_mtp)) {
+      const u32 nf = bonsai_hadq_fuse(b, i, i1, T);
       if (nf) {
         if (b->prof)
           for (u32 j = i; j < i + nf; j++)
@@ -15027,6 +15220,7 @@ static void gpu_close(backend *bk) {
     b->ink_q8p_nalloc = 0u;
   }
   free(b->ink_q8p_op), b->ink_q8p_op = NULL;
+  free(b->bns_dead), b->bns_dead = NULL;
   for (u32 k = 0u; k < 64u; k++)
     if (b->kv_h2d_ev[k]) H.EventDestroy(b->kv_h2d_ev[k]), b->kv_h2d_ev[k] = NULL;
   if (b->dc_stage_dev) H.Free(b->dc_stage_dev), b->dc_stage_dev = NULL, b->dc_stage_bytes = 0u;

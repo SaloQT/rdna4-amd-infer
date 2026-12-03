@@ -3372,4 +3372,5 @@ KERNEL ie_saluki_attn_long_mp_tr_nospill(const G float *q, const G kvt *kc, cons
 #include "ie_saluki_r11_g08.inc"
 #include "ie_saluki_r11_g09.inc"
 #include "ie_saluki_r11_g10.inc"
+#include "ie_saluki_q20_bonsai.inc"
 
