@@ -186,6 +186,21 @@ int main(void) {
     commit_range(&sp, 100, 40), commit_range(&sp, 900, 3), commit_range(&sp, 100, 30);
     CHECK(pick(&sp, 130, NULL) == 130 && sp.dry_hits == 0, "pause open id 0 works via plus-one encoding");
   }
+  { /* full-vocabulary sampling (top_k 0, top_p 1): the same repeat is penalized */
+    enum { V = 600 };
+    sampler sp;
+    memset(&sp, 0, sizeof sp);
+    sp.temp = 1e-4f, sp.top_p = 1.0f, sp.top_k = 0, sp.rng = 12345;
+    sp.pr = malloc((size_t)V * 4), sp.idx = malloc((size_t)V * 4);
+    sp.dry_mult = 0.8f, sp.dry_base = 1.75f, sp.dry_allowed = 24, sp.dry_reset = 999;
+    dry_begin(&sp);
+    commit_range(&sp, 100, 40), commit_range(&sp, 900, 3), commit_range(&sp, 100, 30);
+    float lg[V];
+    for (int i = 0; i < V; i++) lg[i] = -20.0f;
+    lg[130] = 5.0f, lg[501] = 4.0f;
+    CHECK(sample(&sp, lg, V) == 501 && sp.dry_hits == 1, "full vocabulary: repeat penalized");
+    free(sp.pr), free(sp.idx), free(sp.dry_h), free(sp.dry_bits), free(sp.dry_head), free(sp.dry_prev);
+  }
   printf(fails ? "dry_test: %d FAILED\n" : "dry_test: all passed\n", fails);
   return fails != 0;
 }
