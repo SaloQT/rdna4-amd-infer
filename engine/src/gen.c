@@ -1425,10 +1425,10 @@ static void mtp_draft_tree(backend *b, const model *m, const graph *g, const sam
    *    Keeping ci[0] deterministic on the primary trunk prevents random draws from truncating the trunk, while
    *    spec_rej_step's without-replacement conditional verification preserves the exact target distribution and
    *    accepts any drafted child at a node with full sum_r p_target(child_r) probability. */
+  const float p0_min = m->had_bs > 0u ? 0.28f : (P >= 16384u ? 0.32f : 0.58f);
+  const uint32_t d_cap = (P >= 16384u || m->had_bs > 0u) ? 5u : 4u;
   uint32_t max_d = max_d_env > 0 ? (uint32_t)max_d_env
-                                 : (samp ? ((P >= 16384u || m->had_bs > 0u)
-                                                ? (ep0_arr[0] >= 0.28f ? D : (D > 5u ? 5u : D))
-                                                : (ep0_arr[0] >= 0.58f ? D : (D > 4u ? 4u : D)))
+                                 : (samp ? (ep0_arr[0] >= p0_min ? D : (D > d_cap ? d_cap : D))
                                          : (D >= 5u ? D + 1u : D));
   if (max_d + 1u > mtp_cap) max_d = mtp_cap - 1u;
   const uint32_t lk_cap = (mp_q8 && (P >= 32768u || nl < 11u) && max_tn > 8u) ? 8u : max_tn;

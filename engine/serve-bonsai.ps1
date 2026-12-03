@@ -18,7 +18,7 @@ param(
   [double]$DryMultiplier = 0,
   [AllowEmptyString()][string]$Mmproj = '',
   [switch]$NoVision,
-  [string]$Name = 'bonsai-256k',
+  [string]$Name = 'bonsai',
   [string]$Model,
   [string]$DiskCache,
   [switch]$DryRun
