@@ -103,6 +103,21 @@ int main(void) {
     commit_range(&sp, 100, 30);
     CHECK(pick(&sp, 130, NULL) == 130, "new request: the earlier output is forgotten");
   }
+  { /* full-vocabulary nucleus sampling: the penalty applies before the weights */
+    enum { V = 300 };
+    sampler sp;
+    memset(&sp, 0, sizeof sp);
+    sp.temp = 1e-4f, sp.top_p = 0.5f, sp.top_k = 0, sp.rng = 4;
+    sp.pr = malloc((size_t)V * 4), sp.idx = malloc((size_t)V * 4);
+    sp.dry_mult = 0.8f, sp.dry_base = 1.75f, sp.dry_allowed = 24, sp.dry_reset = 999;
+    dry_begin(&sp);
+    commit_range(&sp, 100, 40), commit_range(&sp, 900, 3), commit_range(&sp, 100, 24);
+    float lg[V];
+    for (int i = 0; i < V; i++) lg[i] = -20.0f;
+    lg[124] = 5.0f, lg[201] = 4.5f;
+    CHECK(sample(&sp, lg, V) == 201 && sp.dry_hits == 1, "full-vocabulary top-p: repeat penalized");
+    free(sp.pr), free(sp.idx), free(sp.dry_h), free(sp.dry_bits), free(sp.dry_head), free(sp.dry_prev);
+  }
   { /* invalid / NaN / OOB candidates never segfault or return OOB ids */
     sampler sp = mk(0.8f);
     sp.temp = 0.6f, sp.top_p = 0.95f, sp.vocab = 1000;

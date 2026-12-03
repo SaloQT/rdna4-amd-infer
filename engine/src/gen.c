@@ -341,9 +341,16 @@ uint32_t sample(sampler *sp, const float *lg, uint32_t V) {
     return sample_cands(sp, sp->pr, sp->idx, n);
   }
   if (!n) return 0;
+  const int dry = sp->dry_mult > 0.0f && sp->dry_allowed && sp->dry_bits;
+  if (dry) {
+    for (uint32_t i = 0; i < n; i++) sp->pr[i] = lg[sp->idx[i]];
+    dry_apply(sp, sp->pr, sp->idx, n);
+  }
   float mx = -INFINITY;
-  for (uint32_t i = 0; i < n; i++)
-    if (isfinite(lg[sp->idx[i]]) && lg[sp->idx[i]] > mx) mx = lg[sp->idx[i]];
+  for (uint32_t i = 0; i < n; i++) {
+    const float x = dry ? sp->pr[i] : lg[sp->idx[i]];
+    if (isfinite(x) && x > mx) mx = x;
+  }
   if (!isfinite(mx)) {
     static unsigned warn_s;
     if (warn_s < 8u) {
@@ -354,7 +361,7 @@ uint32_t sample(sampler *sp, const float *lg, uint32_t V) {
   }
   double z = 0;
   for (uint32_t i = 0; i < n; i++) {
-    const float x = lg[sp->idx[i]];
+    const float x = dry ? sp->pr[i] : lg[sp->idx[i]];
     const float w = isfinite(x) ? expf((x - mx) / sp->temp) : 0.0f;
     sp->pr[i] = isfinite(w) ? w : 0.0f;
     z += sp->pr[i];
