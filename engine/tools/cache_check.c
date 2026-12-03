@@ -131,8 +131,12 @@ int main(int argc, char **argv) {
   const int same7 = o7.n == o8.n && !memcmp(o7.v, o8.v, o7.n * 4);
   printf("changed tail: %u tokens in common (want %u), continued from checkpoint %d at %u (want 2 at %u), answers 7 and 8 %s\n",
          common6, ns, hit7, cached7, nlp + 1, same7 ? "same" : "DIFFERENT");
-  const int ok = hit2 == 1 && hit3 == 0 && (gpu || (same2 && same3)) && common6 == ns && hit7 == 2 && cached7 == nlp + 1 &&
-                 (gpu || same7);
+  p.cache = 0, p.emit = NULL, p.ctx = NULL, p.max_new = 4;
+  gen_run(&c, pr, n, &p, &st);
+  const int null_emit = st.n_out == 4;
+  printf("NULL emit callback: %s\n", null_emit ? "pass" : "FAIL");
+  const int ok = null_emit && hit2 == 1 && hit3 == 0 && (gpu || (same2 && same3)) && common6 == ns && hit7 == 2 &&
+                 cached7 == nlp + 1 && (gpu || same7);
   printf("cache_check: %s\n", ok ? "pass" : "FAIL");
   gen_free(&c);
   b->close(b);

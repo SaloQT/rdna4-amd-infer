@@ -5964,7 +5964,7 @@ void gen_run(gen_ctx *c, const uint32_t *prompt, uint32_t n_prompt, const gen_pa
       tok = next;
       commit_output_token(sp, tok);
       if (ov) ov[st->n_out] = tok;
-      if (p->emit(p->ctx, &tok, 1)) { st->n_out++; break; }
+      if (p->emit && p->emit(p->ctx, &tok, 1)) { st->n_out++; break; }
     }
   }
   st->gen_ms = now_ms() - t1;
