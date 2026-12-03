@@ -2079,18 +2079,22 @@ static void vis_cache_insert(vision_ctx *vc, uint64_t h, size_t len, const visio
 }
 
 /* Thread-safe off-engine-thread image decode + bicubic resize/normalize (called from handle_chat).
- * On cache hit, sets *out_chw = NULL and returns 1 without decoding. */
+ * On cache hit, sets *out_chw = NULL; the ViT encode is skipped later on the engine thread. */
 int vision_prepare_url(vision_ctx *vc, const char *url, size_t len, float **out_chw, uint32_t *ow, uint32_t *oh,
                        uint64_t *out_hash, char *err, size_t errn) {
-  const uint64_t h = fnv1a64(url, len);
-  *out_hash = h;
+  *out_hash = 0;
   *out_chw = NULL;
   *ow = 0;
   *oh = 0;
-  if (vis_cache_lookup(vc, h, len, NULL)) return 1;
   size_t raw_n = 0;
   uint8_t *raw = url_to_bytes(url, len, &raw_n, err, errn);
   if (!raw) return 0;
+  const uint64_t h = fnv1a64(raw, raw_n);
+  *out_hash = h;
+  if (vis_cache_lookup(vc, h, len, NULL)) {
+    free(raw);
+    return 1;
+  }
   uint32_t iw = 0, ih = 0;
   uint8_t *rgb = decode_image_rgb(vc, raw, raw_n, &iw, &ih, err, errn);
   free(raw);
@@ -2144,11 +2148,14 @@ int vision_encode_prepared(vision_ctx *vc, const char *url, size_t len, uint64_t
 }
 
 int vision_encode_url(vision_ctx *vc, const char *url, size_t len, vision_emb *out, char *err, size_t errn) {
-  const uint64_t h = fnv1a64(url, len);
-  if (vis_cache_lookup(vc, h, len, out)) return 1;
   size_t raw_n = 0;
   uint8_t *raw = url_to_bytes(url, len, &raw_n, err, errn);
   if (!raw) return 0;
+  const uint64_t h = fnv1a64(raw, raw_n);
+  if (vis_cache_lookup(vc, h, len, out)) {
+    free(raw);
+    return 1;
+  }
   uint32_t iw = 0, ih = 0;
   uint8_t *rgb = decode_image_rgb(vc, raw, raw_n, &iw, &ih, err, errn);
   free(raw);
