@@ -4,6 +4,10 @@
 
 #include <math.h>
 #include <string.h>
+#ifndef _WIN32
+#include <pthread.h>
+#include <sys/mman.h>
+#endif
 
 #include "../core/ie_core.h"
 #include "../core/ie_ext.h"
@@ -271,30 +275,79 @@ static void dequant_raw(uint32_t type, const uint8_t *p, const char *name, uint6
 }
 static void dequant(const gguf_tensor *t, uint64_t first, uint64_t n, float *out) { dequant_raw(t->type, t->data, t->name, first, n, out); }
 
+#ifndef _WIN32
+/* The PLE table is read where it lies in the mmapped file, at random rows, and a page fault there reads around it
+ * (read_ahead_kb, 4 MiB on btrfs): the first prompt after a start pulled most of the table in through thousands of
+ * such reads (2.9 s for the first 512 tokens) and a decode step waited ~11 ms for its 16 rows. A background thread
+ * reads the whole table into the page cache in file order while the weights load instead. IE_PLE_WARM=0: off. */
+static struct {
+  const uint8_t *p;
+  size_t n;
+} ple_warm;
+static void *ple_warm_main(void *arg) {
+  (void)arg;
+  const uintptr_t pg = 4096u, step = (uintptr_t)256 << 20, end = (uintptr_t)ple_warm.p + ple_warm.n;
+  for (uintptr_t a = (uintptr_t)ple_warm.p & ~(pg - 1u); a < end; a += step)
+    madvise((void *)a, (end - a < step ? end - a : step), MADV_WILLNEED);
+  return NULL;
+}
+static void ple_warm_start(const uint8_t *p, size_t n) {
+  const char *e = getenv("IE_PLE_WARM");
+  if ((e && !atoi(e)) || ple_warm.p) return;
+  ple_warm.p = p, ple_warm.n = n;
+  pthread_t th;
+  pthread_attr_t at;
+  pthread_attr_init(&at);
+  pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+  if (pthread_create(&th, &at, ple_warm_main, NULL)) ple_warm.p = NULL;
+  pthread_attr_destroy(&at);
+}
+#else
+static void ple_warm_start(const uint8_t *p, size_t n) { (void)p, (void)n; }
+#endif
+
+/* the table rows of position p's PLE heads (ple_n_heads of them): head h of n-gram n hashes the last n tokens */
+static void ple_rows(const model *m, const uint32_t *toks, uint32_t p, uint64_t *rows) {
+  const uint32_t ngram = m->ple_ngram, hpn = m->ple_hpn, eos = m->ple_eos;
+  uint32_t ctx[8];
+  ctx[0] = toks[p];
+  int cut = 0;
+  for (uint32_t s = 1; s < ngram; s++) {
+    if (!cut && p >= s && toks[p - s] != eos) ctx[s] = toks[p - s];
+    else { cut = 1; ctx[s] = eos; }
+  }
+  for (uint32_t n = 2; n <= ngram; n++) {
+    const uint32_t base = (n - 2u) * hpn;
+    uint64_t mixed = (uint64_t)ctx[0] * m->ple_mult[0];
+    for (uint32_t j = 1; j < n; j++) mixed ^= (uint64_t)ctx[j] * m->ple_mult[j];
+    for (uint32_t g = 0; g < hpn; g++) rows[base + g] = (mixed % m->ple_head_vocab[base + g]) + m->ple_head_off[base + g];
+  }
+}
+
 void model_ple_gather(const model *m, const uint32_t *toks, uint32_t pos, uint32_t T, float *out, uint32_t out_stride_f) {
   if (!m->n_ple || !m->ple_data) return;
-  const uint32_t ngram = m->ple_ngram, hpn = m->ple_hpn, hd = m->ple_hd, eos = m->ple_eos;
-  const uint32_t rb = m->ple_row_bytes;
-  for (uint32_t t = 0; t < T; t++) {
-    const uint32_t p = pos + t;
-    uint32_t ctx[8];
-    ctx[0] = toks[p];
-    int cut = 0;
-    for (uint32_t s = 1; s < ngram; s++) {
-      if (!cut && p >= s && toks[p - s] != eos) ctx[s] = toks[p - s];
-      else { cut = 1; ctx[s] = eos; }
-    }
-    float *dst = out + (size_t)t * out_stride_f;
-    for (uint32_t n = 2; n <= ngram; n++) {
-      const uint32_t base = (n - 2u) * hpn;
-      uint64_t mixed = (uint64_t)ctx[0] * m->ple_mult[0];
-      for (uint32_t j = 1; j < n; j++) mixed ^= (uint64_t)ctx[j] * m->ple_mult[j];
-      for (uint32_t g = 0; g < hpn; g++) {
-        const uint32_t h = base + g;
-        const uint64_t row = (mixed % m->ple_head_vocab[h]) + m->ple_head_off[h];
-        dequant_raw(m->ple_type, m->ple_data + row * rb, "per_layer_token_embd.weight", 0, hd, dst + (size_t)h * hd);
+  const uint32_t hd = m->ple_hd, nh = m->ple_n_heads, rb = m->ple_row_bytes;
+  uint64_t rows[32];
+#ifndef _WIN32
+  /* The table (tens of GB) stays in the mmapped file and the rows of a prompt are random, so most are not in the page
+   * cache: read one by one, each page fault waits for its own disk read (a 1024-token prompt waited ~4 s for ~8000
+   * faults). Ask for every page of the chunk first, so the reads run in parallel while the loop below dequantizes. */
+  if (T > 1u) {
+    const uintptr_t pg = 4096u;
+    for (uint32_t t = 0; t < T; t++) {
+      ple_rows(m, toks, pos + t, rows);
+      for (uint32_t h = 0; h < nh; h++) {
+        const uintptr_t a = (uintptr_t)(m->ple_data + rows[h] * rb), a0 = a & ~(pg - 1u);
+        madvise((void *)a0, a + rb - a0, MADV_WILLNEED);
       }
     }
+  }
+#endif
+  for (uint32_t t = 0; t < T; t++) {
+    ple_rows(m, toks, pos + t, rows);
+    float *dst = out + (size_t)t * out_stride_f;
+    for (uint32_t h = 0; h < nh; h++)
+      dequant_raw(m->ple_type, m->ple_data + rows[h] * rb, "per_layer_token_embd.weight", 0, hd, dst + (size_t)h * hd);
   }
 }
 
@@ -1753,6 +1806,7 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
       m->ple_rows = pt->ne[1];
       m->ple_row_bytes = (uint32_t)ggml_nbytes(pt->type, m->ple_hd);
       if (!m->ple_row_bytes) ie_die("qwen4: unsupported per_layer_token_embd type %s", ggml_type_name(pt->type));
+      ple_warm_start(m->ple_data, (size_t)m->ple_rows * m->ple_row_bytes);
       fprintf(stderr, "qwen4: %u layers (%u full, %u GDN), hc %ux%u (lr %u), MoE %ux%u (eff %u, sff %u), PLE %llu rows (%s, host mmap 0 VRAM)\n",
               m->n_layer, m->n_layer / interval, m->n_layer - m->n_layer / interval, m->hc_count, m->dim, m->hc_lr,
               m->n_exp, m->n_used, m->eff, m->sff, (unsigned long long)m->ple_rows, ggml_type_name(m->ple_type));
