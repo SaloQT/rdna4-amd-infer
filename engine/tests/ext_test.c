@@ -86,6 +86,16 @@ void cpu_gemv_rawq(const mat *w, const uint8_t *xq, float *y);
 
 int main(void) {
   int fails = 0;
+  /* ggml_nbytes must saturate instead of wrapping: a wrapped byte count is
+   * small enough to pass the GGUF file-bounds check for a tensor whose data
+   * is not in the file. UINT64_MAX / 32 * 32 is the largest n divisible by
+   * 32, and its Q8_0 size (n / 32 * 34) does not fit in 64 bits. */
+  if (ggml_nbytes(GGML_F32, 3) != 12 || ggml_nbytes(GGML_Q8_0, 32) != 34) fails++;
+  if (ggml_nbytes(GGML_F32, UINT64_MAX / 4) != UINT64_MAX / 4 * 4) fails++;
+  if (ggml_nbytes(GGML_F32, UINT64_MAX / 4 + 1) != UINT64_MAX) fails++;
+  if (ggml_nbytes(GGML_F16, UINT64_MAX / 2 + 1) != UINT64_MAX) fails++;
+  if (ggml_nbytes(GGML_Q8_0, UINT64_MAX / 32 * 32) != UINT64_MAX) fails++;
+  printf("ext_test: ggml_nbytes overflow saturation: %s\n", fails ? "FAIL" : "pass");
   for (uint32_t x = 0; x < 16; x++)
     for (int e = 0; e < 4; e++)
       if (((ie_spread4(x) >> (8 * e)) & 255) != ((x >> e) & 1)) fails++;
