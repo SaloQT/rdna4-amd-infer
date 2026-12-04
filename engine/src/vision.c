@@ -37,11 +37,13 @@ typedef struct {
   const gguf_tensor *ls2_w;                                 /* Inkling2V LayerScale 2 */
 } vis_blk;
 
-typedef struct {
+typedef struct vis_cache_ent {
+  vision_ctx *vc;
   uint64_t hash;
   size_t url_len;
   uint32_t n_tok, nx, ny, proj_dim;
   uint64_t used;
+  uint32_t borrowed;
   float *embd;
 } vis_cache_ent;
 
@@ -2049,6 +2051,8 @@ static int vis_cache_lookup(vision_ctx *vc, uint64_t h, size_t len, vision_emb *
         out->proj_dim = e->proj_dim;
         out->hash = e->hash;
         out->owned = 0;
+        out->cache_ent = e;
+        e->borrowed++;
         fprintf(stderr, "vision: cache hit (%ux%u grid, %u tokens)\n", e->nx, e->ny, e->n_tok);
       }
       pthread_mutex_unlock(&vc->cache_mu);
@@ -2065,16 +2069,28 @@ static void vis_cache_insert(vision_ctx *vc, uint64_t h, size_t len, const visio
   if (!cached_copy) return;
   memcpy(cached_copy, tmp->embd, bytes);
   pthread_mutex_lock(&vc->cache_mu);
-  int slot = 0;
+  int slot = -1;
   for (int i = 0; i < VIS_CACHE_N; i++) {
     if (!vc->cache[i].embd) { slot = i; break; }
-    if (vc->cache[i].used < vc->cache[slot].used) slot = i;
+    if (!vc->cache[i].borrowed && (slot < 0 || vc->cache[i].used < vc->cache[slot].used)) slot = i;
+  }
+  if (slot < 0) { /* every entry is in use by the request being encoded */
+    pthread_mutex_unlock(&vc->cache_mu);
+    free(cached_copy);
+    return;
   }
   free(vc->cache[slot].embd);
   vc->cache[slot] = (vis_cache_ent){
-      .hash = h, .url_len = len, .n_tok = tmp->n_tok, .nx = tmp->nx, .ny = tmp->ny,
+      .vc = vc, .hash = h, .url_len = len, .n_tok = tmp->n_tok, .nx = tmp->nx, .ny = tmp->ny,
       .proj_dim = tmp->proj_dim, .used = ++vc->tick, .embd = cached_copy,
   };
+  pthread_mutex_unlock(&vc->cache_mu);
+}
+
+static void vis_cache_release(vis_cache_ent *e) {
+  vision_ctx *vc = e->vc;
+  pthread_mutex_lock(&vc->cache_mu);
+  if (e->borrowed) e->borrowed--;
   pthread_mutex_unlock(&vc->cache_mu);
 }
 
@@ -2191,5 +2207,6 @@ int vision_encode_url(vision_ctx *vc, const char *url, size_t len, vision_emb *o
 
 void vision_emb_free(vision_emb *e) {
   if (e && e->owned) free(e->embd);
+  else if (e && e->cache_ent) vis_cache_release(e->cache_ent);
   if (e) memset(e, 0, sizeof *e);
 }
