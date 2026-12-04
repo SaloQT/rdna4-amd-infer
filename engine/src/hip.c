@@ -5797,8 +5797,8 @@ static unsigned gemv_groups(u32 rows) {
   const unsigned g = ie_gemv_ngroups(rows);
   return g >= 253u && g <= 256u ? 257u : g;
 }
-/* The grid of ie_gemv_q8q8_x (grid-stride, one row per wave): at most one workgroup per two CUs (one per WGP), IE_GX_WG
- * to override, IE_GX_WG=0 to turn it off. On the Strix Halo iGPU (gfx1151, 40 CUs, LPDDR5X), 20 workgroups read a
+/* The grid of ie_gemv_q8q8_x (grid-stride, one row per wave): at most one workgroup per HIP multiprocessor (a WGP on
+ * gfx11: 20 on gfx1151), IE_GX_WG to override, IE_GX_WG=0 to turn it off. On the Strix Halo iGPU (gfx1151, 40 CUs, LPDDR5X), 20 workgroups read a
  * 2048 x 4096 Q8_0 matrix at 224 GB/s, one wave per row (256 workgroups) at 112 GB/s (tools/gemv_bench.py): fewer
  * concurrent row streams keep the DRAM pages open. For rows of fewer than 64 blocks, too few loads are in flight per
  * wave; there ie_gemv_q8q8 is faster. */
@@ -5807,7 +5807,7 @@ static unsigned gemv_x_groups(u32 rows) {
   if (cap < 0) {
     int cu = 0;
     const char *e = getenv("IE_GX_WG");
-    cap = e && *e ? atoi(e) : H.DeviceGetAttribute(&cu, 63 /* hipDeviceAttributeMultiprocessorCount */, 0) == 0 && cu > 1 ? cu / 2 : 0;
+    cap = e && *e ? atoi(e) : H.DeviceGetAttribute(&cu, 63 /* hipDeviceAttributeMultiprocessorCount */, 0) == 0 ? cu : 0;
     if (cap < 0) cap = 0;
   }
   const unsigned g = (rows + 7u) / 8u;
