@@ -129,8 +129,8 @@ static void commit_output_token(sampler *sp, uint32_t token) {
   }
   dry_commit(sp, &token, 1);
 }
-/* Lower the candidates that continue a repeat; sort again (value descending, equal values smaller id first). */
-static void dry_apply(sampler *sp, float *v, uint32_t *id, uint32_t n) {
+/* Lower the candidates that continue a repeat. by_id: id[i] is i and the order stays unchanged; otherwise sort again (value descending, equal values smaller id first). */
+static void dry_apply(sampler *sp, float *v, uint32_t *id, uint32_t n, int by_id) {
   const uint32_t A = sp->dry_allowed, L = sp->dry_n + sp->dry_xn;
   uint32_t S = sp->dry_seg;
   int paused = sp->dry_paused;
@@ -152,9 +152,9 @@ static void dry_apply(sampler *sp, float *v, uint32_t *id, uint32_t n) {
   if (paused || L < S + A + 1u) return;
   const uint32_t b = dry_hash(sp, L);
   if (!(sp->dry_bits[b >> 6] >> (b & 63u) & 1u)) return; /* the last A tokens are new: no repeat that long */
-  /* best[c]: the longest match that candidate c would continue (n <= the top K, at most 1000) */
-  uint32_t best[1024];
-  if (n > 1024u) n = 1024u;
+  /* best[c]: the longest match that candidate c would continue */
+  uint32_t best_small[1024], *best = best_small;
+  if (n > 1024u && !(best = calloc(n, sizeof *best))) ie_die("dry: out of memory");
   memset(best, 0, (size_t)n * 4);
   int any = 0;
   const uint32_t last = dry_tok(sp, L - 1);
@@ -171,11 +171,15 @@ static void dry_apply(sampler *sp, float *v, uint32_t *id, uint32_t n) {
       while (m < DRY_MAX_MATCH && m <= i - S && sp->dry_h[i - m] == dry_tok(sp, L - 1 - m)) m++;
       if (m < A) continue;
       const uint32_t f = sp->dry_h[i + 1];
-      for (uint32_t c = 0; c < n; c++)
-        if (id[c] == f) {
-          if (m > best[c]) best[c] = m, any = 1;
-          break;
-        }
+      if (by_id) {
+        if (f < n && m > best[f]) best[f] = m, any = 1;
+      } else {
+        for (uint32_t c = 0; c < n; c++)
+          if (id[c] == f) {
+            if (m > best[c]) best[c] = m, any = 1;
+            break;
+          }
+      }
     }
   } else {
     for (uint32_t i = S + A - 1u; i + 1u < sp->dry_n && i + 1u < L; i++) {
@@ -184,27 +188,33 @@ static void dry_apply(sampler *sp, float *v, uint32_t *id, uint32_t n) {
       while (m < DRY_MAX_MATCH && m <= i - S && sp->dry_h[i - m] == dry_tok(sp, L - 1 - m)) m++;
       if (m < A) continue;
       const uint32_t f = sp->dry_h[i + 1];
-      for (uint32_t c = 0; c < n; c++)
-        if (id[c] == f) {
-          if (m > best[c]) best[c] = m, any = 1;
-          break;
-        }
+      if (by_id) {
+        if (f < n && m > best[f]) best[f] = m, any = 1;
+      } else {
+        for (uint32_t c = 0; c < n; c++)
+          if (id[c] == f) {
+            if (m > best[c]) best[c] = m, any = 1;
+            break;
+          }
+      }
     }
   }
-  if (!any) return;
-  for (uint32_t c = 0; c < n; c++)
-    if (best[c]) {
-      const uint32_t e = best[c] - A < 40u ? best[c] - A : 40u;
-      v[c] -= sp->dry_mult * powf(sp->dry_base, (float)e);
-      sp->dry_hits++;
+  if (any)
+    for (uint32_t c = 0; c < n; c++)
+      if (best[c]) {
+        const uint32_t e = best[c] - A < 40u ? best[c] - A : 40u;
+        v[c] -= sp->dry_mult * powf(sp->dry_base, (float)e);
+        sp->dry_hits++;
+      }
+  if (!by_id)
+    for (uint32_t i = 1; i < n; i++) { /* insertion sort: n <= K */
+      const float x = v[i];
+      const uint32_t t = id[i];
+      uint32_t j = i;
+      while (j && (v[j - 1] < x || (v[j - 1] == x && id[j - 1] > t))) v[j] = v[j - 1], id[j] = id[j - 1], j--;
+      v[j] = x, id[j] = t;
     }
-  for (uint32_t i = 1; i < n; i++) { /* insertion sort: n <= K */
-    const float x = v[i];
-    const uint32_t t = id[i];
-    uint32_t j = i;
-    while (j && (v[j - 1] < x || (v[j - 1] == x && id[j - 1] > t))) v[j] = v[j - 1], id[j] = id[j - 1], j--;
-    v[j] = x, id[j] = t;
-  }
+  if (best != best_small) free(best);
 }
 
 /* Sample from n candidates (values v, ids id) in the order value
@@ -233,7 +243,7 @@ uint32_t sample_cands(sampler *sp, float *v, uint32_t *id, uint32_t n) {
     return 0;
   }
   n = vn;
-  if (sp->dry_mult > 0.0f && sp->dry_allowed && sp->dry_bits) dry_apply(sp, v, id, n);
+  if (sp->dry_mult > 0.0f && sp->dry_allowed && sp->dry_bits) dry_apply(sp, v, id, n, 0);
   if (sp->temp <= 0.0f) return id[0];
   const float mx = v[0];
   double z = 0;
@@ -273,9 +283,15 @@ uint32_t sample(sampler *sp, const float *lg, uint32_t V) {
   uint32_t n = 0;
   if (K == V && !(sp->top_p < 1.0f)) {
     if (!V) return 0;
+    const float *vals = lg;
+    if (sp->dry_mult > 0.0f && sp->dry_allowed && sp->dry_bits) {
+      for (uint32_t i = 0; i < V; i++) sp->pr[i] = lg[i], sp->idx[i] = i;
+      dry_apply(sp, sp->pr, sp->idx, V, 1);
+      vals = sp->pr;
+    }
     float mx = -INFINITY;
     for (uint32_t i = 0; i < V; i++)
-      if (isfinite(lg[i]) && lg[i] > mx) mx = lg[i];
+      if (isfinite(vals[i]) && vals[i] > mx) mx = vals[i];
     if (!isfinite(mx)) {
       static unsigned warn_s0;
       if (warn_s0 < 8u) {
@@ -287,7 +303,7 @@ uint32_t sample(sampler *sp, const float *lg, uint32_t V) {
     const float th = mx - 104.0f * sp->temp;
     double z = 0;
     for (uint32_t i = 0; i < V; i++) {
-      const float x = lg[i];
+      const float x = vals[i];
       float w = 0.0f;
       if (x >= th && isfinite(x)) {
         w = expf((x - mx) / sp->temp);
@@ -1787,7 +1803,7 @@ static uint32_t spec_rej_step(sampler *sp, float *cv_row, uint32_t *ci_row, uint
     }
   }
   if (!m) return 0u;
-  if (sp->dry_mult > 0.0f && sp->dry_allowed && sp->dry_bits) dry_apply(sp, v_buf, id_buf, m);
+  if (sp->dry_mult > 0.0f && sp->dry_allowed && sp->dry_bits) dry_apply(sp, v_buf, id_buf, m, 0);
   if (sp->temp <= 0.0f) return id_buf[0];
 
   double pd[1024], z = 0.0;
@@ -5988,7 +6004,7 @@ void gen_run(gen_ctx *c, const uint32_t *prompt, uint32_t n_prompt, const gen_pa
       tok = next;
       commit_output_token(sp, tok);
       if (ov) ov[st->n_out] = tok;
-      if (p->emit(p->ctx, &tok, 1)) { st->n_out++; break; }
+      if (p->emit && p->emit(p->ctx, &tok, 1)) { st->n_out++; break; }
     }
   }
   st->gen_ms = now_ms() - t1;

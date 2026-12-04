@@ -37,11 +37,13 @@ typedef struct {
   const gguf_tensor *ls2_w;                                 /* Inkling2V LayerScale 2 */
 } vis_blk;
 
-typedef struct {
+typedef struct vis_cache_ent {
+  vision_ctx *vc;
   uint64_t hash;
   size_t url_len;
   uint32_t n_tok, nx, ny, proj_dim;
   uint64_t used;
+  uint32_t borrowed;
   float *embd;
 } vis_cache_ent;
 
@@ -2049,6 +2051,8 @@ static int vis_cache_lookup(vision_ctx *vc, uint64_t h, size_t len, vision_emb *
         out->proj_dim = e->proj_dim;
         out->hash = e->hash;
         out->owned = 0;
+        out->cache_ent = e;
+        e->borrowed++;
         fprintf(stderr, "vision: cache hit (%ux%u grid, %u tokens)\n", e->nx, e->ny, e->n_tok);
       }
       pthread_mutex_unlock(&vc->cache_mu);
@@ -2065,32 +2069,48 @@ static void vis_cache_insert(vision_ctx *vc, uint64_t h, size_t len, const visio
   if (!cached_copy) return;
   memcpy(cached_copy, tmp->embd, bytes);
   pthread_mutex_lock(&vc->cache_mu);
-  int slot = 0;
+  int slot = -1;
   for (int i = 0; i < VIS_CACHE_N; i++) {
     if (!vc->cache[i].embd) { slot = i; break; }
-    if (vc->cache[i].used < vc->cache[slot].used) slot = i;
+    if (!vc->cache[i].borrowed && (slot < 0 || vc->cache[i].used < vc->cache[slot].used)) slot = i;
+  }
+  if (slot < 0) { /* every entry is in use by the request being encoded */
+    pthread_mutex_unlock(&vc->cache_mu);
+    free(cached_copy);
+    return;
   }
   free(vc->cache[slot].embd);
   vc->cache[slot] = (vis_cache_ent){
-      .hash = h, .url_len = len, .n_tok = tmp->n_tok, .nx = tmp->nx, .ny = tmp->ny,
+      .vc = vc, .hash = h, .url_len = len, .n_tok = tmp->n_tok, .nx = tmp->nx, .ny = tmp->ny,
       .proj_dim = tmp->proj_dim, .used = ++vc->tick, .embd = cached_copy,
   };
   pthread_mutex_unlock(&vc->cache_mu);
 }
 
+static void vis_cache_release(vis_cache_ent *e) {
+  vision_ctx *vc = e->vc;
+  pthread_mutex_lock(&vc->cache_mu);
+  if (e->borrowed) e->borrowed--;
+  pthread_mutex_unlock(&vc->cache_mu);
+}
+
 /* Thread-safe off-engine-thread image decode + bicubic resize/normalize (called from handle_chat).
- * On cache hit, sets *out_chw = NULL and returns 1 without decoding. */
+ * On cache hit, sets *out_chw = NULL; the ViT encode is skipped later on the engine thread. */
 int vision_prepare_url(vision_ctx *vc, const char *url, size_t len, float **out_chw, uint32_t *ow, uint32_t *oh,
                        uint64_t *out_hash, char *err, size_t errn) {
-  const uint64_t h = fnv1a64(url, len);
-  *out_hash = h;
+  *out_hash = 0;
   *out_chw = NULL;
   *ow = 0;
   *oh = 0;
-  if (vis_cache_lookup(vc, h, len, NULL)) return 1;
   size_t raw_n = 0;
   uint8_t *raw = url_to_bytes(url, len, &raw_n, err, errn);
   if (!raw) return 0;
+  const uint64_t h = fnv1a64(raw, raw_n);
+  *out_hash = h;
+  if (vis_cache_lookup(vc, h, len, NULL)) {
+    free(raw);
+    return 1;
+  }
   uint32_t iw = 0, ih = 0;
   uint8_t *rgb = decode_image_rgb(vc, raw, raw_n, &iw, &ih, err, errn);
   free(raw);
@@ -2144,11 +2164,14 @@ int vision_encode_prepared(vision_ctx *vc, const char *url, size_t len, uint64_t
 }
 
 int vision_encode_url(vision_ctx *vc, const char *url, size_t len, vision_emb *out, char *err, size_t errn) {
-  const uint64_t h = fnv1a64(url, len);
-  if (vis_cache_lookup(vc, h, len, out)) return 1;
   size_t raw_n = 0;
   uint8_t *raw = url_to_bytes(url, len, &raw_n, err, errn);
   if (!raw) return 0;
+  const uint64_t h = fnv1a64(raw, raw_n);
+  if (vis_cache_lookup(vc, h, len, out)) {
+    free(raw);
+    return 1;
+  }
   uint32_t iw = 0, ih = 0;
   uint8_t *rgb = decode_image_rgb(vc, raw, raw_n, &iw, &ih, err, errn);
   free(raw);
@@ -2191,5 +2214,6 @@ int vision_encode_url(vision_ctx *vc, const char *url, size_t len, vision_emb *o
 
 void vision_emb_free(vision_emb *e) {
   if (e && e->owned) free(e->embd);
+  else if (e && e->cache_ent) vis_cache_release(e->cache_ent);
   if (e) memset(e, 0, sizeof *e);
 }
