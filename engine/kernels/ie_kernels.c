@@ -4282,6 +4282,8 @@ KERNEL ie_gdn1(const G float *in, G float *out, G u8 *oq, G float *ring, G float
   float st[64];
   for (u32 ii = 0; ii < 64u; ii++) st[ii] = pos ? S[c * slot + own + ii * 128u] : 0.0f;
   const float dth = dtb[h], sah = sa[h], nwj = nw[j];
+  const int sig_z = eps < 0.0f;
+  const float aeps = sig_z ? -eps : eps;
   for (u32 t = 0; t < T; t++) {
     const G float *it = in + t * is;
     const float a = conv_ch(in, is, ring, cw, ca, t, pos, cd, rw && h == kh);
@@ -4290,7 +4292,7 @@ KERNEL ie_gdn1(const G float *in, G float *out, G u8 *oq, G float *ring, G float
     if (lane() == 0u) gd_r[w] = ss;
     lbarrier();
     const float n2 = half ? gd_r[4] + gd_r[5] + gd_r[6] + gd_r[7] : gd_r[0] + gd_r[1] + gd_r[2] + gd_r[3];
-    const float an = a * (1.0f / __builtin_sqrtf(n2 + eps));
+    const float an = a * (1.0f / __builtin_sqrtf(n2 + aeps));
     G float *rt = rec && t ? rec + ((unsigned long)(t - 1u) * nv + h) * GDN_RECF : (G float *)0; /* this token's record */
     if (half) {
       gd_k[j] = an;
@@ -4325,7 +4327,8 @@ KERNEL ie_gdn1(const G float *in, G float *out, G u8 *oq, G float *ring, G float
     if (!half) { /* whole waves */
       const float n3 = gd_r[0] + gd_r[1] + gd_r[2] + gd_r[3];
       const float z = it[cd + h * 128u + j];
-      const float y = o * (1.0f / __builtin_sqrtf(n3 / 128.0f + eps)) * nwj * (z / (1.0f + __builtin_expf(-z)));
+      const float zg = sig_z ? (1.0f / (1.0f + __builtin_expf(-z))) : (z / (1.0f + __builtin_expf(-z)));
+      const float y = o * (1.0f / __builtin_sqrtf(n3 / 128.0f + aeps)) * nwj * zg;
 #ifdef IE_MEGA
       out[t * os + h * 128u + j] = y;
 #else
@@ -4414,9 +4417,11 @@ GDN1P_KERNEL(const G float *in, G float *out, G u8 *oq, G float *ring, G float *
       if (!half) ring[((pos + t) & (GDN_RING - 1u)) * cd + cv] = in[t * is + cv];
     }
   lbarrier();
+  const int sig_z = eps < 0.0f;
+  const float aeps = sig_z ? -eps : eps;
   for (u32 t = 0; t < T; t++) { /* the L2 norm of q and k */
     const float n2 = half ? gp_r[t][4] + gp_r[t][5] + gp_r[t][6] + gp_r[t][7] : gp_r[t][0] + gp_r[t][1] + gp_r[t][2] + gp_r[t][3];
-    const float an = (half ? gp_k[t][j] : gp_q[t][j]) * (1.0f / __builtin_sqrtf(n2 + eps));
+    const float an = (half ? gp_k[t][j] : gp_q[t][j]) * (1.0f / __builtin_sqrtf(n2 + aeps));
     if (half) {
       gp_k[t][j] = an;
       if (rec && t) rec[((unsigned long)(t - 1u) * nv + h) * GDN_RECF + GDN_RECK + j] = an;
@@ -4508,7 +4513,8 @@ GDN1P_KERNEL(const G float *in, G float *out, G u8 *oq, G float *ring, G float *
     for (u32 q = 0; q < 4u; q++) {
       const u32 jj = 32u * q + l;
       const float z = in[t * is + cd + h * 128u + jj];
-      const float y = o[q] * (1.0f / __builtin_sqrtf(n3 / 128.0f + eps)) * nw[jj] * (z / (1.0f + __builtin_expf(-z)));
+      const float zg = sig_z ? (1.0f / (1.0f + __builtin_expf(-z))) : (z / (1.0f + __builtin_expf(-z)));
+      const float y = o[q] * (1.0f / __builtin_sqrtf(n3 / 128.0f + aeps)) * nw[jj] * zg;
       if (out) out[t * os + h * 128u + jj] = y;
       if (oq) quant_wave(y, (h * 128u + 32u * q) >> 5, oq + t * qs, inner >> 5);
     }
@@ -4636,11 +4642,14 @@ KERNEL ie_gnorm(G float *out, const G float *in, const G float *nw, G u8 *oq, u3
   float o[4], s2 = 0.0f;
   for (u32 q = 0; q < 4u; q++) o[q] = out[h * 128u + 32u * q + l], s2 += o[q] * o[q];
   s2 = wave_sum_all(s2);
-  const float r = 1.0f / __builtin_sqrtf(s2 / 128.0f + eps);
+  const int sig_z = eps < 0.0f;
+  const float aeps = sig_z ? -eps : eps;
+  const float r = 1.0f / __builtin_sqrtf(s2 / 128.0f + aeps);
   for (u32 q = 0; q < 4u; q++) {
     const u32 jj = 32u * q + l;
     const float z = in[cd + h * 128u + jj];
-    const float y = o[q] * r * nw[jj] * (z / (1.0f + __builtin_expf(-z)));
+    const float zg = sig_z ? (1.0f / (1.0f + __builtin_expf(-z))) : (z / (1.0f + __builtin_expf(-z)));
+    const float y = o[q] * r * nw[jj] * zg;
 #ifdef IE_MEGA
     out[h * 128u + jj] = y;
 #else
@@ -6469,11 +6478,34 @@ static inline u32 wave_min_u(u32 v) {
  * same sum order as the general form. */
 static inline void moe_route8(const G float *lg, u32 n, u32 K, const G float *bias, float scale, G u32 *out) {
   const u32 l = lane();
+  const int sm = scale < 0.0f;
+  const float ascale = sm ? -scale : scale;
   float sg[8], c[8];
-  for (u32 j = 0; j < 8u; j++) {
-    const u32 i = l + 32u * j;
-    sg[j] = i < n ? 1.0f / (1.0f + __builtin_expf(-lg[i])) : 0.0f;
-    c[j] = i < n ? (bias ? sg[j] + bias[i] : sg[j]) : -__builtin_inff();
+  if (sm) {
+    float mx = -__builtin_inff();
+    for (u32 j = 0; j < 8u; j++) {
+      const u32 i = l + 32u * j;
+      if (i < n) mx = __builtin_fmaxf(mx, lg[i]);
+    }
+    const float M = wave_max_any(mx);
+    float zs = 0.0f;
+    for (u32 j = 0; j < 8u; j++) {
+      const u32 i = l + 32u * j;
+      sg[j] = i < n ? __builtin_expf(lg[i] - M) : 0.0f;
+      zs += sg[j];
+    }
+    const float iz = 1.0f / wave_sum_all(zs);
+    for (u32 j = 0; j < 8u; j++) {
+      const u32 i = l + 32u * j;
+      sg[j] *= iz;
+      c[j] = i < n ? (bias ? sg[j] + bias[i] : sg[j]) : -__builtin_inff();
+    }
+  } else {
+    for (u32 j = 0; j < 8u; j++) {
+      const u32 i = l + 32u * j;
+      sg[j] = i < n ? 1.0f / (1.0f + __builtin_expf(-lg[i])) : 0.0f;
+      c[j] = i < n ? (bias ? sg[j] + bias[i] : sg[j]) : -__builtin_inff();
+    }
   }
   u32 myid = 0u;
   float myw = 0.0f, sum = 0.0f;
@@ -6497,7 +6529,7 @@ static inline void moe_route8(const G float *lg, u32 n, u32 K, const G float *bi
     sum += sb;
   }
   const float inv = 1.0f / (sum + 1e-20f);
-  if (l < K) out[l] = myid, ((G float *)out)[K + l] = myw * inv * scale;
+  if (l < K) out[l] = myid, ((G float *)out)[K + l] = myw * inv * ascale;
 }
 KERNEL ie_moe_route(const G float *lg, u32 n, u32 K, const G float *bias, float scale, G u32 *out, u32 ls, u32 ost) {
   if (tid() >= 32u) return;
@@ -6507,6 +6539,23 @@ KERNEL ie_moe_route(const G float *lg, u32 n, u32 K, const G float *bias, float 
     return;
   }
   const u32 l = lane(), nj = (n + 31u) >> 5;
+  const int sm = scale < 0.0f;
+  const float ascale = sm ? -scale : scale;
+  float sm_M = 0.0f, sm_iz = 1.0f;
+  if (sm) {
+    float mx = -__builtin_inff();
+    for (u32 j = 0; j < nj; j++) {
+      const u32 i = l + 32u * j;
+      if (i < n) mx = __builtin_fmaxf(mx, lg[i]);
+    }
+    sm_M = wave_max_any(mx);
+    float zs = 0.0f;
+    for (u32 j = 0; j < nj; j++) {
+      const u32 i = l + 32u * j;
+      if (i < n) zs += __builtin_expf(lg[i] - sm_M);
+    }
+    sm_iz = 1.0f / wave_sum_all(zs);
+  }
   u32 used = 0u, myid = 0u;
   float myw = 0.0f, sum = 0.0f;
   for (u32 k = 0; k < K; k++) {
@@ -6515,7 +6564,8 @@ KERNEL ie_moe_route(const G float *lg, u32 n, u32 K, const G float *bias, float 
     for (u32 j = 0; j < nj; j++) { /* the lane's best: its smallest index first */
       const u32 i = l + 32u * j;
       if (i < n && !((used >> j) & 1u)) {
-        const float sg = 1.0f / (1.0f + __builtin_expf(-lg[i])), c = bias ? sg + bias[i] : sg;
+        const float sg = sm ? __builtin_expf(lg[i] - sm_M) * sm_iz : 1.0f / (1.0f + __builtin_expf(-lg[i]));
+        const float c = bias ? sg + bias[i] : sg;
         if (better(c, i, bv, bi)) bv = c, bi = i, bs = sg;
       }
     }
@@ -6529,7 +6579,7 @@ KERNEL ie_moe_route(const G float *lg, u32 n, u32 K, const G float *bias, float 
     sum += bs;
   }
   const float inv = 1.0f / (sum + 1e-20f);
-  if (l < K) out[l] = myid, ((G float *)out)[K + l] = myw * inv * scale;
+  if (l < K) out[l] = myid, ((G float *)out)[K + l] = myw * inv * ascale;
 }
 
 /* out = res + sum over slots k of weight_k y_k (fma, slot order). */
@@ -8992,5 +9042,135 @@ KERNEL ie_situ(const G float *a, G float *b, G u8 *q, u32 n, u32 astr, u32 bstr,
   const float v = gs * sigmoidf(g) * us;
   if (b) TOK(b, bstr)[i] = v;
   if (q) quant_wave(v, i >> 5, TOK(q, qstr), n >> 5);
+}
+
+/* ---- Qwen4 Hyper-Connections (HC) and Engram/PLE kernels ---- */
+static LDS float q4_red[8];
+
+KERNEL ie_hc_init(const G float *a, G float *b, u32 n, u32 nh, u32 as, u32 bs) {
+  const u32 i = wgid() * NT + tid();
+  if (i >= nh * n) return;
+  a = TOKC(a, as), b = TOK(b, bs);
+  b[i] = a[i % n];
+}
+
+/* Grouped RMSNorm: grid (nh, T), block 256. Each workgroup normalizes stream s = wgid() of n floats. */
+KERNEL ie_grmsnorm(const G float *a, const G float *w, G float *b, G u8 *qo, u32 n, u32 nh, float eps, u32 as, u32 bs, u32 qs) {
+  const u32 s = wgid(), t0 = tid(), wid = t0 >> 5, l = lane();
+  if (s >= nh) return;
+  a = TOKC(a, as) + s * n;
+  w = w + s * n;
+  b = TOK(b, bs) + s * n;
+  G u8 *qp = qo ? TOK(qo, qs) : (G u8 *)0;
+  float ss = 0.0f;
+  for (u32 j = t0; j < n; j += NT) {
+    const float v = a[j];
+    ss += v * v;
+  }
+  ss = wave_sum_all(ss);
+  if (l == 0u) q4_red[wid] = ss;
+  lbarrier();
+  float tot = 0.0f;
+  for (u32 k = 0; k < 8u; k++) tot += q4_red[k];
+  const float r = 1.0f / __builtin_sqrtf(tot / (float)n + eps);
+  const u32 nb_tot = (nh * n) >> 5;
+  for (u32 j = t0; j < n; j += NT) {
+    const float y = a[j] * r * w[j];
+    b[j] = y;
+    if (qp) quant_wave(y, (s * n + j) >> 5, qp, nb_tot);
+  }
+}
+
+KERNEL ie_hc_silu(const G float *a, G float *b, G u8 *qo, u32 n, float escale, u32 as, u32 bs, u32 qs) {
+  const u32 i = wgid() * NT + tid();
+  if (i >= n) return;
+  a = TOKC(a, as), b = TOK(b, bs);
+  const float v = a[i] * escale;
+  const float y = v / (1.0f + __builtin_expf(-v));
+  b[i] = y;
+  if (qo) quant_wave(y, i >> 5, TOK(qo, qs), n >> 5);
+}
+
+KERNEL ie_hc_mix(const G float *a, const G float *c, G float *b, G u8 *qo, u32 n, u32 nh, float escale, u32 as, u32 cs, u32 bs, u32 qs) {
+  const u32 d = wgid() * NT + tid();
+  if (d >= n) return;
+  a = TOKC(a, as), c = TOKC(c, cs), b = TOK(b, bs);
+  float acc = 0.0f;
+  for (u32 s = 0; s < nh; s++) acc += a[s * n + d] * sigmoidf(c[s * n + d]);
+  const float y = acc * escale;
+  b[d] = y;
+  if (qo) quant_wave(y, d >> 5, TOK(qo, qs), n >> 5);
+}
+
+KERNEL ie_hc_combine(const G float *a, const G float *c, const G float *inj, G float *b, u32 n, u32 nh, float escale,
+                     u32 as, u32 cs, u32 is, u32 bs) {
+  const u32 i = wgid() * NT + tid();
+  if (i >= nh * n) return;
+  a = TOKC(a, as), c = TOKC(c, cs), inj = TOKC(inj, is), b = TOK(b, bs);
+  const u32 s = i / n, d = i % n;
+  const float ws = 2.0f * sigmoidf(inj[s] * escale);
+  b[i] = a[i] + c[d] * ws;
+}
+
+/* Shared expert scalar gate: grid (1, T), block 256. */
+KERNEL ie_shexp_gate(const G float *a, const G float *c, const G float *v, G float *b, u32 n, u32 as, u32 cs, u32 bs) {
+  const u32 t0 = tid(), wid = t0 >> 5, l = lane();
+  a = TOKC(a, as), c = TOKC(c, cs), b = TOK(b, bs);
+  float acc = 0.0f;
+  for (u32 j = t0; j < n; j += NT) acc += c[j] * v[j];
+  acc = wave_sum_all(acc);
+  if (l == 0u) q4_red[wid] = acc;
+  lbarrier();
+  float dot = 0.0f;
+  for (u32 k = 0; k < 8u; k++) dot += q4_red[k];
+  const float sg = sigmoidf(dot);
+  for (u32 j = t0; j < n; j += NT) b[j] = a[j] * sg;
+}
+
+/* PLE signed-sqrt per-stream gate: grid (nh, T), block 256. */
+KERNEL ie_ple_gate(const G float *a, const G float *c, const G float *val, G float *b, u32 n, u32 nh, u32 as, u32 cs, u32 vs, u32 bs) {
+  const u32 s = wgid(), t0 = tid(), wid = t0 >> 5, l = lane();
+  if (s >= nh) return;
+  a = TOKC(a, as) + s * n;
+  c = TOKC(c, cs) + s * n;
+  val = TOKC(val, vs);
+  b = TOK(b, bs) + s * n;
+  float acc = 0.0f;
+  for (u32 d = t0; d < n; d += NT) acc += a[d] * c[d];
+  acc = wave_sum_all(acc);
+  if (l == 0u) q4_red[wid] = acc;
+  lbarrier();
+  float dot = 0.0f;
+  for (u32 k = 0; k < 8u; k++) dot += q4_red[k];
+  dot *= 1.0f / __builtin_sqrtf((float)n);
+  const float ad = __builtin_fabsf(dot);
+  const float mag = __builtin_sqrtf(ad > 1e-6f ? ad : 1e-6f);
+  const float sg = sigmoidf(dot > 0.0f ? mag : dot < 0.0f ? -mag : 0.0f);
+  for (u32 d = t0; d < n; d += NT) b[d] = val[d] * sg;
+}
+
+/* PLE dilated causal depthwise conv1d (kern=4, dilation=dil) + SiLU + res + gated: grid ((n+255)/256, 1), block 256. */
+KERNEL ie_ple_conv(const G float *a, const G float *c, const G float *res, const G float *w, G float *ring, G float *b,
+                   u32 n, u32 dil, u32 pos, u32 T, u32 as, u32 cs, u32 rs, u32 bs) {
+  const u32 ch = wgid() * NT + tid();
+  if (ch >= n) return;
+  const float w0 = w[ch * 4u + 0u], w1 = w[ch * 4u + 1u], w2 = w[ch * 4u + 2u], w3 = w[ch * 4u + 3u];
+  for (u32 t = 0; t < T; t++) {
+    const u32 p = pos + t;
+    float x[4];
+    for (u32 k = 0; k < 4u; k++) {
+      const u32 lag = (3u - k) * dil;
+      if (lag == 0u) x[k] = a[(unsigned long)t * as + ch];
+      else if (t >= lag) x[k] = a[(unsigned long)(t - lag) * as + ch];
+      else if (p >= lag) x[k] = ring[(unsigned long)((p - lag) & 15u) * n + ch];
+      else x[k] = 0.0f;
+    }
+    const float acc = w0 * x[0] + w1 * x[1] + w2 * x[2] + w3 * x[3];
+    const float cv = acc / (1.0f + __builtin_expf(-acc));
+    b[(unsigned long)t * bs + ch] = res[(unsigned long)t * rs + ch] + c[(unsigned long)t * cs + ch] + cv;
+  }
+  const u32 t0 = T > 16u ? T - 16u : 0u;
+  for (u32 t = t0; t < T; t++)
+    ring[(unsigned long)((pos + t) & 15u) * n + ch] = a[(unsigned long)t * as + ch];
 }
 #endif /* !IE_MEGA */

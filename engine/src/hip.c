@@ -295,6 +295,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_VCLIP, K_ATTN_RES, K_LOOP_GATE, K_SCONV, K_SCONV_RING, K_REL_ATTN, K_REL_ATTN_PF, K_SITU, K_LOGIT_CAP,
        K_GEMV_RAW_Q2_0, K_GEMV_RAW_Q2_0_TR, /* Q2_0: its own pair, outside the raw families' ranges and offsets */
        K_HADQ, /* OP_HADQ: the rotated Q8 input of Hadamard-folded weights */
+       K_HC_INIT, K_GRMSNORM, K_HC_SILU, K_HC_MIX, K_HC_COMBINE, K_SHEXP_GATE, K_PLE_GATE, K_PLE_CONV,
        K_SALUKI_LORA_B, K_SALUKI_IQ2XXS_TR8, K_SALUKI_ATTN_LONG_MP, K_SALUKI_IQ1S_Q8_TR8, K_SALUKI_GDN1P,
        K_SALUKI_IQ2S_TR8, K_SALUKI_IQ1S_TR8, K_SALUKI_IQ1S_DOWN_TR8, K_SALUKI_LORA_B_T32, K_SALUKI_IQ2XXS_TR9,
        K_SALUKI_LORA_A_T4, K_SALUKI_LORA_A_T1, K_SALUKI_LORA_A_V4,
@@ -447,6 +448,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_add_t", "ie_kv_store_t", "ie_vclip", "ie_attn_res", "ie_loop_gate", "ie_sconv",
                "ie_sconv_ring_store", "ie_rel_attn", "ie_rel_attn_pf", "ie_situ", "ie_logit_cap",
                "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
+               "ie_hc_init", "ie_grmsnorm", "ie_hc_silu", "ie_hc_mix", "ie_hc_combine", "ie_shexp_gate", "ie_ple_gate", "ie_ple_conv",
                "ie_saluki_lora_b", "ie_saluki_iq2xxs_tr8_r4", "ie_saluki_attn_long_mp", "ie_saluki_iq1s_q8_tr8", "ie_saluki_gdn1p",
                "ie_saluki_iq2s_tr8", "ie_saluki_iq1s_tr8", "ie_saluki_iq1s_down_tr8", "ie_saluki_lora_b_t32", "ie_saluki_iq2xxs_tr9",
                "ie_saluki_lora_a_t4", "ie_saluki_lora_a_t1", "ie_saluki_lora_a_v4",
@@ -871,6 +873,11 @@ typedef struct {
   float *ring, *st; /* qwen35 linear attention state (see cpu.c) */
   float *sc_ring;   /* inkling2 sconv 4-tap ring buffer (m->sc_tot * 4 floats) */
   size_t sc_ring_bytes;
+  float *ple_ring;  /* qwen4 PLE dilated conv ring (m->n_ple * 16 * m->hc_dim floats) */
+  size_t ple_ring_bytes;
+  u32 *ple_toks;    /* qwen4 host token history [n_ctx] for PLE n-gram hashing */
+  float *ple_host;  /* qwen4 host staging buffer [T * ple_emb.stride] */
+  float *snap_ple[IE_SNAP_MAX];
   float *sc_ring_keep; /* the ring as a small prompt chunk found it (ink_sp_keep_ring), allocated at the first one */
   int sc_ring_kept;    /* 1: the current gpu_run copied the ring to sc_ring_keep */
   u32 *ink_ctx_dev;         /* inkling2 HIP Graph T=1 decode device ctx: [0]=tok, [1]=pos */
@@ -3514,7 +3521,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     const char *mki_env = m->arch == ARCH_INKLING2 ? getenv("IE_MK_INKLING") : NULL;
     const int mk_req = mki_env ? (mki_env[0] == '1') : (mk_env && mk_env[0] == '1');
     if (b->kvq4) { /* hd / 2 bytes of nibbles and hd / 32 pairs of fp16 (d, m) per head: value = fmaf(q, d, m) */
-      if ((m->arch != ARCH_QWEN35 && m->arch != ARCH_INKLING2 && !m->qk_norm) || m->hd % 32u || m->hd > 256u) /* qwen35, qwen3, inkling2 */
+      if ((m->arch != ARCH_QWEN35 && m->arch != ARCH_QWEN4 && m->arch != ARCH_INKLING2 && !m->qk_norm) || m->hd % 32u || m->hd > 256u) /* qwen35, qwen4, qwen3, inkling2 */
         ie_die("IE_KV_Q4=1: the 4-bit KV cache is for the qwen35 and qwen3 architectures with head size a multiple of 32 up to 256 (this model: arch %d, head size %u)",
                (int)m->arch, (unsigned)m->hd);
       if (mk_req) ie_die("IE_KV_Q4=1 does not work with the megakernel (IE_MK=1 / IE_MK_INKLING=1): its attention reads an fp16 cache");
@@ -3523,7 +3530,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     }
     if (b->kvq8) {
       /* q8 rows: hd int8 values + hd / 32 fp16 scales per head; the converted kernels are the qwen35 ones */
-      if ((m->arch != ARCH_QWEN35 && m->arch != ARCH_INKLING2 && !m->qk_norm) || m->hd % 32u || m->hd > 256u) /* qwen35, qwen3, inkling2 */
+      if ((m->arch != ARCH_QWEN35 && m->arch != ARCH_QWEN4 && m->arch != ARCH_INKLING2 && !m->qk_norm) || m->hd % 32u || m->hd > 256u) /* qwen35, qwen4, qwen3, inkling2 */
         ie_die("IE_KV_Q8=1: the q8 KV cache is for the qwen35 and qwen3 architectures with head size a multiple of 32 up to 256 (this model: arch %d, head size %u)",
                (int)m->arch, (unsigned)m->hd);
       if (mk_req) ie_die("IE_KV_Q8=1 does not work with the megakernel (IE_MK=1 / IE_MK_INKLING=1): its attention reads an fp16 cache");
@@ -3534,7 +3541,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       const char *re = getenv("IE_KV_ROT");
       const int want = re && re[0] == '1';
       if (want && !b->kvrot) ie_die("IE_KV_ROT=1: %s has no ie_qkn_rope_kv_rot / ie_attn_unrot", hsaco);
-      if (want && (m->arch != ARCH_QWEN35 || m->hd < 32u || m->hd > 256u || (m->hd & (m->hd - 1u))))
+      if (want && ((m->arch != ARCH_QWEN35 && m->arch != ARCH_QWEN4) || m->hd < 32u || m->hd > 256u || (m->hd & (m->hd - 1u))))
         ie_die("IE_KV_ROT=1: for the qwen35 architecture with a power-of-two head size 32 .. 256 (head size %u)", (unsigned)m->hd);
       if (want && mk_req) ie_die("IE_KV_ROT=1 does not work with the megakernel (IE_MK=1 / IE_MK_INKLING=1)");
       b->kvrot = want;
@@ -3762,14 +3769,14 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
   dxgi_reserve_vram();
   HIP(H.Malloc((void **)&b->arena, g->arena));
   HIP(H.Memset(b->arena, 0, g->arena));
-  if (m->arch == ARCH_INKLING2 || m->arch == ARCH_QWEN35) {
+  if (m->arch == ARCH_INKLING2 || m->arch == ARCH_QWEN35 || m->arch == ARCH_QWEN4) {
     vis_borrow_base = b->arena;
     vis_borrow_size = g->arena;
     vis_borrow_used = 0;
   }
   HIP(H.Malloc((void **)&b->am_part, 16u * ARGMAX_GROUPS * 12u));
   if (H.HostMalloc((void **)&b->am_pin, (AM_PIN_SP + 4u) * 4u, 0) != 0) b->am_pin = NULL;
-  if ((m->arch == ARCH_FLINT || m->arch == ARCH_INKLING2) && m->n_exp) {
+  if ((m->arch == ARCH_FLINT || m->arch == ARCH_INKLING2 || m->arch == ARCH_QWEN4) && m->n_exp) {
     HIP(H.Malloc((void **)&b->ms_offs, (m->n_exp + 1u) * 4u));
     HIP(H.Malloc((void **)&b->ms_list, IE_MS_MAXP * 4u));
     HIP(H.Malloc((void **)&b->ms_packs, 512u * 4u));
@@ -4019,6 +4026,13 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->sc_hist_stride = (m->sc_tot + 3u) & ~3u;
       HIP(H.Malloc((void **)&b->sc_hist, (size_t)b->sc_hist_stride * b->vmax * 4u));
     }
+  }
+  if (m->n_ple && g->ple_emb >= 0) {
+    b->ple_ring_bytes = (size_t)m->n_ple * 16u * m->hc_dim * 4u;
+    HIP(H.Malloc((void **)&b->ple_ring, b->ple_ring_bytes + 4u));
+    HIP(H.Memset(b->ple_ring, 0, b->ple_ring_bytes + 4u));
+    b->ple_toks = ie_alloc((size_t)g->n_ctx * 4u + 4u);
+    b->ple_host = ie_alloc((size_t)g->T * g->bufs[g->ple_emb].stride + 4u);
   }
   if (m->n_rec && g->T > 16u && !(getenv("IE_GDN_CHUNK") && getenv("IE_GDN_CHUNK")[0] == '0')) {
     const size_t T = g->T, nb = (T + 31u) / 32u, nv = m->n_vh;
@@ -6756,7 +6770,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
       }
       case OP_MOE_ROUTE: {
         u32 K = o->nh;
-        float sc = m->escale;
+        float sc = m->moe_softmax ? -m->escale : m->escale;
         void *EB = b->d[i].w0; /* the router bias (o->v), or NULL */
         u32 ls = g->bufs[o->a].stride, ost = g->bufs[o->b].stride;
         void *args[] = {&A, &n, &K, &EB, &sc, &B, &ls, &ost};
@@ -7247,13 +7261,14 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         /* a prompt chunk (wfrom > 0) may have more tokens than the ring has
          * slots: ie_gdn does not write the ring, ie_ring_store does after it */
         u32 rw = wfrom == 0;
+        float gdn_eps = m->gdn_sigmoid ? -eps : eps;
         if (T <= 8u || (wfrom == 0u && T <= b->vmax)) { /* decode and verify: one kernel, the norm fused */
           void *trp = b->tr_on ? (void *)b->tr_dev : NULL;
           void *Bout = (o->dead_b && Q && !mk.rec && deadb_on()) ? NULL : B;
           void *lrec = b->lazy_mask ? (void *)b->lazy_rec : NULL;
           u32 lmask = b->lazy_mask, r_idx = L->sti;
           uint64_t lrls = b->lazy_rls;
-          void *a1[] = {&A, &Bout, &Q, &ring, &st, &cw, &dtb, &sa, &nw, &pos, &cd, &nk, &nv, &eps, &T, &is, &os, &qs, &slot, &wfrom, &rw, &ns, &rec, &trp,
+          void *a1[] = {&A, &Bout, &Q, &ring, &st, &cw, &dtb, &sa, &nw, &pos, &cd, &nk, &nv, &gdn_eps, &T, &is, &os, &qs, &slot, &wfrom, &rw, &ns, &rec, &trp,
                         &lrec, &lmask, &lrls, &r_idx};
           /* IE_GDN1P=0: ie_gdn1 for every run. Verify runs of 2 .. 16 tokens: ie_gdn1p (not recorded into the megakernel) */
           static int gp = -1;
@@ -7312,12 +7327,12 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             const int saluki_gdn_seq = b->k[K_SALUKI_GDN_SEQ_WMMA_GNORM] && !mk.rec && nk == 16u && nv == 48u && cd == 10240u;
             if (gchk != 1) {
               void *Bout = (o->dead_b && Q && deadb_on()) ? NULL : B;
-              void *p3[] = {&b->cq_qk, &b->cq_u, &b->cq_w, &b->cq_m, &b->cq_g, &A, &nw, &Bout, &Q, &cd, &eps, &is, &os, &qs, &st, &slot, &ns, &pos, &T, &nk, &nv};
+              void *p3[] = {&b->cq_qk, &b->cq_u, &b->cq_w, &b->cq_m, &b->cq_g, &A, &nw, &Bout, &Q, &cd, &gdn_eps, &is, &os, &qs, &st, &slot, &ns, &pos, &T, &nk, &nv};
               launch(b, saluki_gdn_seq ? K_SALUKI_GDN_SEQ_WMMA_GNORM : K_GDN_SEQ_WMMA_GNORM, nv, p3);
               break;
             }
             void *nw0 = NULL, *oq0 = NULL;
-            void *p3[] = {&b->cq_qk, &b->cq_u, &b->cq_w, &b->cq_m, &b->cq_g, &A, &nw0, &B, &oq0, &cd, &eps, &is, &os, &qs, &st, &slot, &ns, &pos, &T, &nk, &nv};
+            void *p3[] = {&b->cq_qk, &b->cq_u, &b->cq_w, &b->cq_m, &b->cq_g, &A, &nw0, &B, &oq0, &cd, &gdn_eps, &is, &os, &qs, &st, &slot, &ns, &pos, &T, &nk, &nv};
             launch(b, saluki_gdn_seq ? K_SALUKI_GDN_SEQ_WMMA_GNORM : K_GDN_SEQ_WMMA_GNORM, nv, p3);
             rw = 1u;
           } else {
@@ -7357,7 +7372,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         }
         u32 isb = is * 4u, osb = os * 4u; /* the gated norm, all tokens: grid y */
         u32 nv_gn = (o->dead_b && Q && !mk.rec && deadb_on()) ? (nv | 0x80000000u) : nv;
-        void *a3[] = {&B, &A, &nw, &Q, &nv_gn, &cd, &eps, &isb, &osb, &qs};
+        void *a3[] = {&B, &A, &nw, &Q, &nv_gn, &cd, &gdn_eps, &isb, &osb, &qs};
         launch_t(b, K_GNORM, (nv + 7u) / 8u, T, a3);
         break;
       }
@@ -8154,6 +8169,66 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         float cap = o->clamp;
         void *args[] = {&A, &B, &n, &unpad, &cap, &as, &bs};
         launch_t(b, K_LOGIT_CAP, elem_groups, T, args);
+        break;
+      }
+      case OP_HC_INIT: {
+        u32 nh = o->nh, as = g->bufs[o->a].stride, bs = g->bufs[o->b].stride;
+        void *args[] = {&A, &B, &n, &nh, &as, &bs};
+        launch_t(b, K_HC_INIT, (nh * n + 255u) / 256u, T, args);
+        break;
+      }
+      case OP_GRMSNORM: {
+        u32 nh = o->nh, as = g->bufs[o->a].stride, bs = g->bufs[o->b].stride;
+        u32 qs = o->qo >= 0 ? g->bufs[o->qo].stride : 0u;
+        void *args[] = {&A, &w0, &B, &Q, &n, &nh, &eps, &as, &bs, &qs};
+        launch_t(b, K_GRMSNORM, nh, T, args);
+        break;
+      }
+      case OP_HC_SILU: {
+        u32 as = g->bufs[o->a].stride, bs = g->bufs[o->b].stride;
+        u32 qs = o->qo >= 0 ? g->bufs[o->qo].stride : 0u;
+        float sc = o->escale;
+        void *args[] = {&A, &B, &Q, &n, &sc, &as, &bs, &qs};
+        launch_t(b, K_HC_SILU, (n + 255u) / 256u, T, args);
+        break;
+      }
+      case OP_HC_MIX: {
+        u32 nh = o->nh, as = g->bufs[o->a].stride, cs = g->bufs[o->c].stride, bs = g->bufs[o->b].stride;
+        u32 qs = o->qo >= 0 ? g->bufs[o->qo].stride : 0u;
+        float sc = o->escale;
+        void *args[] = {&A, &C, &B, &Q, &n, &nh, &sc, &as, &cs, &bs, &qs};
+        launch_t(b, K_HC_MIX, (n + 255u) / 256u, T, args);
+        break;
+      }
+      case OP_HC_COMBINE: {
+        u32 nh = o->nh, as = g->bufs[o->a].stride, cs = g->bufs[o->c].stride, bs = g->bufs[o->b].stride;
+        void *INJ = b->arena + g->bufs[o->gt].off + o->gtoff + (size_t)buf_row(&g->bufs[o->gt], t) * g->bufs[o->gt].stride;
+        u32 is = g->bufs[o->gt].stride;
+        float sc = o->escale;
+        void *args[] = {&A, &C, &INJ, &B, &n, &nh, &sc, &as, &cs, &is, &bs};
+        launch_t(b, K_HC_COMBINE, (nh * n + 255u) / 256u, T, args);
+        break;
+      }
+      case OP_SHEXP_GATE: {
+        u32 as = g->bufs[o->a].stride, cs = g->bufs[o->c].stride, bs = g->bufs[o->b].stride;
+        void *args[] = {&A, &C, &w0, &B, &n, &as, &cs, &bs};
+        launch_t(b, K_SHEXP_GATE, 1u, T, args);
+        break;
+      }
+      case OP_PLE_GATE: {
+        u32 nh = o->nh, as = g->bufs[o->a].stride, cs = g->bufs[o->c].stride, bs = g->bufs[o->b].stride;
+        void *VAL = b->arena + g->bufs[o->gt].off + (size_t)buf_row(&g->bufs[o->gt], t) * g->bufs[o->gt].stride;
+        u32 vs = g->bufs[o->gt].stride;
+        void *args[] = {&A, &C, &VAL, &B, &n, &nh, &as, &cs, &vs, &bs};
+        launch_t(b, K_PLE_GATE, nh, T, args);
+        break;
+      }
+      case OP_PLE_CONV: {
+        u32 dil = o->nh, as = g->bufs[o->a].stride / 4u, cs = g->bufs[o->c].stride / 4u;
+        u32 rs = g->bufs[o->res].stride / 4u, bs = g->bufs[o->b].stride / 4u;
+        float *pring = b->ple_ring + (size_t)o->scoff * 16u * n;
+        void *args[] = {&A, &C, &R, &w0, &pring, &B, &n, &dil, &pos, &T, &as, &cs, &rs, &bs};
+        launch(b, K_PLE_CONV, (n + 255u) / 256u, args);
         break;
       }
       case OP_ARGMAX: {
@@ -11488,6 +11563,12 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
     if (kv_base + t >= g->n_ctx) ie_die("position %u >= context %u", kv_base + t, g->n_ctx);
   }
   if (T > g->T) ie_die("%u tokens in one run; the graph has room for %u", T, g->T);
+  if (i0 == 0 && b->m->n_ple && g->ple_emb >= 0 && toks) {
+    for (u32 t = 0; t < T; t++) b->ple_toks[pos + t] = toks[t];
+    const u32 st_b = g->bufs[g->ple_emb].stride;
+    model_ple_gather(b->m, b->ple_toks, pos, T, b->ple_host, st_b / 4u);
+    HIP(H.MemcpyAsync(b->arena + g->bufs[g->ple_emb].off, b->ple_host, (size_t)T * st_b, hipMemcpyHostToDevice, cur_stream));
+  }
   u32 kv_need = kv_base + T;
   if (b->tr_on && pos + (u32)b->tr_tab[IE_TR_KEND] > kv_need) kv_need = pos + (u32)b->tr_tab[IE_TR_KEND];
   kv_ensure(b, kv_need);
@@ -11707,7 +11788,18 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
                                  k == OP_KV || k == OP_MOE_ROUTE || k == OP_GEMV_EXP || k == OP_SITU || k == OP_MOE_SUM ||
                                  k == OP_VCLIP || k == OP_ATTN_RES || k == OP_LOOP_GATE || k == OP_SCONV ||
                                  k == OP_REL_ATTN || k == OP_LOGIT_CAP)
-                              :
+                              : b->m->arch == ARCH_QWEN4
+                                    ? (k == OP_GDN ||
+                                       ((k == OP_GEMV_Q8 || k == OP_GEMV_Q4K || k == OP_GEMV_Q5K || k == OP_GEMV_Q6K ||
+                                         k == OP_GEMV_F32 || k == OP_GEMV_RAW || k == OP_GEMV_IQ4XS || k == OP_GEMV_IQ4NL) &&
+                                        !nobatch) ||
+                                       k == OP_RMSNORM || k == OP_QUANT || k == OP_SWIGLU || k == OP_QKN_ROPE_KV || k == OP_COPY ||
+                                       k == OP_MOE_ROUTE || k == OP_GEMV_EXP || k == OP_MOE_SWIGLU || k == OP_MOE_SUM ||
+                                       k == OP_HC_INIT || k == OP_GRMSNORM || k == OP_HC_SILU || k == OP_HC_MIX ||
+                                       k == OP_HC_COMBINE || k == OP_SHEXP_GATE || k == OP_PLE_GATE || k == OP_PLE_CONV ||
+                                       (k == OP_ATTN && (int)T >= gmin) ||
+                                       (k == OP_ATTN && b->attn_split && T <= b->at_tmax && b->at_part))
+                                    :
                     k == OP_GDN || ((k == OP_GEMV_Q8 || k == OP_GEMV_Q4K || k == OP_GEMV_Q6K || k == OP_GEMV_F32 || k == OP_GEMV_RAW || k == OP_GEMV_IQ4XS) && !nobatch) || k == OP_RMSNORM || k == OP_QUANT || k == OP_HADQ || k == OP_SWIGLU ||
                     k == OP_QKN_ROPE_KV || k == OP_COPY || k == OP_DF_CONV || k == OP_DF_QKV || k == OP_DF_ATTN || (k == OP_ATTN && (int)T >= gmin) /* the fast (not bitwise) prefill path */
                     || (k == OP_ATTN && b->attn_split && T <= b->at_tmax && b->at_part); /* verify: ie_attn_split_t (bitwise) */
@@ -13457,7 +13549,8 @@ static void snap_alloc(gpu_backend *b, int k) {
   if (snap_host()) {
     b->snap_ring[k] = malloc(rbytes + 4), b->snap_st[k] = malloc((size_t)m->n_rec * per + 4), b->snap_h[k] = malloc(sh);
     b->snap_sc[k] = b->sc_ring_bytes ? malloc(b->sc_ring_bytes + 4) : NULL;
-    if (!b->snap_ring[k] || !b->snap_st[k] || !b->snap_h[k] || (b->sc_ring_bytes && !b->snap_sc[k])) ie_die("out of memory (prompt cache snapshot)");
+    b->snap_ple[k] = b->ple_ring_bytes ? malloc(b->ple_ring_bytes + 4) : NULL;
+    if (!b->snap_ring[k] || !b->snap_st[k] || !b->snap_h[k] || (b->sc_ring_bytes && !b->snap_sc[k]) || (b->ple_ring_bytes && !b->snap_ple[k])) ie_die("out of memory (prompt cache snapshot)");
     if (!b->snap_pin) {
       if (H.HostMalloc((void **)&b->snap_pin, 2u * SNAP_PIN_CH, 0) == 0 && b->snap_pin) {
         snap_stream_ensure(b);
@@ -13472,6 +13565,7 @@ static void snap_alloc(gpu_backend *b, int k) {
     HIP(H.Malloc((void **)&b->snap_st[k], (size_t)m->n_rec * per + 4));
     HIP(H.Malloc((void **)&b->snap_h[k], sh));
     if (b->sc_ring_bytes) HIP(H.Malloc((void **)&b->snap_sc[k], b->sc_ring_bytes + 4));
+    if (b->ple_ring_bytes) HIP(H.Malloc((void **)&b->snap_ple[k], b->ple_ring_bytes + 4));
   }
 }
 static inline int ds_is_ring(const gpu_backend *b, u32 il) { return b->ds.kv_cap[il] < b->g->n_ctx + 16u; }
@@ -13655,6 +13749,7 @@ static void gpu_snap(backend *bk, int save, int k, int hbuf, uint32_t pos) {
   }
   if (rbytes) snap_copy_pipe(b, save ? (void *)snap_ring : (void *)b->ring, save ? (void *)b->ring : (void *)snap_ring, rbytes, save, &pp);
   if (b->sc_ring_bytes) snap_copy_pipe(b, save ? (void *)b->snap_sc[k] : (void *)b->sc_ring, save ? (void *)b->sc_ring : (void *)b->snap_sc[k], b->sc_ring_bytes, save, &pp);
+  if (b->ple_ring_bytes) snap_copy_pipe(b, save ? (void *)b->snap_ple[k] : (void *)b->ple_ring, save ? (void *)b->ple_ring : (void *)b->snap_ple[k], b->ple_ring_bytes, save, &pp);
   if (hb) {
     char *row = b->arena + g->bufs[hbuf].off;
     snap_copy_pipe(b, save ? snap_h : row, save ? row : snap_h, hb, save, &pp);
@@ -13773,6 +13868,7 @@ static size_t gpu_snap_io(backend *bk, int k, int out, void *buf, uint32_t pos) 
   ds_ctx_drain(b);
   snap_async_join(b);
   const model *m = b->m;
+  if (m->n_ple) return SIZE_MAX; /* qwen4 PLE dilated conv ring is not serialized to disk cache yet */
   const graph *g = b->g;
   size_t nr = 0; /* ring rows (sliding window layers), as gpu_snap counts them */
   for (uint32_t i = 0; i < m->n_kvl; i++)
@@ -14967,6 +15063,14 @@ static int op_kernel(const gpu_backend *b, const op *o) {
     case OP_REL_ATTN: return K_REL_ATTN;
     case OP_SITU: return K_SITU;
     case OP_LOGIT_CAP: return K_LOGIT_CAP;
+    case OP_HC_INIT: return K_HC_INIT;
+    case OP_GRMSNORM: return K_GRMSNORM;
+    case OP_HC_SILU: return K_HC_SILU;
+    case OP_HC_MIX: return K_HC_MIX;
+    case OP_HC_COMBINE: return K_HC_COMBINE;
+    case OP_SHEXP_GATE: return K_SHEXP_GATE;
+    case OP_PLE_GATE: return K_PLE_GATE;
+    case OP_PLE_CONV: return K_PLE_CONV;
     default: return K_ARGMAX;
   }
 }
@@ -15227,7 +15331,8 @@ static void gpu_close(backend *bk) {
   if (b->ephem_pin) H.HostFree(b->ephem_pin), b->ephem_pin = NULL, b->ephem_pin_cap = 0u;
   for (uint32_t i = 0; i < n_shost; i++) H.HostFree(shost[i]);
   n_shost = 0, shost_bytes = 0;
-  H.Free(b->arena), H.Free(b->kc), H.Free(b->vc), H.Free(b->ring), H.Free(b->sc_ring), H.Free(b->sc_hist), H.Free(b->st), H.Free(b->rec_buf[0]), H.Free(b->rec_buf[1]);
+  H.Free(b->arena), H.Free(b->kc), H.Free(b->vc), H.Free(b->ring), H.Free(b->sc_ring), H.Free(b->sc_hist), H.Free(b->ple_ring), H.Free(b->st), H.Free(b->rec_buf[0]), H.Free(b->rec_buf[1]);
+  free(b->ple_toks), free(b->ple_host);
   if (b->ds.ready) {
     if (b->ds.kv_grow) {
       for (u32 a = 0; a < 16u; a++) {

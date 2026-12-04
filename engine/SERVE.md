@@ -33,7 +33,10 @@ On Windows, the two launchers in `engine/` start a server on port 8090:
 powershell -File serve-inkling2.ps1     # Inkling-2-Mini
 powershell -File serve-saluki.ps1       # Saluki-27B
 powershell -File serve-bonsai.ps1       # Ternary Bonsai 2.5 27B
+powershell -File serve-qwen4-35b.ps1    # Qwen4-35B-A3B (UD-Q2_K_XL split GGUF)
 ```
+
+`serve-qwen4-35b.ps1` serves `models\Qwen4-35B-A3B\UD-Q2_K_XL\Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf` (multi-shard GGUF: Shard 2's 10.73 GiB `per_layer_token_embd.weight` stays host-mmap'd with 0 VRAM; `token_embd.weight` stays in pinned host RAM; `blk.40` MTP is skipped in Phase 1) with `IE_KV_Q8=1`, dynamic VMM KV growth, `--chunk 128`, `--draft 0`, and Qwen ChatML + `<think>` handling.
 
 `serve-inkling2.ps1` serves `models\Inkling-2-Mini-Uncensored-IQ3_XXS[-fast].gguf` (`-Model PATH` for another file) with a 96K context, f16 KV, 5 DSpark drafts, the split head and `-Effort high`. `-Ctx 262144` selects the 256K profile. DSpark is used only with `-Kv f16`: `-Kv q8` or `-Kv q4` turn it off. The projector is `models\mmproj-Inkling-2-Mini-Q8_0.gguf`, else `models\mmproj-Inkling-2-Mini-Uncensored-F16.gguf` (`-NoVision` skips it). No disk cache is kept unless `-DiskCache DIR` is given.
 

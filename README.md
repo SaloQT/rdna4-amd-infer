@@ -57,6 +57,11 @@ powershell -File engine\serve-saluki.ps1
 powershell -File engine\serve-bonsai.ps1
 ```
 
+**Qwen4-35B-A3B (`UD-Q2_K_XL`, split GGUF):** 40 layers (30 GDN + 10 full attention), Hyper-Connections (`hc=4`), 256-expert softmax MoE + gated shared expert, and host-mmap'd Engram/PLE table (Shard 2, 10.73 GiB `IQ4_NL`, 0 VRAM). Fits in 16 GB VRAM (~96-98 tok/s decode with `q8`/`f16` KV).
+```powershell
+powershell -File engine\serve-qwen4-35b.ps1
+```
+
 ## Live demo
 
 Unedited 1x recording of Inkling-2-Mini on one RX 9070 XT, rendering a live 3D Rubik's Cube while the same GPU captures the video: **3,882 tokens in 35.6 s (109 tok/s)**.

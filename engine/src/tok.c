@@ -115,7 +115,7 @@ tokenizer *tok_open(const model *m, const gguf_file *g, char *err, size_t errn) 
   if (!m->tok_gpt2 || !m->n_tokens) { snprintf(err, errn, "the vocabulary is not GPT2 byte-level BPE"); return NULL; }
   char *pre = gguf_get_str(g, "tokenizer.ggml.pre");
   int pt;
-  if (pre && !strcmp(pre, "qwen35")) pt = PRE_QWEN35;
+  if (pre && (!strcmp(pre, "qwen35") || !strcmp(pre, "qwen4"))) pt = PRE_QWEN35;
   else if (pre && (!strcmp(pre, "qwen2") || !strcmp(pre, "deepseek-r1-qwen"))) pt = PRE_QWEN2;
   else if (pre && !strcmp(pre, "flint")) pt = PRE_FLINT;
   else if (pre && !strcmp(pre, "dbrx")) pt = PRE_DBRX; /* cl100k / OLMo-2 (Ripple-65B): Qwen2's split, numbers in runs of 1-3 */
@@ -135,7 +135,7 @@ tokenizer *tok_open(const model *m, const gguf_file *g, char *err, size_t errn) 
   tokenizer *t = calloc(1, sizeof *t);
   if (!t) ie_die("tok: out of memory");
   t->pre = pt, t->pre_name = pre;
-  t->ignore_merges = (pt == PRE_INKLING2);
+  t->ignore_merges = (pt == PRE_INKLING2) || (pre && !strcmp(pre, "qwen4"));
   {
     int64_t ig = 0;
     if (gguf_get_int(g, "tokenizer.ggml.ignore_merges", &ig)) t->ignore_merges = (ig != 0);
