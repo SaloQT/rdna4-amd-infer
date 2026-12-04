@@ -8266,6 +8266,24 @@ static void dump_gpu_op(gpu_backend *b, uint32_t i, u32 t) {
   fprintf(stderr, "gop %3u kind %3u layer %2d n %5u |out| %.6g [", i, o->kind, o->layer, n, sqrt(ss));
   for (u32 j = 0; j < n && j < 4; j++) fprintf(stderr, " %.6g", h[j]);
   fprintf(stderr, "]");
+  if (getenv("IE_DUMP_GPU_FULL") && o->kind != OP_QUANT) { /* non-finite values over the whole output, not the window */
+    u32 nf = o->n;
+    if (nf > (g->bufs[ob].size - oo) / 4u) nf = (g->bufs[ob].size - oo) / 4u;
+    float *hf = (float *)malloc((size_t)nf * 4);
+    if (hf) {
+      HIP(H.Memcpy(hf, b->arena + g->bufs[ob].off + off, (size_t)nf * 4, hipMemcpyDeviceToHost));
+      u32 bad = 0, first = 0;
+      double mx = 0.0;
+      for (u32 j = 0; j < nf; j++) {
+        if (!isfinite(hf[j])) {
+          if (!bad) first = j;
+          bad++;
+        } else if (fabs(hf[j]) > mx) mx = fabs(hf[j]);
+      }
+      fprintf(stderr, " full %u bad %u first %u max %.6g", nf, bad, first, mx);
+      free(hf);
+    }
+  }
   if (o->qo >= 0 && o->n % 32u == 0u) { /* fingerprint of the fused Q8 copy */
     const u32 nb = o->n / 32u;
     uint8_t *qh = (uint8_t *)malloc(40u * nb);
