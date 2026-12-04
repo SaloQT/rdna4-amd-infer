@@ -7,7 +7,9 @@
  * row 2e + h in element e. On gfx11 these wrappers trade the missing halves between the two half-waves with
  * v_permlanex16 (identity selects: lane l reads lane l ^ 16), run the gfx11 instruction and put the result back in
  * the gfx12 layout, so the kernels' indexing stays as written. The swaps cost 8-16 extra lane moves per WMMA; native
- * gfx11 tiles are the fast path for prefill. On gfx12 the macros are the plain builtins. */
+ * gfx11 tiles are the fast path for prefill. On gfx12 the macros are the plain builtins.
+ * On gfx11 the header also pins every lane shuffle (permlane, DPP, ds_bpermute, ds_swizzle) to the place the source
+ * writes it: see IE_PIN_V. */
 #ifndef IE_WMMA_COMPAT_H
 #define IE_WMMA_COMPAT_H
 
@@ -30,6 +32,25 @@
 #define IE_WMMA_IU8(sa, a, sb, b, c, cl) __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12((sa), (a), (sb), (b), (c), (cl))
 
 #elif defined(__GFX11__)
+
+/* Lane shuffles run where the source puts them. ROCm 7.1's gfx11 backend sinks v_permlanex16 into the branch that
+ * uses its result: in ie_attn_long, `ls += xrow(ls); if (hl == 0) al_red[1][..] = ls;` ran the shuffle with lanes
+ * 16..31 off, so lanes 0..15 got their own value back and the softmax sums came out doubled. An empty volatile asm on
+ * the result keeps each shuffle ahead of any branch. The function-like macros do not expand inside their own
+ * expansion, so the inner names are the builtins. (readfirstlane/readlane are left alone: their results live in
+ * SGPRs, and readlane ignores the exec mask.) */
+#define IE_PIN_V(x)                         \
+  ({                                        \
+    __typeof__(x) ie_pin_v_ = (x);          \
+    __asm__ volatile("" : "+v"(ie_pin_v_)); \
+    ie_pin_v_;                              \
+  })
+#define __builtin_amdgcn_permlanex16(...) IE_PIN_V(__builtin_amdgcn_permlanex16(__VA_ARGS__))
+#define __builtin_amdgcn_permlane16(...) IE_PIN_V(__builtin_amdgcn_permlane16(__VA_ARGS__))
+#define __builtin_amdgcn_update_dpp(...) IE_PIN_V(__builtin_amdgcn_update_dpp(__VA_ARGS__))
+#define __builtin_amdgcn_mov_dpp(...) IE_PIN_V(__builtin_amdgcn_mov_dpp(__VA_ARGS__))
+#define __builtin_amdgcn_ds_bpermute(...) IE_PIN_V(__builtin_amdgcn_ds_bpermute(__VA_ARGS__))
+#define __builtin_amdgcn_ds_swizzle(...) IE_PIN_V(__builtin_amdgcn_ds_swizzle(__VA_ARGS__))
 
 typedef _Float16 iwc_h8 __attribute__((ext_vector_type(8)));
 typedef _Float16 iwc_h16 __attribute__((ext_vector_type(16)));
