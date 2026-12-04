@@ -297,6 +297,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_HADQ, /* OP_HADQ: the rotated Q8 input of Hadamard-folded weights */
        K_HC_INIT, K_GRMSNORM, K_HC_SILU, K_HC_MIX, K_HC_COMBINE, K_SHEXP_GATE, K_PLE_GATE, K_PLE_CONV,
        K_HC_NORM, K_HC_POST, /* Qwen4 HC blocks fused at decode (qwen4_hc_fuse) */
+       K_GEMV_Q8_X, /* one-token Q8 GEMV, grid-stride on few workgroups, for long rows (gemv_x_groups) */
        K_SALUKI_LORA_B, K_SALUKI_IQ2XXS_TR8, K_SALUKI_ATTN_LONG_MP, K_SALUKI_IQ1S_Q8_TR8, K_SALUKI_GDN1P,
        K_SALUKI_IQ2S_TR8, K_SALUKI_IQ1S_TR8, K_SALUKI_IQ1S_DOWN_TR8, K_SALUKI_LORA_B_T32, K_SALUKI_IQ2XXS_TR9,
        K_SALUKI_LORA_A_T4, K_SALUKI_LORA_A_T1, K_SALUKI_LORA_A_V4,
@@ -451,6 +452,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
                "ie_hc_init", "ie_grmsnorm", "ie_hc_silu", "ie_hc_mix", "ie_hc_combine", "ie_shexp_gate", "ie_ple_gate", "ie_ple_conv",
                "ie_hc_norm", "ie_hc_post",
+               "ie_gemv_q8q8_x",
                "ie_saluki_lora_b", "ie_saluki_iq2xxs_tr8_r4", "ie_saluki_attn_long_mp", "ie_saluki_iq1s_q8_tr8", "ie_saluki_gdn1p",
                "ie_saluki_iq2s_tr8", "ie_saluki_iq1s_tr8", "ie_saluki_iq1s_down_tr8", "ie_saluki_lora_b_t32", "ie_saluki_iq2xxs_tr9",
                "ie_saluki_lora_a_t4", "ie_saluki_lora_a_t1", "ie_saluki_lora_a_v4",
@@ -3186,7 +3188,33 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_hc_fuse = i == K_HC_NORM ? ok : b->has_hc_fuse && ok;
       continue;
     }
+    if (i == K_GEMV_Q8_X) { /* optional: without it every one-token Q8 GEMV is ie_gemv_q8q8 */
+      if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
+      continue;
+    }
     HIP(H.ModuleGetFunction(&b->k[i], b->mod, kname[i]));
+  }
+  { /* IE_HSACO_OVERRIDE=FILE (kernel development): the kernels of a small code object, e.g. one kernel built alone,
+     * replace those of the same name */
+    const char *ov = getenv("IE_HSACO_OVERRIDE");
+    if (ov && *ov) {
+      FILE *of = fopen(ov, "rb");
+      if (!of) ie_die("IE_HSACO_OVERRIDE: cannot open %s", ov);
+      fseek(of, 0, SEEK_END);
+      const long osz = ftell(of);
+      fseek(of, 0, SEEK_SET);
+      char *oimg = malloc((size_t)osz);
+      if (fread(oimg, 1, (size_t)osz, of) != (size_t)osz) ie_die("IE_HSACO_OVERRIDE: cannot read %s", ov);
+      fclose(of);
+      hipModule_t om;
+      HIP(H.ModuleLoadData(&om, oimg));
+      int n = 0;
+      for (int i = 0; i < K_SALUKI_LORA_B; i++) {
+        hipFunction_t f;
+        if (H.ModuleGetFunction(&f, om, kname[i]) == 0) b->k[i] = f, n++;
+      }
+      fprintf(stderr, "IE_HSACO_OVERRIDE: %d kernels from %s\n", n, ov);
+    }
   }
   for (uint32_t i = 0; i < g->n_ops; i++) { /* the graph is fixed: refuse an OP_HADQ that ie_hadq cannot run, before any upload */
     const op *o = &g->ops[i];
@@ -5769,6 +5797,23 @@ static unsigned gemv_groups(u32 rows) {
   const unsigned g = ie_gemv_ngroups(rows);
   return g >= 253u && g <= 256u ? 257u : g;
 }
+/* The grid of ie_gemv_q8q8_x (grid-stride, one row per wave): at most one workgroup per two CUs (one per WGP), IE_GX_WG
+ * to override, IE_GX_WG=0 to turn it off. On the Strix Halo iGPU (gfx1151, 40 CUs, LPDDR5X), 20 workgroups read a
+ * 2048 x 4096 Q8_0 matrix at 224 GB/s, one wave per row (256 workgroups) at 112 GB/s (tools/gemv_bench.py): fewer
+ * concurrent row streams keep the DRAM pages open. For rows of fewer than 64 blocks, too few loads are in flight per
+ * wave; there ie_gemv_q8q8 is faster. */
+static unsigned gemv_x_groups(u32 rows) {
+  static int cap = -1;
+  if (cap < 0) {
+    int cu = 0;
+    const char *e = getenv("IE_GX_WG");
+    cap = e && *e ? atoi(e) : H.DeviceGetAttribute(&cu, 63 /* hipDeviceAttributeMultiprocessorCount */, 0) == 0 && cu > 1 ? cu / 2 : 0;
+    if (cap < 0) cap = 0;
+  }
+  const unsigned g = (rows + 7u) / 8u;
+  if (cap == 0) return 0u; /* off */
+  return (unsigned)cap < g ? (unsigned)cap : g >= 253u && g <= 256u ? 257u : g;
+}
 
 /* Launch op i for token t of a run: tok is its token id, pos its position.
  * For OP_GDN and, when T > 1, OP_GEMV_Q8, one launch does all T tokens (t
@@ -6373,6 +6418,9 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           launch(b, K_INK_GEMV_Q8_BW_R7, gr >= 253u && gr <= 256u ? 257u : gr, ba);
         } else if (b->k[K_INK_GEMV_Q8_MED_R2] && mk_ok_k(K_INK_GEMV_Q8_MED_R2) && rows >= 128u && rows <= 8192u && nb >= 32u && (nb & 7u) == 0u) {
           launch(b, K_INK_GEMV_Q8_MED_R2, (rows + 31u) / 32u, args);
+        } else if (b->k[K_GEMV_Q8_X] && !mk.rec && !NW && nb >= 64u && gemv_x_groups(rows) > 0u) {
+          void *xa[] = {&w0, &w1, &A, &B, &rows, &nb, &bias, &R};
+          launch(b, K_GEMV_Q8_X, gemv_x_groups(rows), xa);
         } else {
           launch(b, K_GEMV_Q8, gemv_groups(rows), args);
         }

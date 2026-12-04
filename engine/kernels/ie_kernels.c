@@ -1108,6 +1108,78 @@ KERNEL ie_gemv_q8q8(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y
   if (nw) gemv_norm_tail(y, rows, nw, ny, nq, eps, count);
 }
 
+/* ie_gemv_q8q8 with GX_R rows per wave (1, 2 or 4), bitwise its result. In ie_gemv_q8q8 a row has 32 lanes; lane L
+ * sums blocks L, L + 32, ... in order, then wave_tree_f adds the lanes: level 1 lane i + lane i + 16, then i + 8,
+ * 4, 2, 1 (lane 0 keeps the sum). Here a row has 32 / GX_R lanes, and lane p keeps the sums of the "lanes"
+ * L = p + (32 / GX_R) j (j < GX_R) of ie_gemv_q8q8 in acc[j]; the tree levels that join lanes of one physical lane
+ * are additions in the lane, the others DPP row_xmask exchanges in the row's lane group. So with few blocks per row
+ * (nb / 32 small) no lane idles, and a wave has GX_R rows of loads in flight. Each lane loads GX_U blocks before
+ * its first dot product. Grid-stride: wave w of the launch does row groups w, w + 8 ngroups, ...; a grid of
+ * one workgroup per WGP (fewer concurrent row streams) reads long rows faster than one wave per row group (hip.c,
+ * gemv_x_groups). */
+#ifndef GX_R
+#define GX_R 1u
+#endif
+#ifndef GX_U
+#define GX_U 4u
+#endif
+static inline float gx_xor(float v, u32 m) { /* the value of lane (this lane ^ m), m < 16 */
+  switch (m) {
+    case 8: return I2F(__builtin_amdgcn_update_dpp(0, F2I(v), 0x168, 0xF, 0xF, true));
+    case 4: return I2F(__builtin_amdgcn_update_dpp(0, F2I(v), 0x164, 0xF, 0xF, true));
+    case 2: return I2F(__builtin_amdgcn_update_dpp(0, F2I(v), 0x162, 0xF, 0xF, true));
+    default: return I2F(__builtin_amdgcn_update_dpp(0, F2I(v), 0x161, 0xF, 0xF, true));
+  }
+}
+KERNEL ie_gemv_q8q8_x(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+                      const G float *bias, const G float *res) {
+#pragma clang fp contract(off) /* the rounding of ie_gemv_q8q8 */
+  const u32 lpr = 32u / GX_R, l = lane(), p = l % lpr;
+  const G u32 *aw = (const G u32 *)xq;
+  const G float *da = (const G float *)(xq + 32u * nb);
+  const u32 nt = (nb + 31u) >> 5; /* blocks of lane 0 of ie_gemv_q8q8 */
+  const u32 wstep = ngroups_x() * 8u;
+  for (u32 wv = wgid() * 8u + (tid() >> 5); wv * GX_R < rows; wv += wstep) {
+  const u32 r = wv * GX_R + l / lpr, rr = r < rows ? r : rows - 1u;
+  float acc[GX_R];
+#pragma unroll
+  for (u32 j = 0; j < GX_R; j++) acc[j] = 0.0f;
+  for (u32 t0 = 0; t0 < nt; t0 += GX_U / GX_R) {
+    u32x4 w0[GX_U], w1[GX_U], a0[GX_U], a1[GX_U];
+    float sc[GX_U];
+    int ok[GX_U];
+#pragma unroll
+    for (u32 k = 0; k < GX_U; k++) { /* block (t0 + k / GX_R) of lane p + lpr (k % GX_R) */
+      const u32 b = p + lpr * (k % GX_R) + 32u * (t0 + k / GX_R);
+      ok[k] = b < nb;
+      const u32 bb = ok[k] ? b : p;
+      const G u32 *wp = qw + ie_q8_dst_word(rr, bb, 0u, nb);
+      w0[k] = *(const G u32x4 *)wp;
+      w1[k] = *(const G u32x4 *)(wp + 4u);
+      a0[k] = *(const G u32x4 *)(aw + bb * 8u);
+      a1[k] = *(const G u32x4 *)(aw + bb * 8u + 4u);
+      sc[k] = (float)qs[ie_q8_dst_scale(rr, bb, nb)] * da[bb];
+    }
+#pragma unroll
+    for (u32 k = 0; k < GX_U; k++) {
+      const u32 wq[8] = {w0[k].x, w0[k].y, w0[k].z, w0[k].w, w1[k].x, w1[k].y, w1[k].z, w1[k].w};
+      const u32 av[8] = {a0[k].x, a0[k].y, a0[k].z, a0[k].w, a1[k].x, a1[k].y, a1[k].z, a1[k].w};
+      const Mem qm = {wq}, am = {av};
+      const int dot = (int)ie_q8q8_block(qm, 0u, am, 0u);
+      if (ok[k]) acc[k % GX_R] = acc[k % GX_R] + sc[k] * (float)dot;
+    }
+  }
+  /* the tree: lanes L and L + 16 (and for GX_R = 4 then L and L + 8) are in one physical lane */
+  float v;
+  if (GX_R == 1u) v = wave_tree_f(acc[0]);
+  else {
+    v = GX_R == 2u ? acc[0] + acc[GX_R - 1u] : (acc[0] + acc[GX_R / 2u]) + (acc[1] + acc[GX_R - 1u]);
+    for (u32 m = lpr >> 1; m >= 1u; m >>= 1) v += gx_xor(v, m);
+  }
+  if (p == 0u && r < rows) y[r] = epilogue(v, r, bias, res);
+  }
+}
+
 /* The same GEMV for T <= 16 tokens (speculative decoding: verify several
  * tokens in one pass; prompt processing in chunks). Each weight block is loaded once and used for every
  * token. For each token the arithmetic and its order are those of
