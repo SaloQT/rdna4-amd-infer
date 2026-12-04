@@ -163,12 +163,14 @@ $(B)/vocab_shortlist_test: tests/vocab_shortlist_test.c $(TEST_SRC) $(HDR) | $(B
 	$(CC) $(CFLAGS) -o $@ tests/vocab_shortlist_test.c $(TEST_SRC) $(LDLIBS)
 $(B)/vision_cache_test: tests/vision_cache_test.c src/vision.c src/vision.h | $(B)
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -o $@ tests/vision_cache_test.c $(LDLIBS) -lpthread -lpng -ljpeg -Wl,--gc-sections
+$(B)/mrope_restore_test: tests/mrope_restore_test.c src/gen.c src/gen.h src/common.c | $(B)
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -o $@ tests/mrope_restore_test.c src/common.c $(LDLIBS) -lpthread -Wl,--gc-sections
 
 MODELS = $(B)/tiny-qwen2.gguf $(B)/tiny-llama.gguf $(B)/tiny-llama-k.gguf $(B)/tiny-flint.gguf
 $(MODELS) &: tools/make_tiny_gguf.py | $(B)
 	$(PYTHON) tools/make_tiny_gguf.py $(B)
 
-test: all $(B)/laws_test $(B)/kernel_test $(B)/ext_test $(B)/vocab_shortlist_test $(B)/vision_cache_test $(B)/cache_check $(MODELS)
+test: all $(B)/laws_test $(B)/kernel_test $(B)/ext_test $(B)/vocab_shortlist_test $(B)/vision_cache_test $(B)/mrope_restore_test $(B)/cache_check $(MODELS)
 	@echo "== laws_test (the laws of laws/ie_laws.cpp on random inputs)"
 	./$(B)/laws_test
 	@echo "== kernel_test (CPU GEMV vs plain dot products, repack vs GGUF)"
@@ -179,6 +181,8 @@ test: all $(B)/laws_test $(B)/kernel_test $(B)/ext_test $(B)/vocab_shortlist_tes
 	./$(B)/vocab_shortlist_test
 	@echo "== vision_cache_test (borrowed vision embeddings are not evicted)"
 	./$(B)/vision_cache_test
+	@echo "== mrope_restore_test (vision RoPE rows do not leak into text)"
+	./$(B)/mrope_restore_test
 	@echo "== tiny qwen2: CPU backend vs numpy reference"
 	./$(B)/ie-run $(B)/tiny-qwen2.gguf --tokens 5,200,17,42,299,256 --n 10 --dump-logits $(B)/qwen2.logits
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) tools/ref_forward.py $(B)/tiny-qwen2.gguf $(B)/qwen2.logits --mode q8 --tol-median 1e-5 --tol 2e-3
