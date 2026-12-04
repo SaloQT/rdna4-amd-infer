@@ -99,6 +99,7 @@ Environment variables that change how the server starts or streams (the cache va
 | `IE_STREAM=0` | Keeps every weight in host memory until the whole model is read, instead of sending each finished layer's matrices to the GPU as the file is loaded |
 | `IE_DRAFT_HEAD=q8` | Keeps the MTP draft head at Q8_0 instead of building the smaller draft head |
 | `IE_DRAFT_VOCAB_DIR` | The folder with the draft-vocabulary shortlist maps that `IE_DRAFT_VOCAB` names (`serve-saluki.ps1` points it at `data\mtp-vocab-pilot\maps\default`) |
+| `IE_DS_W1_HOST=1` | Keeps the DSpark Markov embedding table (`markov.w1.weight`) in pinned host memory instead of VRAM (default: VRAM) |
 | `IE_DRY_TOOL_PAUSE=0` | Keeps the loop penalty active inside tool-call blocks (it is paused there by default) |
 | `IE_HIP_DEVICE=N` | Windows: picks the GPU for `scripts/env-rocm.ps1` (sets `HIP_VISIBLE_DEVICES`); use it on a PC with an integrated GPU when the detection does not find the RX 9070 XT |
 
@@ -147,7 +148,7 @@ The loader reads expert tensors of type `IQ3_XXS`, `IQ4_NL`, `IQ4_XS`, `IQ3_S`, 
 When started with `--mmproj FILE`, `ie-serve` auto-detects the projector architecture from `clip.vision.projector_type` (`qwen3vl` for Qwen3.5/Saluki, `inkling2v` for Inkling-2-Mini) and accepts OpenAI `image_url` content parts (`data:image/...;base64,...` or `file://` URLs). Images are decoded with Windows WIC on Windows and with libpng/libjpeg on Linux, so image input works on every build; PNG and JPEG are supported and any other format is rejected.
 
 - **Inkling-2-Mini (`inkling2v` RDNA4 WMMA):** Uses 10 `gfx1201` WMMA kernels (`kernels/ie_vision_wmma_r14.inc`; `28.8 - 30.1 ms` @ `640x640`, `49.2 - 50.2 ms` @ `1040x1040`, `73.4 - 75.9 ms` @ `1280x1280` with `mmproj-Inkling-2-Mini-Q8_0.gguf`, up to `26.4x` faster than scalar ViT; see the [technical notes](../docs/technical-notes.md)). Double-buffered async H2D streaming borrows the idle LLM prefill arena (`0.00 MiB` persistent VRAM), keeping 64K FP16 and 256K `q4rot` + DSpark + H38 flat within 16 GB VRAM. `serve-inkling2.ps1` auto-detects `models\mmproj-Inkling-2-Mini-Q8_0.gguf` (`-Mmproj PATH` / `-NoVision` overrides).
-- **Prompt & disk caching:** Repeated images hit an 8-slot in-memory vision embedding LRU cache (`vision: cache hit`), and multi-turn follow-ups reuse cached vision KV rows in RAM. Disk checkpoints stop at the first image position so pre-image system prompts remain disk-cached without writing non-reconstructible vision KV rows to disk.
+- **Prompt & disk caching:** Repeated images (keyed by decoded image bytes) hit an 8-slot in-memory vision embedding LRU cache (`vision: cache hit`), and multi-turn follow-ups reuse cached vision KV rows in RAM. Disk checkpoints stop at the first image position so pre-image system prompts remain disk-cached without writing non-reconstructible vision KV rows to disk.
 
 The server builds the prompt from the template in the model file (`--show-template`), without handling tools and images. The description below is for the Qwen ChatML template. Inkling-2-Mini, flint and MiMo v2.6 files get their own renderers in `src/chat.c` (`chat_render_inkling2`, `chat_render_flint`, `chat_render_mimo`); For other models, `IE_CHAT_TEMPLATE=qwen|mimo` overrides the detection of the MiMo template.
 
