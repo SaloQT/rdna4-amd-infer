@@ -16,7 +16,7 @@ typedef struct {
   uint32_t n_tok;  /* nx * ny merged tokens */
   uint32_t nx, ny; /* merged spatial grid (width, height) for 3D IMRoPE */
   uint32_t proj_dim;
-  uint64_t hash;   /* content hash of image + grid (for prompt cache matching) */
+  uint64_t hash;   /* content hash of the encoded image bytes (for prompt cache matching) */
   int owned;       /* 1: free(embd) in vision_emb_free; 0: borrowed from cache */
   struct vis_cache_ent *cache_ent; /* the cache entry of a borrowed embedding (NULL: none) */
 } vision_emb;
