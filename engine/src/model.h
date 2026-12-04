@@ -338,6 +338,9 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter);
 void model_free(model *m);
 /* Host-side Engram/PLE hash + gather from host-mmap'd per_layer_token_embd.weight (0 VRAM). */
 void model_ple_gather(const model *m, const uint32_t *toks, uint32_t pos, uint32_t T, float *out, uint32_t out_stride_f);
+/* After a backend copied the weights to the device: the main file's pages first in line for reclaim, and (Qwen4) the
+ * PLE table read into the page cache in the background. */
+void model_weights_uploaded(const model *m);
 /* Repack GGUF Q4_0 bytes (w->rows, w->cols, w->nb set) into w->qw, w->qs. */
 void repack_q4(mat *w, const uint8_t *src);
 /* A matrix of rows x cols from GGUF bytes of type ttype, as model_load

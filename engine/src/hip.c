@@ -4751,6 +4751,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     if (H.MemGetInfo(&fr, &tot) == 0)
       fprintf(stderr, "gpu: VRAM free after loading: %.0f MB of %.0f MB; %u device allocations\n", fr / 1e6, tot / 1e6, n_dalloc);
   }
+  model_weights_uploaded(m);
   if (b->ink_sp_sync && !b->ink_sp_poisoned) {
     /* Run H17/H16 persistent co-residency probes once at open so first decode/verify step never stalls mid-layer. */
     int probed_any = 0;
