@@ -2121,7 +2121,10 @@ int model_load_dspark(model *m, gguf_file *g) {
   load_mat(&d->mk_rnn_proj, g, "markov.rnn_proj.weight", 3u * r, 2u * r + 2u * d->dim, &wb, 1);
   load_mat(&d->mk_hidden_out, g, "markov.hidden_out.weight", d->dim, r, &wb, 1);
   load_mat(&d->mk_w1, g, "markov.w1.weight", d->vocab, r, &wb, 1);
-  d->mk_w1.host = 1; /* 54.7 MB embedding table (1 row/step): pin in host memory to save VRAM */
+  /* 54.7 MB embedding table (1 row/step): keep it in VRAM by default. Direct GPU reads of the pinned host copy were
+   * followed by intermittent device faults under the DSpark draft/context mix; IE_DS_W1_HOST=1 restores that layout. */
+  const char *w1_host = getenv("IE_DS_W1_HOST");
+  d->mk_w1.host = w1_host && w1_host[0] == '1';
   if (ie_mat_sink) {
     ie_mat_sink(&d->mk_rnn_proj);
     ie_mat_sink(&d->mk_hidden_out);
