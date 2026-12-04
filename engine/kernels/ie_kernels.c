@@ -9128,6 +9128,114 @@ KERNEL ie_shexp_gate(const G float *a, const G float *c, const G float *v, G flo
   for (u32 j = t0; j < n; j += NT) b[j] = a[j] * sg;
 }
 
+/* Qwen4 HC blocks of one token (decode), fused: ie_hc_norm = [ie_hc_combine] + ie_grmsnorm (before the w_down
+ * GEMV), ie_hc_post = ie_hc_silu + the w_up GEMV + ie_hc_mix. Every value uses the arithmetic of the separate
+ * kernels in the same order (the GEMV rows summed as ie_gemv_q8q8 sums them), so the results are bitwise theirs. */
+static LDS u32 hc_xq[64];  /* ie_hc_post: the Q8 values of silu(lo) (int8, four per word) */
+static LDS float hc_xd[8]; /* their block scales */
+static LDS float hc_mx[32];
+
+/* quant_wave into hc_xq / hc_xd (block b; the asum is not needed: both GEMV operands are signed) */
+static inline void hc_quant_lds(float v, u32 b) {
+  const u32 j = lane();
+  const float amax = wave_max_pos(__builtin_fabsf(v));
+  const float d = amax / 127.0f;
+  const int qi = d != 0.0f ? (int)__builtin_roundf(v / d) : 0;
+  ((LDSP i8 *)hc_xq)[b * 32u + j] = (i8)qi;
+  if (j == 0u) hc_xd[b] = d;
+}
+
+/* Grid HC_NH (workgroup s: stream s), block 256, T = 1; the Qwen4 shape, HC_NH = 4 streams of HC_N = 2048.
+ * [ie_hc_combine] + ie_grmsnorm in one launch: c != NULL: res_next = a + c * 2 sigmoid(inj[s] * escale) first;
+ * c == NULL: a is the residual. Then xn = rmsnorm(stream) * nw and its Q8 copy xq (the input of the w_down GEMV),
+ * with the arithmetic of the two kernels in the same order, so bitwise their results. */
+#define HC_NH 4u
+#define HC_N 2048u
+KERNEL ie_hc_norm(const G float *a, const G float *c, const G float *inj, float escale, G float *res_next,
+                  const G float *nw, G float *xn, G u8 *xq, float eps) {
+  const u32 s = wgid(), t0 = tid(), wid = t0 >> 5, l = lane();
+  const u32 kn = HC_N / NT, nbt = (HC_NH * HC_N) >> 5;
+  const float ws = c ? 2.0f * sigmoidf(inj[s] * escale) : 0.0f;
+  float v[HC_N / NT], wv[HC_N / NT];
+  float ss = 0.0f;
+#pragma unroll
+  for (u32 k = 0; k < kn; k++) {
+    const u32 j = s * HC_N + t0 + k * NT;
+    v[k] = c ? a[j] + c[t0 + k * NT] * ws : a[j];
+    wv[k] = nw[j];
+    ss += v[k] * v[k];
+  }
+  ss = wave_sum_all(ss);
+  if (l == 0u) q4_red[wid] = ss;
+  lbarrier();
+  float tot = 0.0f;
+#pragma unroll
+  for (u32 k = 0; k < 8u; k++) tot += q4_red[k];
+  const float r = 1.0f / __builtin_sqrtf(tot / (float)HC_N + eps);
+#pragma unroll
+  for (u32 k = 0; k < kn; k++) {
+    const u32 j = s * HC_N + t0 + k * NT;
+    const float y = v[k] * r * wv[k];
+    if (c) res_next[j] = v[k];
+    xn[j] = y;
+    quant_wave(y, j >> 5, xq, nbt);
+  }
+}
+
+/* Grid n / 32, block 256, T = 1; lo has 256 values (the w_up GEMV: nb = 8, one block per lane, 8 lanes per row) and
+ * there are 4 streams (the 4 lane groups of a wave: stream s = lane / 8). Wave v of workgroup g does dims
+ * d = 32 g + 4 v + k (k < 4): it first issues the loads of their 16 weight rows and of xn, then every workgroup
+ * quantizes silu(lo * sescale) into LDS (ie_hc_silu); the row sums follow the order of ie_gemv_q8q8's wave tree
+ * (lane 0 of each group adds ((a0 + a4) + (a2 + a6)) + ((a1 + a5) + (a3 + a7)), as lane 0 of the full tree does
+ * when only lanes 0-7 hold blocks); then the mix (ie_hc_mix), and wave 0 writes the 32 results and their Q8 block. */
+KERNEL ie_hc_post(const G float *lo, float sescale, const G u32 *qw, const G f16 *qs, const G float *xn,
+                  G float *mixed, G u8 *mq, float mescale, u32 n) {
+  const u32 t0 = tid(), wid = t0 >> 5, l = lane();
+  const u32 s = l >> 3, jb = l & 7u, nb = 8u, d0 = wgid() * 32u + wid * 4u;
+  u32x4 w0[4], w1[4];
+  float sw[4], xv[4][4];
+  for (u32 k = 0; k < 4u; k++) {
+    const u32 r = s * n + d0 + k;
+    const G u32 *wp = qw + ie_q8_dst_word(r, jb, 0u, nb);
+    w0[k] = *(const G u32x4 *)wp;
+    w1[k] = *(const G u32x4 *)(wp + 4u);
+    sw[k] = (float)qs[ie_q8_dst_scale(r, jb, nb)];
+    for (u32 st = 0; st < 4u; st++) xv[k][st] = xn[st * n + d0 + k];
+  }
+  {
+    const float v = lo[t0] * sescale;
+    const float yv = v / (1.0f + __builtin_expf(-v));
+    hc_quant_lds(yv, t0 >> 5);
+  }
+  lbarrier();
+  const LDSP u32 *ap = hc_xq + jb * 8u;
+  const u32 av[8] = {ap[0], ap[1], ap[2], ap[3], ap[4], ap[5], ap[6], ap[7]};
+  const float da = hc_xd[jb];
+  for (u32 k = 0; k < 4u; k++) {
+    const u32 wq[8] = {w0[k].x, w0[k].y, w0[k].z, w0[k].w, w1[k].x, w1[k].y, w1[k].z, w1[k].w};
+    const Mem qm = {wq}, am = {av};
+    const int dot = (int)ie_q8q8_block(qm, 0u, am, 0u);
+    const float sc = sw[k] * da;
+    float g = 0.0f;
+    g += sc * (float)dot;
+    g += shfl_xor_f(g, 4u);
+    g += shfl_xor_f(g, 2u);
+    g += shfl_xor_f(g, 1u);
+    float acc = 0.0f;
+    for (u32 st = 0; st < 4u; st++) {
+      const float gs = I2F(__builtin_amdgcn_readlane(F2I(g), (int)(8u * st)));
+      acc += xv[k][st] * sigmoidf(gs);
+    }
+    if (l == k) hc_mx[wid * 4u + k] = acc * mescale;
+  }
+  lbarrier();
+  if (wid == 0u) {
+    const float v = hc_mx[l];
+    mixed[wgid() * 32u + l] = v;
+    if (mq) quant_wave(v, wgid(), mq, n >> 5);
+  }
+}
+
 /* PLE signed-sqrt per-stream gate: grid (nh, T), block 256. */
 KERNEL ie_ple_gate(const G float *a, const G float *c, const G float *val, G float *b, u32 n, u32 nh, u32 as, u32 cs, u32 vs, u32 bs) {
   const u32 s = wgid(), t0 = tid(), wid = t0 >> 5, l = lane();

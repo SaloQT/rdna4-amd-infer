@@ -296,6 +296,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_GEMV_RAW_Q2_0, K_GEMV_RAW_Q2_0_TR, /* Q2_0: its own pair, outside the raw families' ranges and offsets */
        K_HADQ, /* OP_HADQ: the rotated Q8 input of Hadamard-folded weights */
        K_HC_INIT, K_GRMSNORM, K_HC_SILU, K_HC_MIX, K_HC_COMBINE, K_SHEXP_GATE, K_PLE_GATE, K_PLE_CONV,
+       K_HC_NORM, K_HC_POST, /* Qwen4 HC blocks fused at decode (qwen4_hc_fuse) */
        K_SALUKI_LORA_B, K_SALUKI_IQ2XXS_TR8, K_SALUKI_ATTN_LONG_MP, K_SALUKI_IQ1S_Q8_TR8, K_SALUKI_GDN1P,
        K_SALUKI_IQ2S_TR8, K_SALUKI_IQ1S_TR8, K_SALUKI_IQ1S_DOWN_TR8, K_SALUKI_LORA_B_T32, K_SALUKI_IQ2XXS_TR9,
        K_SALUKI_LORA_A_T4, K_SALUKI_LORA_A_T1, K_SALUKI_LORA_A_V4,
@@ -449,6 +450,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_sconv_ring_store", "ie_rel_attn", "ie_rel_attn_pf", "ie_situ", "ie_logit_cap",
                "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
                "ie_hc_init", "ie_grmsnorm", "ie_hc_silu", "ie_hc_mix", "ie_hc_combine", "ie_shexp_gate", "ie_ple_gate", "ie_ple_conv",
+               "ie_hc_norm", "ie_hc_post",
                "ie_saluki_lora_b", "ie_saluki_iq2xxs_tr8_r4", "ie_saluki_attn_long_mp", "ie_saluki_iq1s_q8_tr8", "ie_saluki_gdn1p",
                "ie_saluki_iq2s_tr8", "ie_saluki_iq1s_tr8", "ie_saluki_iq1s_down_tr8", "ie_saluki_lora_b_t32", "ie_saluki_iq2xxs_tr9",
                "ie_saluki_lora_a_t4", "ie_saluki_lora_a_t1", "ie_saluki_lora_a_v4",
@@ -846,6 +848,7 @@ typedef struct {
   int has_q4k_swiglu;      /* the code object has ie_gemv_q4k_swiglu (fused MAT_Q4K gate+up+SwiGLU+Q8, T <= 16) */
   int has_q20;             /* the code object has ie_gemv_raw_q2_0 and ie_gemv_raw_q2_0_tr (Q2_0 raw weights) */
   int has_hadq;            /* the code object has ie_hadq (OP_HADQ: Hadamard-rotated weights) */
+  int has_hc_fuse;         /* the code object has ie_hc_norm and ie_hc_post (Qwen4 HC blocks fused at decode) */
   int attn_long;           /* use ie_attn_long for the tokens at positions >= long_min (hd 256; IE_ATTN_LONG=0: never) */
   u32 long_min;            /* IE_ATTN_LONG_MIN: the first position that ie_attn_long computes */
   u32 *at_gcount;          /* ie_attn_long: finished splits per group, [token][head][group] (device, zero) */
@@ -3176,6 +3179,11 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     }
     if (i == K_HADQ) { /* optional: only models with Hadamard-rotated weights need it */
       b->has_hadq = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
+      continue;
+    }
+    if (i == K_HC_NORM || i == K_HC_POST) { /* optional: without them the HC ops launch apart */
+      const int ok = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
+      b->has_hc_fuse = i == K_HC_NORM ? ok : b->has_hc_fuse && ok;
       continue;
     }
     HIP(H.ModuleGetFunction(&b->k[i], b->mod, kname[i]));
@@ -11556,6 +11564,67 @@ static u32 bonsai_hadq_fuse(gpu_backend *b, uint32_t i, uint32_t i1, u32 T) {
   return 0u;
 }
 
+/* Qwen4 HC blocks at decode (T = 1, IE_HC_FUSE=0: off): OP_HC_COMBINE OP_GRMSNORM in one launch of ie_hc_norm,
+ * OP_HC_SILU OP_GEMV_Q8 (w_up) OP_HC_MIX in one of ie_hc_post (bitwise the same results). Returns the ops done, 0
+ * when the ops at i are not one of the two shapes. */
+static int hc_fuse_on(void) {
+  static int on = -1;
+  if (on < 0) on = !(getenv("IE_HC_FUSE") && getenv("IE_HC_FUSE")[0] == '0');
+  return on;
+}
+/* ie_hc_norm's workgroups read the combine's inputs while the others write the outputs: they must not share memory
+ * (the plan may give a buffer whose life starts at the norm the place of one that ends at the combine) */
+static int hc_disjoint(const graph *g, const int *in, int nin, const int *out, int nout) {
+  for (int x = 0; x < nin; x++)
+    for (int y = 0; y < nout; y++) {
+      if (in[x] < 0 || out[y] < 0) continue;
+      const buf *p = &g->bufs[in[x]], *q = &g->bufs[out[y]];
+      if (p->off < q->off + q->size && q->off < p->off + p->size) return 0;
+    }
+  return 1;
+}
+static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1) {
+  const graph *g = b->g;
+  const op *o = &g->ops[i];
+#define HP(id, off_) ((id) >= 0 ? (void *)(b->arena + g->bufs[id].off + (off_)) : NULL)
+  if (o->kind == OP_HC_COMBINE) {
+    if (i + 2u > i1) return 0;
+    const op *on = &g->ops[i + 1u];
+    if (on->kind != OP_GRMSNORM || on->a != o->b || on->qo < 0 || on->n != 2048u || on->nh != 4u || o->n != on->n ||
+        o->nh != on->nh || o->aoff || o->boff || o->coff || on->aoff || on->boff) /* ie_hc_norm: HC_N, HC_NH */
+      return 0;
+    const int in[3] = {o->a, o->c, o->gt}, out[3] = {o->b, on->b, on->qo};
+    if (!hc_disjoint(g, in, 3, out, 3)) return 0;
+    void *A = HP(o->a, 0), *C = HP(o->c, 0), *INJ = HP(o->gt, o->gtoff), *RN = HP(o->b, 0), *XN = HP(on->b, 0);
+    void *XQ = HP(on->qo, 0), *NW = b->d[i + 1u].w0;
+    float esc = o->escale, eps = b->m->eps;
+    void *args[] = {&A, &C, &INJ, &esc, &RN, &NW, &XN, &XQ, &eps};
+    tr_span(g, i, 2u);
+    launch(b, K_HC_NORM, on->nh, args);
+    return 2u;
+  }
+  if (o->kind == OP_HC_SILU) {
+    if (i + 3u > i1) return 0;
+    const op *og = &g->ops[i + 1u], *om = &g->ops[i + 2u];
+    if (og->kind != OP_GEMV_Q8 || om->kind != OP_HC_MIX || o->qo < 0 || og->a != o->qo || om->c != og->b) return 0;
+    const mat *w = og->w;
+    u32 n = om->n;
+    if (o->n != 256u || om->nh != 4u || (n & 31u) || w->nb != 8u || w->rows != 4u * n || og->v || og->res >= 0 ||
+        og->boff || og->aoff || o->aoff || om->aoff || om->boff || om->coff || w->lora || w->had || og->nout >= 0 ||
+        b->d[i + 1u].nw)
+      return 0;
+    void *LO = HP(o->a, 0), *QW = b->d[i + 1u].w0, *QS = b->d[i + 1u].w1, *XN = HP(om->a, 0), *MX = HP(om->b, 0);
+    void *MQ = HP(om->qo, 0);
+    float ssc = o->escale, msc = om->escale;
+    void *args[] = {&LO, &ssc, &QW, &QS, &XN, &MX, &MQ, &msc, &n};
+    tr_span(g, i, 3u);
+    launch(b, K_HC_POST, n / 32u, args);
+    return 3u;
+  }
+#undef HP
+  return 0;
+}
+
 /* Run the ops [i0, i1) for T tokens toks at positions pos .. pos + T - 1. */
 static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u32 T, u32 pos, u32 wfrom) {
   const u32 slot = b->slot;
@@ -11670,6 +11739,18 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
     /* Inkling-2 R2 consecutive-op fusions (g09, g10, g11, g12, g13, g14) */
     if (b->m->arch == ARCH_INKLING2 && !nobatch && !gdump_on() && !(chunk && i >= g->i_head && i < g->n_main)) {
       const u32 nf = ink_r2_fuse(b, i, i1, toks, T, pos, slot, wfrom);
+      if (nf) {
+        if (b->prof)
+          for (u32 j = i; j < i + nf; j++)
+            if (j < g->n_main || b->prof == 3) HIP(H.EventRecord(b->pev[j], NULL));
+        i += nf - 1u;
+        continue;
+      }
+    }
+    /* Qwen4 HC blocks at decode: combine + norm in one launch, silu + w_up + mix in another (qwen4_hc_fuse) */
+    if (b->m->arch == ARCH_QWEN4 && T == 1u && b->has_hc_fuse && hc_fuse_on() && !nobatch && !mk.rec && !gdump_on() &&
+        (k == OP_HC_COMBINE || k == OP_HC_SILU)) {
+      const u32 nf = qwen4_hc_fuse(b, i, i1);
       if (nf) {
         if (b->prof)
           for (u32 j = i; j < i + nf; j++)

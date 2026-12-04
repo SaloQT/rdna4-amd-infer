@@ -3644,9 +3644,11 @@ static int moe_block(gb *B, const model *m, const layer *L, int x) {
  *   xn[s, d] = rmsnorm(res_hc[s, :], eps) * w_norm[s, d]
  *   lo_inject[0..lr+hc-1] = W_down_inject @ xn_flat (scaled by 1/hc in OP_HC_SILU / OP_HC_COMBINE)
  *   gate[8192] = W_up @ silu(lo / hc)
- *   mixed[d] = (1/hc) * sum_s (xn[s, d] * sigmoid(gate[s, d])) */
+ *   mixed[d] = (1/hc) * sum_s (xn[s, d] * sigmoid(gate[s, d]))
+ * keep: the inputs of the OP_HC_COMBINE just before (qwen4_hc_combine), kept live through the norm: the GPU backend
+ * runs combine and norm as one launch (ie_hc_norm), whose outputs must not take their place. */
 static int qwen4_hc_mix(gb *B, const model *m, int res_hc, const vec *w_norm, const mat *w_down, const mat *w_up,
-                        int need_q8, int *out_q8, int *out_lo_inj) {
+                        int need_q8, int *out_q8, int *out_lo_inj, int keep[3]) {
   graph *g = B->g;
   const uint32_t dim = m->dim, hc = m->hc_count, hc_dim = m->hc_dim, hc_lr = m->hc_lr;
   const float inv_hc = 1.0f / (float)hc;
@@ -3656,6 +3658,7 @@ static int qwen4_hc_mix(gb *B, const model *m, int res_hc, const vec *w_norm, co
   o = emit(B, OP_GRMSNORM, res_hc, xn_hc, -1);
   o->n = dim, o->nh = hc, o->v = w_norm, o->qo = xn_q8;
   if (xn_q8 >= 0) use_last(B, xn_q8);
+  for (int k = 0; k < 3; k++) use_last(B, keep[k]), keep[k] = -1;
   int lo_inj = matvec(B, w_down, xn_hc, xn_q8, "hc_lo_inj", NULL, -1);
   int lo_silu = new_buf(g, "hc_lo_silu", hc_lr * 4u);
   int lo_q8 = reads_q8(w_up) ? new_buf(g, "hc_lo_q8", (uint32_t)q8_bytes(hc_lr / 32u)) : -1;
@@ -3673,13 +3676,14 @@ static int qwen4_hc_mix(gb *B, const model *m, int res_hc, const vec *w_norm, co
   return mixed;
 }
 
-static int qwen4_hc_combine(gb *B, const model *m, int res_hc, int block_out, int lo_inj) {
+static int qwen4_hc_combine(gb *B, const model *m, int res_hc, int block_out, int lo_inj, int keep[3]) {
   graph *g = B->g;
   int res_next = new_buf(g, "res_hc", m->hc_dim * 4u);
   op *o = emit(B, OP_HC_COMBINE, res_hc, res_next, block_out);
   o->n = m->dim, o->nh = m->hc_count, o->escale = 1.0f / (float)m->hc_count;
   o->gt = lo_inj, o->gtoff = m->hc_lr * 4u;
   use_last(B, lo_inj);
+  keep[0] = res_hc, keep[1] = block_out, keep[2] = lo_inj;
   return res_next;
 }
 
@@ -3765,12 +3769,14 @@ static int qwen4_build(gb *B, const model *m, uint32_t n_ctx, int x, int *out_xq
   int res_hc = new_buf(g, "res_hc", m->hc_dim * 4u);
   op *o = emit(B, OP_HC_INIT, x, res_hc, -1);
   o->n = dim, o->nh = m->hc_count;
+  int keep[3] = {-1, -1, -1};
   for (uint32_t l = 0; l < m->n_layer; l++) {
     const layer *L = &m->l[l];
     B->layer = (int)l;
-    if (L->has_ple) res_hc = qwen4_ple_block(B, m, L, res_hc);
+    if (L->has_ple) res_hc = qwen4_ple_block(B, m, L, res_hc), keep[0] = keep[1] = keep[2] = -1;
     int attn_q8 = -1, attn_lo = -1;
-    int attn_in = qwen4_hc_mix(B, m, res_hc, &L->hc_anorm, &L->hc_adown, &L->hc_aup, layer_in_q8(L), &attn_q8, &attn_lo);
+    int attn_in =
+        qwen4_hc_mix(B, m, res_hc, &L->hc_anorm, &L->hc_adown, &L->hc_aup, layer_in_q8(L), &attn_q8, &attn_lo, keep);
     int attn_out;
     if (L->rec) {
       const uint32_t inner = m->n_vh * m->sd, cd = m->conv_dim;
@@ -3789,15 +3795,16 @@ static int qwen4_build(gb *B, const model *m, uint32_t n_ctx, int x, int *out_xq
     } else {
       attn_out = attn_block(B, m, L, -1, attn_in, attn_q8, n_ctx);
     }
-    res_hc = qwen4_hc_combine(B, m, res_hc, attn_out, attn_lo);
+    res_hc = qwen4_hc_combine(B, m, res_hc, attn_out, attn_lo, keep);
 
     int ffn_q8 = -1, ffn_lo = -1;
-    int ffn_in = qwen4_hc_mix(B, m, res_hc, &L->hc_fnorm, &L->hc_fdown, &L->hc_fup, 1, &ffn_q8, &ffn_lo);
+    int ffn_in = qwen4_hc_mix(B, m, res_hc, &L->hc_fnorm, &L->hc_fdown, &L->hc_fup, 1, &ffn_q8, &ffn_lo, keep);
     int ffn_out = qwen4_moe_block(B, m, L, ffn_in, ffn_q8);
-    res_hc = qwen4_hc_combine(B, m, res_hc, ffn_out, ffn_lo);
+    res_hc = qwen4_hc_combine(B, m, res_hc, ffn_out, ffn_lo, keep);
   }
   B->layer = -1;
-  return qwen4_hc_mix(B, m, res_hc, &m->out_hc_norm, &m->out_hc_down, &m->out_hc_up, reads_q8(&m->out), out_xq, NULL);
+  return qwen4_hc_mix(B, m, res_hc, &m->out_hc_norm, &m->out_hc_down, &m->out_hc_up, reads_q8(&m->out), out_xq, NULL,
+                      keep);
 }
 
 /* The DFlash ops (see model.h): the context section, then the block. */
