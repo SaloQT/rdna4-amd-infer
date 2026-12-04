@@ -8,7 +8,7 @@
 
 #include "gguf.h"
 
-enum { ARCH_LLAMA = 0, ARCH_QWEN2 = 1, ARCH_QWEN35 = 2, ARCH_FLINT = 3, ARCH_RICURSIVE = 4, ARCH_INKLING2 = 5 };
+enum { ARCH_LLAMA = 0, ARCH_QWEN2 = 1, ARCH_QWEN35 = 2, ARCH_FLINT = 3, ARCH_RICURSIVE = 4, ARCH_INKLING2 = 5, ARCH_QWEN4 = 6 };
 enum { ROPE_NORM = 0, ROPE_NEOX = 1 }; /* NORM: pairs (2i, 2i+1); NEOX: (i, i + hd/2) */
 
 /* A weight matrix: rows x cols, y = W x. */
@@ -120,6 +120,14 @@ typedef struct {
   vec q_clip, rel_clip, rel_bias;
   vec attn_res_q, ffn_res_q;
   ink_loop_ctrl loop[4]; /* 0: q/attn, 1: k, 2: v, 3: mlp */
+  /* qwen4 (qwen4exp): gated shared expert, Hyper-Connections (HC), and Engram/PLE */
+  vec shexp_gate;
+  vec hc_anorm, hc_fnorm;
+  mat hc_adown, hc_aup, hc_fdown, hc_fup;
+  int has_ple;
+  uint32_t pli;
+  mat ple_key, ple_val;
+  vec ple_conv, ple_nkey, ple_nqry, ple_nconv;
 } layer;
 
 /* DFlash 2 drafter (z-lab/dflash, a separate GGUF, architecture "dflash"):
@@ -180,9 +188,21 @@ typedef struct {
    * values), conv window; conv_dim = 2 * n_kh * sd + n_vh * sd. */
   uint32_t n_kh, n_vh, sd, d_conv, conv_dim;
   /* flint MoE: experts, experts per token, expert FFN, shared expert FFN;
-   * the routing weights are normalized and scaled by escale */
+   * the routing weights are normalized and scaled by escale.
+   * moe_softmax: 1 for softmax routing (qwen4), 0 for sigmoid (flint/inkling2).
+   * gdn_sigmoid: 1 for sigmoid(z) GDN output gate (qwen4), 0 for silu(z) (qwen35). */
   uint32_t n_exp, n_used, eff, sff;
   float escale;
+  int moe_softmax, gdn_sigmoid;
+  /* qwen4 Hyper-Connections (HC) and Engram/PLE */
+  uint32_t hc_count, hc_lr, hc_dim;
+  vec out_hc_norm;
+  mat out_hc_down, out_hc_up;
+  uint32_t n_ple, ple_ngram, ple_hpn, ple_n_heads, ple_hd, ple_dim, ple_conv_k, ple_eos, ple_img;
+  uint64_t ple_mult[8], ple_head_off[32], ple_head_vocab[32];
+  const uint8_t *ple_data; /* host-mmap'd per_layer_token_embd.weight (0 VRAM) */
+  uint32_t ple_type, ple_row_bytes;
+  uint64_t ple_rows;
   /* ricursive: the embedding row scale (0: none, a folded checkpoint) and the
    * FFN clamp bound (0: none) */
   float emb_scale, swiglu_clamp;
@@ -316,6 +336,8 @@ extern void (*ie_mat_sink)(mat *w);
 void model_load(model *m, gguf_file *g);
 void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter);
 void model_free(model *m);
+/* Host-side Engram/PLE hash + gather from host-mmap'd per_layer_token_embd.weight (0 VRAM). */
+void model_ple_gather(const model *m, const uint32_t *toks, uint32_t pos, uint32_t T, float *out, uint32_t out_stride_f);
 /* Repack GGUF Q4_0 bytes (w->rows, w->cols, w->nb set) into w->qw, w->qs. */
 void repack_q4(mat *w, const uint8_t *src);
 /* A matrix of rows x cols from GGUF bytes of type ttype, as model_load
@@ -435,6 +457,23 @@ enum {
    *      (escale = ie_hadq_scale(hbs), set by the graph).
    * Tokens: as OP_QUANT, token t reads a + t * bufs[a].stride and writes b + t * bufs[b].stride. */
   OP_HADQ,
+  /* qwen4 Hyper-Connections (HC) and Engram/PLE ops:
+   *  OP_HC_INIT:    b[s * n + d] = a[d] for s < nh, d < n.
+   *  OP_GRMSNORM:   nh independent groups of n floats: b[s*n + d] = rmsnorm(a[s*n..], eps) * v[s*n + d]; optional Q8 in qo.
+   *  OP_HC_SILU:    b[i] = silu(a[i] * escale) for i < n; optional Q8 in qo.
+   *  OP_HC_MIX:     b[d] = escale * sum_{s < nh} a[s*n + d] * sigmoid(c[s*n + d]) for d < n; optional Q8 in qo.
+   *  OP_HC_COMBINE: w[s] = 2 * sigmoid(gt[gtoff/4 + s] * escale); b[s*n + d] = a[s*n + d] + c[d] * w[s].
+   *  OP_SHEXP_GATE: sg = sigmoid(dot(c[0..n-1], v[0..n-1])); b[i] = a[i] * sg for i < n.
+   *  OP_PLE_GATE:   per-stream dot_s = dot(a[s], c[s]) / sqrt(n); g_s = sigmoid(sgn(dot_s)*sqrt(max(|dot_s|, 1e-6))); b[s,d] = gt[d] * g_s.
+   *  OP_PLE_CONV:   dilated causal depthwise conv1d (kern=4, dilation=nh, ring slot scoff) + SiLU + res + c -> b. */
+  OP_HC_INIT,
+  OP_GRMSNORM,
+  OP_HC_SILU,
+  OP_HC_MIX,
+  OP_HC_COMBINE,
+  OP_SHEXP_GATE,
+  OP_PLE_GATE,
+  OP_PLE_CONV,
 };
 
 typedef struct {
@@ -568,6 +607,7 @@ typedef struct {
   uint32_t n_mtp, i_dfc, i_dfb;
   int df_feat, df_logits, df_sel;
   int ds_feat; /* DSpark: 4 target layer hidden states [4 * dim] per token (-1: none) */
+  int ple_emb; /* qwen4: host-gathered PLE embeddings [ple_dim] per token (-1: none) */
   uint32_t visit_start[64]; /* R35 inkling2: op index where logical visit il (0..n_visits_rec-1) begins */
   uint32_t n_visits_rec;
   /* IE_DF_CAPTURE only (else -1): the drafter's context input for every

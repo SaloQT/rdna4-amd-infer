@@ -44,6 +44,9 @@ typedef struct {
 typedef struct {
   void *map;
   uint64_t size;
+  void **extra_maps;     /* additional shards for split GGUF (split.count > 1) */
+  uint64_t *extra_sizes;
+  uint32_t n_extra;
   uint32_t version;
   uint64_t n_kv, n_tensors;
   gguf_kv *kv;

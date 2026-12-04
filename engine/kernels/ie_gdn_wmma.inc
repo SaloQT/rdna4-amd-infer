@@ -543,7 +543,9 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
           s2 += ov[q] * ov[q];
         }
         s2 = wave_sum_all(s2);
-        const float r = 1.0f / __builtin_sqrtf(s2 / 128.0f + eps);
+        const int sig_z = eps < 0.0f;
+        const float aeps = sig_z ? -eps : eps;
+        const float r = 1.0f / __builtin_sqrtf(s2 / 128.0f + aeps);
         const G float *in_z = in + (unsigned long)(t0 + rt) * is + cd + h * 128u;
         G float *out_r = out ? (out + (unsigned long)(t0 + rt) * os + h * 128u) : (G float *)0;
         G u8 *oq_r = oq ? (oq + (unsigned long)(t0 + rt) * qs) : (G u8 *)0;
@@ -551,7 +553,8 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
         for (u32 q = 0; q < 4u; q++) {
           const u32 jj = 32u * q + l;
           const float z = in_z[jj];
-          const float y = ov[q] * r * nw_q[q] * (z / (1.0f + __builtin_expf(-z)));
+          const float zg = sig_z ? (1.0f / (1.0f + __builtin_expf(-z))) : (z / (1.0f + __builtin_expf(-z)));
+          const float y = ov[q] * r * nw_q[q] * zg;
           if (out_r) out_r[jj] = y;
           if (oq_r) quant_wave(y, (h * 128u + 32u * q) >> 5, oq_r, nb_tot);
         }

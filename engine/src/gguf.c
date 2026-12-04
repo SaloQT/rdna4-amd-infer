@@ -112,6 +112,8 @@ uint64_t ggml_nbytes(uint32_t type, uint64_t n) {
     case GGML_F16: return ggml_nb_mul(n, 2);
     case GGML_BF16: return ggml_nb_mul(n, 2);
     case GGML_Q4_0: return n % 32 ? 0 : ggml_nb_mul(n / 32, 18);
+    case GGML_Q5_0: return n % 32 ? 0 : ggml_nb_mul(n / 32, 22);
+    case GGML_Q5_1: return n % 32 ? 0 : ggml_nb_mul(n / 32, 24);
     case GGML_Q8_0: return n % 32 ? 0 : ggml_nb_mul(n / 32, 34);
     case GGML_Q4_K: return n % 256 ? 0 : ggml_nb_mul(n / 256, 144);
     case GGML_Q5_K: return n % 256 ? 0 : ggml_nb_mul(n / 256, 176);
@@ -137,6 +139,8 @@ const char *ggml_type_name(uint32_t type) {
     case GGML_F16: return "F16";
     case GGML_BF16: return "BF16";
     case GGML_Q4_0: return "Q4_0";
+    case GGML_Q5_0: return "Q5_0";
+    case GGML_Q5_1: return "Q5_1";
     case GGML_Q8_0: return "Q8_0";
     case GGML_Q4_K: return "Q4_K";
     case GGML_Q5_K: return "Q5_K";
@@ -262,6 +266,92 @@ void gguf_open(gguf_file *g, const char *path) {
       ie_die("%s: tensor %s is outside the file", path, t->name);
     t->data = (const uint8_t *)g->map + g->data_off + t->offset;
   }
+
+  /* Split GGUF (split.count > 1): mmap sibling shards -00002-of-NNNNN.gguf .. and append their tensors. */
+  int64_t split_count = 0, split_no = 0;
+  if (gguf_get_int(g, "split.count", &split_count) && split_count > 1) {
+    if (gguf_get_int(g, "split.no", &split_no) && split_no != 0)
+      ie_die("%s: split GGUF must be opened from shard 1 (split.no=%lld)", path, (long long)split_no);
+    if (split_count > 99999) ie_die("%s: bad split.count %lld", path, (long long)split_count);
+    char want[32];
+    snprintf(want, sizeof want, "-00001-of-%05u.gguf", (unsigned)split_count);
+    size_t plen = strlen(path), wlen = strlen(want);
+    if (plen <= wlen || strcmp(path + plen - wlen, want) != 0)
+      ie_die("%s: split.count=%lld but path does not end with %s", path, (long long)split_count, want);
+    g->extra_maps = calloc((size_t)(split_count - 1), sizeof(void *));
+    g->extra_sizes = calloc((size_t)(split_count - 1), sizeof(uint64_t));
+    if (!g->extra_maps || !g->extra_sizes) ie_die("out of memory");
+    char *spath = malloc(plen + 16);
+    if (!spath) ie_die("out of memory");
+    for (int64_t s = 1; s < split_count; s++) {
+      memcpy(spath, path, plen - wlen);
+      snprintf(spath + plen - wlen, wlen + 16, "-%05u-of-%05u.gguf", (unsigned)(s + 1), (unsigned)split_count);
+      int sfd = open(spath, O_RDONLY);
+      if (sfd < 0) ie_die("cannot open split shard %s", spath);
+      struct stat sst;
+      if (fstat(sfd, &sst) != 0) ie_die("cannot stat split shard %s", spath);
+      uint64_t ssize = (uint64_t)sst.st_size;
+      void *smap = mmap(NULL, ssize ? ssize : 1, PROT_READ, MAP_PRIVATE, sfd, 0);
+      close(sfd);
+      if (smap == MAP_FAILED) ie_die("cannot mmap split shard %s", spath);
+      g->extra_maps[g->n_extra] = smap;
+      g->extra_sizes[g->n_extra] = ssize;
+      g->n_extra++;
+
+      rd sr = {smap, 0, ssize, spath};
+      if (rd_n(&sr, 4) != 0x46554747u) ie_die("%s: not a GGUF file", spath);
+      uint32_t sver = (uint32_t)rd_n(&sr, 4);
+      if (sver != 3) ie_die("%s: GGUF version %u (only v3 is supported)", spath, sver);
+      uint64_t sn_t = rd_n(&sr, 8);
+      uint64_t sn_kv = rd_n(&sr, 8);
+      if (sn_kv > ssize / 8 || sn_t > ssize / 8) ie_die("%s: bad counts", spath);
+      uint32_t s_align = 32;
+      for (uint64_t i = 0; i < sn_kv; i++) {
+        gguf_str kstr = rd_str(&sr);
+        uint32_t ktype = (uint32_t)rd_n(&sr, 4);
+        gguf_kv tmp = {0};
+        rd_value(&sr, ktype, &tmp, 0);
+        if (kstr.n == 17 && memcmp(kstr.p, "general.alignment", 17) == 0 && ktype == GGUF_U32)
+          s_align = (uint32_t)tmp.v.u;
+        free(tmp.arr_str);
+      }
+      if (s_align == 0 || (s_align & (s_align - 1))) ie_die("%s: bad alignment %u", spath, s_align);
+      if (sn_t > 0) {
+        uint64_t base = g->n_tensors;
+        gguf_tensor *nt = realloc(g->t, (size_t)(base + sn_t) * sizeof(gguf_tensor));
+        if (!nt) ie_die("out of memory");
+        g->t = nt;
+        memset(g->t + base, 0, (size_t)sn_t * sizeof(gguf_tensor));
+        for (uint64_t i = 0; i < sn_t; i++) {
+          gguf_tensor *t = &g->t[base + i];
+          t->name = dup_str(rd_str(&sr));
+          t->n_dims = (uint32_t)rd_n(&sr, 4);
+          if (t->n_dims < 1 || t->n_dims > 4) ie_die("%s: tensor %s has %u dims", spath, t->name, t->n_dims);
+          uint64_t n = 1;
+          for (int d = 0; d < 4; d++) t->ne[d] = 1;
+          for (uint32_t d = 0; d < t->n_dims; d++) {
+            t->ne[d] = rd_n(&sr, 8);
+            if (t->ne[d] && n > UINT64_MAX / t->ne[d]) ie_die("%s: tensor %s too large", spath, t->name);
+            n *= t->ne[d];
+          }
+          t->type = (uint32_t)rd_n(&sr, 4);
+          t->offset = rd_n(&sr, 8);
+          t->nbytes = ggml_nbytes(t->type, n);
+        }
+        uint64_t s_data_off = (sr.pos + s_align - 1) / s_align * s_align;
+        for (uint64_t i = 0; i < sn_t; i++) {
+          gguf_tensor *t = &g->t[base + i];
+          if (t->nbytes == 0) continue;
+          if (t->offset % s_align) ie_die("%s: tensor %s is not aligned", spath, t->name);
+          if (s_data_off > ssize || t->offset > ssize - s_data_off || t->nbytes > ssize - s_data_off - t->offset)
+            ie_die("%s: tensor %s is outside the file", spath, t->name);
+          t->data = (const uint8_t *)smap + s_data_off + t->offset;
+        }
+        g->n_tensors += sn_t;
+      }
+    }
+    free(spath);
+  }
   gguf_ht_build(g);
 }
 
@@ -322,6 +412,10 @@ void gguf_close(gguf_file *g) {
   free(g->kv);
   free(g->t);
   munmap(g->map, g->size ? g->size : 1);
+  for (uint32_t i = 0; i < g->n_extra; i++)
+    munmap(g->extra_maps[i], g->extra_sizes[i] ? g->extra_sizes[i] : 1);
+  free(g->extra_maps);
+  free(g->extra_sizes);
   memset(g, 0, sizeof *g);
 }
 
