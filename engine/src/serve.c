@@ -125,6 +125,9 @@ static int MIMO;
 /* Inkling-2 (ARCH_INKLING2): chat_render_inkling2; model emits <|message_model|> + <|content_*|> blocks
  * ending with <|end_message|>, turn terminated by <|content_model_end_sampling|> (200006). */
 static int INKLING2;
+/* Qwen4 (ARCH_QWEN4): chat_render_qwen4 (the model's own encoder: exact parts, its four efforts); the prompt ends
+ * with <think> (no newline), and </think> after it when the effort is off */
+static int QWEN4;
 static int EFFORT_SET;
 static int64_t THINK_ID = -1;
 static int64_t THINK_END_ID = -1; /* </think>: the loop penalty starts new spans after it */
@@ -1011,11 +1014,12 @@ static void run_job(job *j) {
       sse_chunk(j, NULL, 0, NULL); /* the role */
     }
   }
-  j->think_end = j->think ? -1 : 0, j->tc_at = -1, j->rp = 8;
+  j->think_end = j->think ? -1 : 0, j->tc_at = -1, j->rp = QWEN4 ? 7 : 8;
   j->tcs_pos = (size_t)-1, j->tcs_st = 0, j->tcs_k = 0, j->tcs_off = 0;
   snprintf(j->tcs_idp, sizeof j->tcs_idp, "call_%lx%lu_", (unsigned long)T_START, j->rid);
   sb_add(&j->all, "", 0);
-  if (j->think) sb_add(&j->all, "<think>\n", 8); /* the prompt opened <think>: the client sees the whole block (Open WebUI folds it) */
+  if (j->think) /* the prompt opened <think>: the client sees the whole block (Open WebUI folds it) */
+    sb_add(&j->all, QWEN4 ? "<think>" : "<think>\n", QWEN4 ? 7 : 8);
   flush_text(j, 0);
   j->gp.emit = on_tokens, j->gp.ctx = j;
   gen_stats st;
@@ -1249,6 +1253,7 @@ static void *engine_main(void *arg) {
   if (!gguf_get_int(&G, "tokenizer.ggml.eos_token_id", &eos)) eos = -1;
   FLINT = M.arch == ARCH_FLINT;
   INKLING2 = M.arch == ARCH_INKLING2;
+  QWEN4 = M.arch == ARCH_QWEN4;
   if (!O.chunk && getenv("IE_CHUNK")) O.chunk = (uint32_t)atoi(getenv("IE_CHUNK"));
   if (!O.chunk) O.chunk = INKLING2 ? 1024u : 512u;
   if (O.chunk < 1u || O.chunk > 1024u) ie_die("--chunk: 1 to 1024");
@@ -1275,9 +1280,10 @@ static void *engine_main(void *arg) {
   } else {
     char *tpl = gguf_get_str(&G, "tokenizer.chat_template");
     const char *ct = getenv("IE_CHAT_TEMPLATE"); /* qwen or mimo: overrides the detection */
-    MIMO = ct ? !strcmp(ct, "mimo") : tpl && strstr(tpl, "mimo_audio_start") && strstr(tpl, "render_assistant_message");
+    MIMO = !QWEN4 && (ct ? !strcmp(ct, "mimo") : tpl && strstr(tpl, "mimo_audio_start") && strstr(tpl, "render_assistant_message"));
     free(tpl);
     if (MIMO) THINK_ID = tok_find(TK, "<think>"), fprintf(stderr, "ie-serve: chat template MiMo v2.6\n");
+    if (QWEN4) fprintf(stderr, "ie-serve: chat encoder Qwen4\n");
     IM_START = tok_find(TK, "<|im_start|>"), IM_END = tok_find(TK, "<|im_end|>");
     if (IM_START < 0 || IM_END < 0) ie_die("the vocabulary has no <|im_start|> or <|im_end|> (ChatML)");
     STOP_IDS[0] = eos, STOP_IDS[1] = IM_END, STOP_IDS[2] = tok_find(TK, "<|endoftext|>");
@@ -1659,8 +1665,58 @@ static void prefix_resolve_all(const tok_ids *out, uint32_t start, const size_t 
     if (dsts[m] && bpos >= offs[m]) *dsts[m] = out->n;
 }
 
+/* The cache boundaries inside text part s of the system message, whose tokens are out->v[start ..): the end of the
+ * tool list, and for an agent's long system prompt the places where its per-session sections begin. */
+static void sys_text_pins(const chat_prompt *p, const chat_seg *s, const tok_ids *out, uint32_t start, gen_params *gp,
+                          uint32_t *prefix, int agent) {
+  const char *text = p->text.p + s->off;
+  size_t offs[4];
+  uint32_t *dsts[4];
+  int nm = 0;
+  if (p->tools_end > s->off && p->tools_end <= s->off + s->n) {
+    offs[nm] = p->tools_end - s->off;
+    dsts[nm++] = &gp->tools_end;
+  }
+  if (s->n > 1024) {
+    if (agent == AGENT_OPENCODE) {
+      size_t o;
+      if (!prefix[0] && (o = prefix_boundary_off(text, s->n, "</available_skills>", 1))) offs[nm] = o, dsts[nm++] = &prefix[0];
+      if (!prefix[1] && (o = prefix_boundary_off(text, s->n, "\n<env>", 0))) offs[nm] = o, dsts[nm++] = &prefix[1];
+    } else {
+      size_t o;
+      if (!prefix[0] && (o = prefix_boundary_off(text, s->n, "\n<skills>", 0))) offs[nm] = o, dsts[nm++] = &prefix[0];
+      if (!prefix[1] && (o = prefix_boundary_off(text, s->n, "\n<project-context>", 0))) offs[nm] = o, dsts[nm++] = &prefix[1];
+      if (!prefix[2] && (o = prefix_boundary_off(text, s->n, "\n<memories>", 0))) offs[nm] = o, dsts[nm++] = &prefix[2];
+    }
+  }
+  if (nm) prefix_resolve_all(out, start, offs, dsts, nm);
+}
+
 static void prompt_tokens(const chat_prompt *p, tok_ids *out, gen_params *gp, int agent, uint32_t *img_slots) {
   uint32_t *prefix = agent ? gp->prefix : NULL;
+  if (p->exact) { /* chat_render_qwen4: each part on its own; markup with its control tokens, data without */
+    int lead_sys = 1, in_sys = 0; /* in_sys: inside one of the system turns that open the prompt */
+    for (size_t i = 0; i < p->n_seg; i++) {
+      const chat_seg *s = &p->seg[i];
+      const char *text = p->text.p + s->off;
+      const uint32_t start = out->n;
+      if (s->kind == SEG_CTRL) {
+        if (s->n >= 12 && !memcmp(text, "<|im_start|>", 12)) {
+          in_sys = lead_sys && s->n >= 19 && !memcmp(text + 12, "system\n", 7);
+          lead_sys = in_sys;
+          if (s->n >= 17 && !memcmp(text + 12, "user\n", 5)) gp->last_user = start;
+        } else if (in_sys && s->n >= 10 && !memcmp(text, "<|im_end|>", 10)) {
+          gp->sys_end = start, in_sys = 0;
+          if (agent == AGENT_OPENCODE) prefix[2] = start;
+        }
+        tok_encode_seg(TK, text, s->n, 1, out);
+      } else {
+        tok_encode_seg(TK, text, s->n, 0, out);
+        if (prefix && in_sys) sys_text_pins(p, s, out, start, gp, prefix, agent);
+      }
+    }
+    return;
+  }
   if (FLINT) { /* the whole text with the control tokens (see chat_render_flint) */
     tok_encode_seg(TK, p->text.p, p->text.n, 1, out);
     return;
@@ -1706,30 +1762,8 @@ static void prompt_tokens(const chat_prompt *p, tok_ids *out, gen_params *gp, in
       tok_ids_push(out, (uint32_t)VISION_END_ID);
     } else {
       const uint32_t start = out->n;
-      const char *text = p->text.p + s->off;
-      tok_encode_seg(TK, text, s->n, 0, out);
-      if (prefix && in_sys) {
-        size_t offs[4];
-        uint32_t *dsts[4];
-        int nm = 0;
-        if (p->tools_end > s->off && p->tools_end <= s->off + s->n) {
-          offs[nm] = p->tools_end - s->off;
-          dsts[nm++] = &gp->tools_end;
-        }
-        if (s->n > 1024) {
-          if (agent == AGENT_OPENCODE) {
-            size_t o;
-            if (!prefix[0] && (o = prefix_boundary_off(text, s->n, "</available_skills>", 1))) offs[nm] = o, dsts[nm++] = &prefix[0];
-            if (!prefix[1] && (o = prefix_boundary_off(text, s->n, "\n<env>", 0))) offs[nm] = o, dsts[nm++] = &prefix[1];
-          } else {
-            size_t o;
-            if (!prefix[0] && (o = prefix_boundary_off(text, s->n, "\n<skills>", 0))) offs[nm] = o, dsts[nm++] = &prefix[0];
-            if (!prefix[1] && (o = prefix_boundary_off(text, s->n, "\n<project-context>", 0))) offs[nm] = o, dsts[nm++] = &prefix[1];
-            if (!prefix[2] && (o = prefix_boundary_off(text, s->n, "\n<memories>", 0))) offs[nm] = o, dsts[nm++] = &prefix[2];
-          }
-        }
-        if (nm) prefix_resolve_all(out, start, offs, dsts, nm);
-      }
+      tok_encode_seg(TK, p->text.p + s->off, s->n, 0, out);
+      if (prefix && in_sys) sys_text_pins(p, s, out, start, gp, prefix, agent);
     }
   }
 }
@@ -1788,6 +1822,11 @@ static void handle_chat(int fd, const request *r) {
   const jval *ef = json_get(root, "reasoning_effort");
   if (!ef || ef->t == J_NULL) ef = json_get(kw, "reasoning_effort");
   if (ef && ef->t == J_STR) effort = ef->str;
+  const char *q4_effort = NULL;
+  if (QWEN4) {
+    q4_effort = chat_qwen4_effort(think, ef && ef->t == J_STR ? ef->str : EFFORT_SET ? O.effort : NULL);
+    think = strcmp(q4_effort, "off") != 0;
+  }
   const char *ink_eff_str = NULL;
   int ink_think = think;
   if (INKLING2) {
@@ -1829,6 +1868,7 @@ static void handle_chat(int fd, const request *r) {
   if (FLINT      ? !chat_render_flint(json_get(root, "messages"), tools, &cp, err, sizeof err)
       : MIMO     ? !chat_render_mimo(json_get(root, "messages"), tools, think, &cp, err, sizeof err)
       : INKLING2 ? !chat_render_inkling2(json_get(root, "messages"), tools, ef, ink_eff_str, VIS != NULL, &cp, err, sizeof err)
+      : QWEN4    ? !chat_render_qwen4(json_get(root, "messages"), tools, q4_effort, &cp, err, sizeof err)
                  : !chat_render_vis(json_get(root, "messages"), tools, think, effort, VIS != NULL, &cp, err, sizeof err)) {
     http_error(fd, 400, "invalid_request_error", "%s", err);
     goto bad;
