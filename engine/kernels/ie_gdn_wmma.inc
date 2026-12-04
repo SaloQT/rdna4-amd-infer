@@ -94,9 +94,9 @@ static inline void gw_split_f8(gw_f8 x, gw_bf8 *hi, gw_bf8 *lo) {
 }
 
 static inline gw_f8 gw_wmma_pair(gw_bf8 ah, gw_bf8 al, gw_bf8 bh, gw_bf8 bl, gw_f8 acc) {
-  acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ah, bh, acc);
-  acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ah, bl, acc);
-  acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(al, bh, acc);
+  acc = IE_WMMA_BF16(ah, bh, acc);
+  acc = IE_WMMA_BF16(ah, bl, acc);
+  acc = IE_WMMA_BF16(al, bh, acc);
   return acc;
 }
 

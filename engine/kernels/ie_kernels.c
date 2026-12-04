@@ -13,6 +13,7 @@
  * does not accept amdgpu_flat_work_group_size in C). */
 #include "../core/ie_core.h"
 #include "../core/ie_ext.h"
+#include "ie_wmma_compat.h" /* IE_WMMA_*: the WMMA builtins of gfx12, or their gfx11 equivalents */
 
 #define G __attribute__((address_space(1))) /* global memory */
 #define LDS __attribute__((address_space(3), loader_uninitialized))
@@ -174,7 +175,7 @@ static inline void barrier(void) {
  * flight (barrier() waits for them and invalidates the L0 cache). For
  * kernels whose threads do not exchange data through global memory. */
 static inline void lbarrier(void) {
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_ASM_WAIT_DS ::: "memory");
   __builtin_amdgcn_s_barrier();
   __asm__ volatile("" ::: "memory");
 }
@@ -1435,11 +1436,11 @@ KERNEL ie_gemm_q8(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, 
 #pragma unroll
       for (u32 i = 0; i < GM_WI; i++)
 #pragma unroll
-        for (u32 j = 0; j < GM_WJ; j++) c[i][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a0[i], 1, b0[j], zm, 0);
+        for (u32 j = 0; j < GM_WJ; j++) c[i][j] = IE_WMMA_IU8(1, a0[i], 1, b0[j], zm, 0);
 #pragma unroll
       for (u32 i = 0; i < GM_WI; i++)
 #pragma unroll
-        for (u32 j = 0; j < GM_WJ; j++) c[i][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1[i], 1, b1[j], c[i][j], 0);
+        for (u32 j = 0; j < GM_WJ; j++) c[i][j] = IE_WMMA_IU8(1, a1[i], 1, b1[j], c[i][j], 0);
       f8 sw[GM_WI];
 #pragma unroll
       for (u32 i = 0; i < GM_WI; i++) sw[i] = *(const LDSP f8 *)(lsw + k * GM_R + wr + 16u * i + 8u * h);
@@ -1587,12 +1588,12 @@ KERNEL ie_gemm_q8r(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y,
 #pragma unroll
         for (u32 j = 0; j < GR_WJ; j++) {
           const v2i b0 = {(int)b[j].x, (int)b[j].y};
-          c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a0, 1, b0, zm, 0);
+          c[j] = IE_WMMA_IU8(1, a0, 1, b0, zm, 0);
         }
 #pragma unroll
         for (u32 j = 0; j < GR_WJ; j++) {
           const v2i b1 = {(int)b[j].z, (int)b[j].w};
-          c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1, 1, b1, c[j], 0);
+          c[j] = IE_WMMA_IU8(1, a1, 1, b1, c[j], 0);
         }
         const f8 sw = *(const LDSP f8 *)(lsw + k * GR_R + wr + 16u * i + 8u * h);
 #pragma unroll
@@ -1749,12 +1750,12 @@ KERNEL ie_gemm_q4kr(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y
 #pragma unroll
         for (u32 j = 0; j < GK_WJ; j++) {
           const v2i b0 = {(int)b[j].x, (int)b[j].y};
-          c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a0, 1, b0, zm, 0);
+          c[j] = IE_WMMA_IU8(1, a0, 1, b0, zm, 0);
         }
 #pragma unroll
         for (u32 j = 0; j < GK_WJ; j++) {
           const v2i b1 = {(int)b[j].z, (int)b[j].w};
-          c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1, 1, b1, c[j], 0);
+          c[j] = IE_WMMA_IU8(1, a1, 1, b1, c[j], 0);
         }
         const f8 sw = *(const LDSP f8 *)(lsw + k * GK_R + wr + 16u * i + 8u * h);
 #pragma unroll
@@ -1775,7 +1776,7 @@ KERNEL ie_gemm_q4kr(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y
         const hk4 v = h ? z4 : gk_mh[bf][wr + 16u * i + (l & 15u)];
         const hk8 am = {v[0], v[1], v[2], v[3], 0, 0, 0, 0};
 #pragma unroll
-        for (u32 j = 0; j < GK_WJ; j++) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(am, bm[j], acc[i][j]);
+        for (u32 j = 0; j < GK_WJ; j++) acc[i][j] = IE_WMMA_F16(am, bm[j], acc[i][j]);
       }
     }
     if (more) GK_STORE_X(bf ^ 1u); /* nobody reads that buffer in this chunk */
@@ -1946,12 +1947,12 @@ KERNEL ie_gemm_kx(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u3
 #pragma unroll
         for (u32 j = 0; j < GK_WJ; j++) {
           const v2i b0 = {(int)b[j].x, (int)b[j].y};
-          c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a0, 1, b0, zm, 0);
+          c[j] = IE_WMMA_IU8(1, a0, 1, b0, zm, 0);
         }
 #pragma unroll
         for (u32 j = 0; j < GK_WJ; j++) {
           const v2i b1 = {(int)b[j].z, (int)b[j].w};
-          c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1, 1, b1, c[j], 0);
+          c[j] = IE_WMMA_IU8(1, a1, 1, b1, c[j], 0);
         }
         const f8 sw = *(const LDSP f8 *)(lsw + k * GK_R + wr + 16u * i + 8u * h);
 #pragma unroll
@@ -2092,7 +2093,7 @@ static inline __attribute__((always_inline)) void gemm_q4k_hx(const G u32 *qw, c
 #pragma unroll
         for (u32 j = 0; j < NJ; j++)
 #pragma unroll
-          for (u32 i = 0; i < 4u; i++) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1[i], b1[j], acc[i][j]);
+          for (u32 i = 0; i < 4u; i++) acc[i][j] = IE_WMMA_F16(a1[i], b1[j], acc[i][j]);
       }
     } else if (won) {
       hk8 a[4][2];
@@ -2108,7 +2109,7 @@ static inline __attribute__((always_inline)) void gemm_q4k_hx(const G u32 *qw, c
 #pragma unroll
         for (u32 i = 0; i < 4u; i++)
 #pragma unroll
-          for (u32 kk = 0; kk < 2u; kk++) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[i][kk], bx[kk], acc[i][j]);
+          for (u32 kk = 0; kk < 2u; kk++) acc[i][j] = IE_WMMA_F16(a[i][kk], bx[kk], acc[i][j]);
       }
     }
     barrier();
@@ -2287,12 +2288,12 @@ KERNEL ie_gemm_q4kr_sb(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float
 #pragma unroll
         for (u32 j = 0; j < GK_WJ; j++) {
           const v2i b0 = {(int)b[j].x, (int)b[j].y};
-          c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a0, 1, b0, zm, 0);
+          c[j] = IE_WMMA_IU8(1, a0, 1, b0, zm, 0);
         }
 #pragma unroll
         for (u32 j = 0; j < GK_WJ; j++) {
           const v2i b1 = {(int)b[j].z, (int)b[j].w};
-          c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1, 1, b1, c[j], 0);
+          c[j] = IE_WMMA_IU8(1, a1, 1, b1, c[j], 0);
         }
         const v8i scv = *(const LDSP v8i *)(lsc + k * GK_R + wr + 16u * i + 8u * h);
 #pragma unroll
@@ -2322,7 +2323,7 @@ KERNEL ie_gemm_q4kr_sb(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float
         const hk4 v = h ? z4 : gk_mh[bf][wr + 16u * i + (l & 15u)];
         const hk8 am = {v[0], v[1], v[2], v[3], 0, 0, 0, 0};
 #pragma unroll
-        for (u32 j = 0; j < GK_WJ; j++) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(am, bm[j], acc[i][j]);
+        for (u32 j = 0; j < GK_WJ; j++) acc[i][j] = IE_WMMA_F16(am, bm[j], acc[i][j]);
       }
     }
     if (more) GK_STORE_X(bf ^ 1u); /* nobody reads that buffer in this chunk */
@@ -2463,9 +2464,9 @@ KERNEL ie_gemm_q6kr(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y
         const v2i a0 = {(int)ie_q6k_sw(wk[2u * h], ha[k][i].x, 0u, 2u * h), (int)ie_q6k_sw(wk[2u * h + 1u], ha[k][i].x, 0u, 2u * h + 1u)};
         const v2i a1 = {(int)ie_q6k_sw(wk[2u * h], ha[k][i].y, 1u, 2u * h), (int)ie_q6k_sw(wk[2u * h + 1u], ha[k][i].y, 1u, 2u * h + 1u)};
 #pragma unroll
-        for (u32 j = 0; j < GK_WJ; j++) c0[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a0, 1, b0[j], zm, 0);
+        for (u32 j = 0; j < GK_WJ; j++) c0[j] = IE_WMMA_IU8(1, a0, 1, b0[j], zm, 0);
 #pragma unroll
-        for (u32 j = 0; j < GK_WJ; j++) c1[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1, 1, b1[j], zm, 0);
+        for (u32 j = 0; j < GK_WJ; j++) c1[j] = IE_WMMA_IU8(1, a1, 1, b1[j], zm, 0);
         const f8 s0 = *(const LDSP f8 *)(lsw + k * GK_R + wr + 16u * i + 8u * h);
         const f8 s1 = *(const LDSP f8 *)(lmw + k * GK_R + wr + 16u * i + 8u * h);
 #pragma unroll
@@ -2564,7 +2565,7 @@ KERNEL ie_gemm_h(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u
         bb[i] = *(const LDSP h8 *)(gh_x + (wt + 16u * i + (l & 15u)) * GH_LS + ks + 8u * h);
       }
       for (u32 i = 0; i < 2u; i++)
-        for (u32 j = 0; j < 2u; j++) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[i], bb[j], acc[i][j]);
+        for (u32 j = 0; j < 2u; j++) acc[i][j] = IE_WMMA_F16(a[i], bb[j], acc[i][j]);
     }
     lbarrier();
   }
@@ -3611,7 +3612,7 @@ static inline void al_final(f32x4 a0, f32x4 a1, float L2, G float *ox, G u8 *oqx
   /* lane l holds the columns 4 l .. 4 l + 3 and 128 + 4 l ..; the Q8 blocks need lane j = column 32 b + j */
   *(LDSP f32x4 *)(ob + 4u * l) = a0 / L2;
   *(LDSP f32x4 *)(ob + 128u + 4u * l) = a1 / L2;
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_ASM_WAIT_DS ::: "memory");
 #pragma unroll
   for (u32 i = 0; i < 8u; i++) {
     float o = ob[32u * i + l];
@@ -3619,7 +3620,7 @@ static inline void al_final(f32x4 a0, f32x4 a1, float L2, G float *ox, G u8 *oqx
     if (ox) ox[32u * i + l] = o;
     if (oqx) quant_wave(o, blk0 + i, oqx, nbq);
   }
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_ASM_WAIT_DS ::: "memory");
 }
 #ifdef IE_KV_Q8
 /* 8 int8 (the words w0, w1) times the fp16 scale s as an fp16 hi plane and an fp16 lo plane (hi + lo = the exact
@@ -3800,8 +3801,8 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
       for (u32 ks = 0; ks < 16u; ks++) {
         const h8 bh = *(const LDSP h8 *)(qh + rl * AL_QS + 128u * hl + 8u * ks);
         const h8 bl = *(const LDSP h8 *)(ql + rl * AL_QS + 128u * hl + 8u * ks);
-        sj = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kr[ks], bh, sj);
-        sj = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kr[ks], bl, sj);
+        sj = IE_WMMA_F16(kr[ks], bh, sj);
+        sj = IE_WMMA_F16(kr[ks], bl, sj);
       }
       if (cj == jj) s = sj; /* this lane's pair is of token jj */
     }
@@ -3814,8 +3815,8 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
       const h8 bh = *(const LDSP h8 *)(qh + rl * AL_QS + 128u * hl + 8u * ks);
       const h8 bl = *(const LDSP h8 *)(ql + rl * AL_QS + 128u * hl + 8u * ks);
 #if !defined(IE_KV_QUANT)
-      s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kr[ks], bh, s);
-      s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kr[ks], bl, s);
+      s = IE_WMMA_F16(kr[ks], bh, s);
+      s = IE_WMMA_F16(kr[ks], bl, s);
 #else
       h8 kh8, kl8; /* dequantized (exact in f32) and split into fp16 hi + lo */
       {
@@ -3828,9 +3829,9 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
           kl8[e] = (f16)(x - (float)kh8[e]);
         }
       }
-      s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kh8, bh, s);
-      s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kh8, bl, s);
-      if (!(AL_DBG & 8)) s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kl8, bh, s);
+      s = IE_WMMA_F16(kh8, bh, s);
+      s = IE_WMMA_F16(kh8, bl, s);
+      if (!(AL_DBG & 8)) s = IE_WMMA_F16(kl8, bh, s);
 #endif
     }
   }
@@ -3844,7 +3845,7 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
   }
   mx = __builtin_fmaxf(mx, I2F(xrow_i(F2I(mx)))); /* the 16 keys of the tile */
   if (hl == 0u) al_red[0][16u * w + rl] = mx;
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory"); /* all the Q reads of this wave are done */
+  __asm__ volatile(IE_ASM_WAIT_DS ::: "memory"); /* all the Q reads of this wave are done */
   lbarrier();
   float M = al_red[0][rl];
 #pragma unroll
@@ -3872,7 +3873,7 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
     *(LDSP h8 *)(pp + rl * AL_PS + 16u * w + 8u * hl) = ph8;
     *(LDSP h8 *)(pp + 16u * AL_PS + rl * AL_PS + 16u * w + 8u * hl) = pl8;
   }
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_ASM_WAIT_DS ::: "memory");
   lbarrier();
   float L = al_red[1][rl];
 #pragma unroll
@@ -3901,17 +3902,17 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
               sc[(16u * hl + e) * AL_SS + rl] = v0[e];
               sc[(16u * hl + 8u + e) * AL_SS + rl] = v1[e];
             }
-            __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+            __asm__ volatile(IE_ASM_WAIT_DS ::: "memory");
             const h8 b0 = *(const LDSP h8 *)(sc + rl * AL_SS + 8u * hl);
             const h8 b1 = *(const LDSP h8 *)(sc + (16u + rl) * AL_SS + 8u * hl);
-            v8f t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, b0, a0in);
-            t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(al, b0, t0);
-            v8f t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, b1, a1in);
-            t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(al, b1, t1);
+            v8f t0 = IE_WMMA_F16(ah, b0, a0in);
+            t0 = IE_WMMA_F16(al, b0, t0);
+            v8f t1 = IE_WMMA_F16(ah, b1, a1in);
+            t1 = IE_WMMA_F16(al, b1, t1);
 #pragma unroll
             for (u32 v = 0; v < 8u; v++)
               if ((16u * pg + 8u * hl + v) / grp == jj) acc[0][v] = t0[v], acc[1][v] = t1[v];
-            __asm__ volatile("s_wait_dscnt 0x0" ::: "memory"); /* the reads before the next pass's writes */
+            __asm__ volatile(IE_ASM_WAIT_DS ::: "memory"); /* the reads before the next pass's writes */
           }
           continue;
         }
@@ -3934,22 +3935,22 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
           scl[(16u * hl + e) * AL_SS + rl] = (f16)(x - (float)hv);
         }
 #endif
-        __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+        __asm__ volatile(IE_ASM_WAIT_DS ::: "memory");
         const h8 b0 = *(const LDSP h8 *)(sc + rl * AL_SS + 8u * hl);
         const h8 b1 = *(const LDSP h8 *)(sc + (16u + rl) * AL_SS + 8u * hl);
         const h8 ah = *(const LDSP h8 *)(pp + rl * AL_PS + 16u * kt + 8u * hl);
         const h8 al = *(const LDSP h8 *)(pp + 16u * AL_PS + rl * AL_PS + 16u * kt + 8u * hl);
-        acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, b0, acc[0]);
-        acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(al, b0, acc[0]);
-        acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, b1, acc[1]);
-        acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(al, b1, acc[1]);
+        acc[0] = IE_WMMA_F16(ah, b0, acc[0]);
+        acc[0] = IE_WMMA_F16(al, b0, acc[0]);
+        acc[1] = IE_WMMA_F16(ah, b1, acc[1]);
+        acc[1] = IE_WMMA_F16(al, b1, acc[1]);
 #ifdef IE_KV_Q4
         const h8 c0l = *(const LDSP h8 *)(scl + rl * AL_SS + 8u * hl);
         const h8 c1l = *(const LDSP h8 *)(scl + (16u + rl) * AL_SS + 8u * hl);
-        acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, c0l, acc[0]);
-        acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, c1l, acc[1]);
+        acc[0] = IE_WMMA_F16(ah, c0l, acc[0]);
+        acc[1] = IE_WMMA_F16(ah, c1l, acc[1]);
 #endif
-        __asm__ volatile("s_wait_dscnt 0x0" ::: "memory"); /* the reads before the next tile's writes */
+        __asm__ volatile(IE_ASM_WAIT_DS ::: "memory"); /* the reads before the next tile's writes */
       }
   }
   /* the split's partial results: o rows 8 hl + v (pair 16 pg + 8 hl + v), columns 32 w + 16 dt + rl */
@@ -5198,7 +5199,7 @@ static inline __attribute__((always_inline)) void attn_fa_body(const G float *q,
         for (u32 ks = 0; ks < 16u; ks++)
           if (ks < nks) {
             const h8 kb8 = *(const LDSP h8 *)(fa_k + (16u * j + rl) * FA_KS + 16u * ks + 8u * hl);
-            s[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qa[ks], kb8, s[j]);
+            s[j] = IE_WMMA_F16(qa[ks], kb8, s[j]);
           }
       }
       /* online softmax of rows 8 hl + v (tokens t0 + 8 hl + v) */
@@ -5222,7 +5223,7 @@ static inline __attribute__((always_inline)) void attn_fa_body(const G float *q,
         pr[rl] = (f16)p0;
         pr[16u + rl] = (f16)p1;
       }
-      __asm__ volatile("s_wait_dscnt 0x0" ::: "memory"); /* this wave's P stores before its loads */
+      __asm__ volatile(IE_ASM_WAIT_DS ::: "memory"); /* this wave's P stores before its loads */
       h8 pa[2];
       for (u32 kk = 0; kk < 2u; kk++) pa[kk] = *(const LDSP h8 *)(fa_p[w] + rl * FA_VS + 16u * kk + 8u * hl);
 #pragma unroll
@@ -5232,7 +5233,7 @@ static inline __attribute__((always_inline)) void attn_fa_body(const G float *q,
 #pragma unroll
         for (u32 kk = 0; kk < 2u; kk++) {
           const h8 vb = *(const LDSP h8 *)(fa_vt + (16u * nt + rl) * FA_VS + 16u * kk + 8u * hl);
-          o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(pa[kk], vb, o[nt]);
+          o[nt] = IE_WMMA_F16(pa[kk], vb, o[nt]);
         }
       }
     }
@@ -5383,7 +5384,7 @@ static inline __attribute__((always_inline)) void fa2_run(const G float *q, cons
 #pragma unroll
         for (u32 ks = 0; ks < 16u; ks++) {
           const h8 kb8 = *(const LDSP h8 *)(fa_k + (16u * j + rlo) * FA_KS + 16u * ks + 8u * hlo);
-          s[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qa[ks], kb8, s[j]);
+          s[j] = IE_WMMA_F16(qa[ks], kb8, s[j]);
         }
       }
 #pragma unroll
@@ -5423,7 +5424,7 @@ static inline __attribute__((always_inline)) void fa2_run(const G float *q, cons
 #pragma unroll
         for (u32 kk = 0; kk < 2u; kk++) {
           const h8 vb = *(const LDSP h8 *)(fa2_vt + (16u * nt + rlo) * FA2_VS + 16u * kk + 8u * hlo);
-          o[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(pa[kk], vb, o[t]);
+          o[t] = IE_WMMA_F16(pa[kk], vb, o[t]);
         }
       }
     }
@@ -6648,8 +6649,8 @@ KERNEL_CALL ie_attn_gq(const G float *q, const G kvt *kc, const G kvt *vc, G flo
         const u32 c = 16u * st + 8u * hl;
         const h8 ah = rl < 8u ? *(const LDSP h8 *)(&AG_QH[rl & 7u][c & 127u]) : hz;
         const h8 al = rl < 8u ? *(const LDSP h8 *)(&AG_QL[rl & 7u][c & 127u]) : hz;
-        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, kb[st], acc);
-        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(al, kb[st], acc);
+        acc = IE_WMMA_F16(ah, kb[st], acc);
+        acc = IE_WMMA_F16(al, kb[st], acc);
       }
       if (hl == 0u && tb + rl < n)
 #pragma unroll

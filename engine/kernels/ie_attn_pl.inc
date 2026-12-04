@@ -292,8 +292,8 @@ PL_ATTR KERNEL ie_attn_pl(const G float *q, const G kvt *kc, const G kvt *vc, G 
         const h8 q1 = *(const G h8 *)(q16r + 16u * (ks + 1u) + 8u * hl);
         const h8 k0 = *(const LDSP h8 *)(pl_k[bf] + pl_k_off(rl, 2u * ks + hl));
         const h8 k1 = *(const LDSP h8 *)(pl_k[bf] + pl_k_off(rl, 2u * (ks + 1u) + hl));
-        sa = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(k0, q0, sa);
-        sb = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(k1, q1, sb);
+        sa = IE_WMMA_F16(k0, q0, sa);
+        sb = IE_WMMA_F16(k1, q1, sb);
       }
     } else {
       const G float *qr = (const G float *)qbase;
@@ -307,8 +307,8 @@ PL_ATTR KERNEL ie_attn_pl(const G float *q, const G kvt *kc, const G kvt *vc, G 
         }
         const h8 k0 = *(const LDSP h8 *)(pl_k[bf] + pl_k_off(rl, 2u * ks + hl));
         const h8 k1 = *(const LDSP h8 *)(pl_k[bf] + pl_k_off(rl, 2u * (ks + 1u) + hl));
-        sa = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(k0, q0, sa);
-        sb = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(k1, q1, sb);
+        sa = IE_WMMA_F16(k0, q0, sa);
+        sb = IE_WMMA_F16(k1, q1, sb);
       }
     }
     float s[8];
@@ -355,10 +355,10 @@ PL_ATTR KERNEL ie_attn_pl(const G float *q, const G kvt *kc, const G kvt *vc, G 
       const h8 v1 = *(const LDSP h8 *)(vp1 + 1024u * g);
       const h8 v2 = *(const LDSP h8 *)(vp2 + 1024u * g);
       const h8 v3 = *(const LDSP h8 *)(vp3 + 1024u * g);
-      o[4u * g] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v0, pb, o[4u * g]);
-      o[4u * g + 1u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v1, pb, o[4u * g + 1u]);
-      o[4u * g + 2u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v2, pb, o[4u * g + 2u]);
-      o[4u * g + 3u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v3, pb, o[4u * g + 3u]);
+      o[4u * g] = IE_WMMA_F16(v0, pb, o[4u * g]);
+      o[4u * g + 1u] = IE_WMMA_F16(v1, pb, o[4u * g + 1u]);
+      o[4u * g + 2u] = IE_WMMA_F16(v2, pb, o[4u * g + 2u]);
+      o[4u * g + 3u] = IE_WMMA_F16(v3, pb, o[4u * g + 3u]);
       if (g < 3u) __asm__ volatile("" ::: "memory");
     }
   }
