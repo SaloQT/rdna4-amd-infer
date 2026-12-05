@@ -2743,7 +2743,7 @@ KERNEL ie_gemv_f32_tw(const G float *w, const G float *x, G float *y, u32 rows, 
 #ifndef GS_R
 #define GS_R 2u /* rows per wave: src/hip.c IE_GS_R */
 #endif
-static LDS float gs_x[GS_T][GS_C];
+static LDS float gs_x[2][GS_T][GS_C];
 KERNEL ie_gemm_f32_s(const G float *w, const G float *x, G float *y, u32 rows, u32 cols, const G float *bias,
                      const G float *res, u32 xs, u32 ys, u32 rs, u32 T) {
   const u32 ntt = (T + GS_T - 1u) / GS_T, tt = wgid() % ntt, g = wgid() / ntt, wv = tid() >> 5, l = lane();
@@ -2756,14 +2756,25 @@ KERNEL ie_gemm_f32_s(const G float *w, const G float *x, G float *y, u32 rows, u
   for (u32 i = 0; i < GS_R; i++)
 #pragma unroll
     for (u32 t = 0; t < GS_T; t++) acc[i][t] = 0.0f;
-  for (u32 c0 = 0; c0 < cols; c0 += GS_C) {
+  /* chunk q's x (GS_T tokens x 256 columns) in gs_x[q & 1]; chunk q + 1's loads are in flight during q's FMAs */
+  float xr[GS_T * GS_C / NT];
+#define GS_LOAD(c0)                                                                                                  \
+  _Pragma("unroll") for (u32 n = 0; n < GS_T * GS_C / NT; n++) {                                                     \
+    const u32 i = tid() + NT * n, t = i / GS_C, c = i % GS_C, tk = t0 + t < T ? t0 + t : T - 1u;                     \
+    xr[n] = (c0) + c < cols ? ((const G float *)((const G u8 *)x + (unsigned long)tk * xs))[(c0) + c] : 0.0f;       \
+  }
+#define GS_STORE(bf)                                                                                                 \
+  _Pragma("unroll") for (u32 n = 0; n < GS_T * GS_C / NT; n++) {                                                     \
+    const u32 i = tid() + NT * n;                                                                                    \
+    gs_x[bf][i / GS_C][i % GS_C] = xr[n];                                                                            \
+  }
+  GS_LOAD(0u)
+  GS_STORE(0u)
+  lbarrier();
+  for (u32 c0 = 0, q = 0; c0 < cols; c0 += GS_C, q ^= 1u) {
     const u32 nc = cols - c0 < GS_C ? cols - c0 : GS_C;
-#pragma unroll
-    for (u32 n = 0; n < GS_T * GS_C / NT; n++) { /* GS_T tokens x 256 columns */
-      const u32 i = tid() + NT * n, t = i / GS_C, c = i % GS_C, tk = t0 + t < T ? t0 + t : T - 1u;
-      gs_x[t][c] = c < nc ? ((const G float *)((const G u8 *)x + (unsigned long)tk * xs))[c0 + c] : 0.0f;
-    }
-    lbarrier();
+    const int more = c0 + GS_C < cols;
+    if (more) GS_LOAD(c0 + GS_C)
 #pragma unroll
     for (u32 k = 0; k < GS_C / 32u; k++) {
       const u32 c = l + 32u * k;
@@ -2772,13 +2783,16 @@ KERNEL ie_gemm_f32_s(const G float *w, const G float *x, G float *y, u32 rows, u
       for (u32 i = 0; i < GS_R; i++) wk[i] = c < nc ? row[i][c0 + c] : 0.0f;
 #pragma unroll
       for (u32 t = 0; t < GS_T; t++) {
-        const float xv = gs_x[t][c];
+        const float xv = gs_x[q][t][c];
 #pragma unroll
         for (u32 i = 0; i < GS_R; i++) acc[i][t] += wk[i] * xv;
       }
     }
+    if (more) GS_STORE(q ^ 1u) /* gs_x[q ^ 1] was last read before the previous barrier */
     lbarrier();
   }
+#undef GS_LOAD
+#undef GS_STORE
 #pragma unroll
   for (u32 i = 0; i < GS_R; i++)
 #pragma unroll
