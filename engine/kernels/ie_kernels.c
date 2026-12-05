@@ -2731,26 +2731,35 @@ KERNEL ie_gemv_f32_tw(const G float *w, const G float *x, G float *y, u32 rows, 
 }
 
 /* f32 matrix x prompt chunk, for small matrices (the 96 x 5120 projections
- * of qwen35): workgroup (g, tt) = rows 8 g .. + 7 (one per wave) and tokens
- * 8 tt .. + 7. Per chunk of 256 columns the 8 tokens' x go to LDS once for
- * the 8 waves; lane l takes the columns l, l + 32, .. of its row, each
- * weight used for the 8 tokens. Then a wave sum per token. Not bitwise equal
- * to ie_gemv_f32. */
+ * of qwen35, Qwen4's 256 x 2048 router): workgroup (g, tt) = rows 8 GS_R g ..
+ * (GS_R per wave) and tokens GS_T tt ... Per chunk of 256 columns the tokens'
+ * x go to LDS once for the 8 waves; lane l takes the columns l, l + 32, .. of
+ * its rows, each weight used for the GS_T tokens and each x for the GS_R rows.
+ * Then a wave sum per token and row. Not bitwise equal to ie_gemv_f32. */
+#ifndef GS_T
 #define GS_T 8u
+#endif
 #define GS_C 256u
+#ifndef GS_R
+#define GS_R 2u /* rows per wave: src/hip.c IE_GS_R */
+#endif
 static LDS float gs_x[GS_T][GS_C];
 KERNEL ie_gemm_f32_s(const G float *w, const G float *x, G float *y, u32 rows, u32 cols, const G float *bias,
                      const G float *res, u32 xs, u32 ys, u32 rs, u32 T) {
   const u32 ntt = (T + GS_T - 1u) / GS_T, tt = wgid() % ntt, g = wgid() / ntt, wv = tid() >> 5, l = lane();
-  const u32 r = 8u * g + wv, t0 = GS_T * tt;
-  const G float *row = w + (unsigned long)(r < rows ? r : rows - 1u) * cols;
-  float acc[GS_T];
+  const u32 r0 = GS_R * (8u * g + wv), t0 = GS_T * tt;
+  const G float *row[GS_R];
 #pragma unroll
-  for (u32 t = 0; t < GS_T; t++) acc[t] = 0.0f;
+  for (u32 i = 0; i < GS_R; i++) row[i] = w + (unsigned long)(r0 + i < rows ? r0 + i : rows - 1u) * cols;
+  float acc[GS_R][GS_T];
+#pragma unroll
+  for (u32 i = 0; i < GS_R; i++)
+#pragma unroll
+    for (u32 t = 0; t < GS_T; t++) acc[i][t] = 0.0f;
   for (u32 c0 = 0; c0 < cols; c0 += GS_C) {
     const u32 nc = cols - c0 < GS_C ? cols - c0 : GS_C;
 #pragma unroll
-    for (u32 n = 0; n < GS_T * GS_C / NT; n++) { /* 8 tokens x 256 columns */
+    for (u32 n = 0; n < GS_T * GS_C / NT; n++) { /* GS_T tokens x 256 columns */
       const u32 i = tid() + NT * n, t = i / GS_C, c = i % GS_C, tk = t0 + t < T ? t0 + t : T - 1u;
       gs_x[t][c] = c < nc ? ((const G float *)((const G u8 *)x + (unsigned long)tk * xs))[c0 + c] : 0.0f;
     }
@@ -2758,19 +2767,27 @@ KERNEL ie_gemm_f32_s(const G float *w, const G float *x, G float *y, u32 rows, u
 #pragma unroll
     for (u32 k = 0; k < GS_C / 32u; k++) {
       const u32 c = l + 32u * k;
-      const float wk = c < nc ? row[c0 + c] : 0.0f;
+      float wk[GS_R];
 #pragma unroll
-      for (u32 t = 0; t < GS_T; t++) acc[t] += wk * gs_x[t][c];
+      for (u32 i = 0; i < GS_R; i++) wk[i] = c < nc ? row[i][c0 + c] : 0.0f;
+#pragma unroll
+      for (u32 t = 0; t < GS_T; t++) {
+        const float xv = gs_x[t][c];
+#pragma unroll
+        for (u32 i = 0; i < GS_R; i++) acc[i][t] += wk[i] * xv;
+      }
     }
     lbarrier();
   }
 #pragma unroll
-  for (u32 t = 0; t < GS_T; t++) {
-    const float a = wave_tree_f(acc[t]);
-    const u32 tk = t0 + t;
-    if (l == 0u && r < rows && tk < T)
-      ((G float *)((G u8 *)y + (unsigned long)tk * ys))[r] = epilogue(a, r, bias, res ? (const G float *)((const G u8 *)res + (unsigned long)tk * rs) : res);
-  }
+  for (u32 i = 0; i < GS_R; i++)
+#pragma unroll
+    for (u32 t = 0; t < GS_T; t++) {
+      const float a = wave_tree_f(acc[i][t]);
+      const u32 tk = t0 + t, r = r0 + i;
+      if (l == 0u && r < rows && tk < T)
+        ((G float *)((G u8 *)y + (unsigned long)tk * ys))[r] = epilogue(a, r, bias, res ? (const G float *)((const G u8 *)res + (unsigned long)tk * rs) : res);
+    }
 }
 
 /* ---------------------------------------------------------- elementwise */

@@ -1064,6 +1064,7 @@ static int gx_wmma(const gpu_backend *b, u32 T, u32 nb, u32 kind) {
          (kind == (u32)MAT_Q4 || kind == (u32)MAT_Q4K || kind == (u32)MAT_Q5K || kind == (u32)MAT_IQ4XS || kind == (u32)MAT_IQ4NL);
 }
 #define IE_MS_MAXP 8192u /* the pairs (token, choice) of a chunk: kernels/ie_kernels.c MS_MAXP */
+#define IE_GS_R 2u /* ie_gemm_f32_s rows per wave (kernels/ie_kernels.c GS_R) */
 #define IE_MS_GROUPS 8u  /* ie_moe_sort workgroups (each reads out its share of the experts): 234 -> 17 us at 8192 pairs */
 #define IE_X8_WR 128u    /* rows per workgroup of ie_gemm_x8 (kernels/ie_gemm_x8.inc X8_WR) */
 /* ie_gemm_x8 for the MAT_Q8 experts of a prompt chunk (gfx11 builds have it): on unless IE_GEMM_X8=0. It sums each
@@ -6585,7 +6586,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             } else {
               u32 TT = T;
               void *sa[] = {&w0, &A, &B, &rows, &cols, &bias, &R, &xs, &ys, &rs, &TT};
-              launch(b, K_GEMM_F32_S, ((rows + 7u) / 8u) * ((T + 7u) / 8u), sa);
+              launch(b, K_GEMM_F32_S, ((rows + 8u * IE_GS_R - 1u) / (8u * IE_GS_R)) * ((T + 7u) / 8u), sa);
             }
           } else if (wave32 && b->k[K_SALUKI_LORA_B_R11] && !mk.rec && cols == 32u &&
                      (rows >= 5120u || (rows == 1024u && (int)T < gmin)) && T >= 3u && R && !bias &&
