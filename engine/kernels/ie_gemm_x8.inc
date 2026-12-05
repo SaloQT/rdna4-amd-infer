@@ -1,16 +1,22 @@
-/* ie_gemm_x8.inc -- prompt-chunk GEMM of MAT_Q8 weights (Q8_0) on gfx11 with the native 16x16x16 int8 WMMA
- * (no gfx12 layout swaps), by groups like ie_gexp_t, with its signature: group e = grid y (the pairs
- * list[offs[e] .. offs[e + 1]), or 0 .. np - 1 without a list), workgroup (grid x) = X8_WR rows. Pair p reads the Q8
- * row X + (p / xdiv) xs (40 nb bytes: quants, then nb f32 scales) and writes the floats Y + p ys, plus the row
- * res + p rs when res. nb % X8_KB == 0 (src/hip.c checks).
+/* ie_gemm_x8.inc -- prompt-chunk GEMMs of MAT_Q8 weights (Q8_0) on gfx11 with the native 16x16x16 int8 WMMA (no
+ * gfx12 layout swaps). One body (x8_gemm: X8_WR weight rows from rb, the pairs p0 .. p1 - 1) and two entries:
  *
- * The pairs are the M side of each WMMA and the weight rows the N side: lane l holds weight row l & 15 of the tile
- * (its scale is one value per block) and in element e the pair 2e + (l >> 4) (gfx11 C layout), whose scales come
- * from LDS. A pass takes X8_TP pairs; their quants go through two LDS buffers X8_KB blocks at a time (the next
- * stage's loads in flight during this stage's math), and each wave's weights stream from memory once per pass, one
- * block ahead of the math. Per (row, pair) the sum runs over the blocks in order, each block adding (dw da) isum
- * exactly as decode computes that term: the values differ from ie_gexp_t (decode's lane tree) only in the order of
- * the float sums. */
+ * ie_gemm_x8: by groups like ie_gexp_t, with its signature: group e = grid y (the pairs list[offs[e] .. offs[e + 1]),
+ * or 0 .. np - 1 without a list), workgroup (grid x) = X8_WR rows. Pair p reads the Q8 row X + (p / xdiv) xs (40 nb
+ * bytes: quants, then nb f32 scales) and writes the floats Y + p ys, plus the row res + p rs when res.
+ *
+ * ie_gemm_q8w: one matrix, the signature of ie_gemm_q8r (y = W x + bias + res for T tokens; xs: bytes between Q8
+ * rows, ys and rs: floats between rows), grid x = windows of X8_TP X8_NP tokens, grid y = X8_WR rows. The windows of
+ * one row tile are neighbours in dispatch order, so the workgroups reading the same weights run together and the
+ * repeats come from the L2.
+ *
+ * The pairs (tokens) are the M side of each WMMA and the weight rows the N side: lane l holds weight row l & 15 of
+ * the tile (its scale is one value per block) and in element e the pair 2e + (l >> 4) (gfx11 C layout), whose scales
+ * come from LDS. A pass takes X8_TP pairs; their quants go through two LDS buffers X8_KB blocks at a time (the next
+ * stage's loads in flight during this stage's math), and each wave's weights stream from memory once per pass,
+ * X8_PF blocks ahead of the math. Per (row, pair) the sum runs over the blocks in order, each block adding
+ * (dw da) isum exactly as decode computes that term: the values differ from ie_gexp_t (decode's lane tree) only in
+ * the order of the float sums, and are bitwise those of ie_gemm_q8r. nb % X8_KB == 0 (src/hip.c checks). */
 #if defined(__GFX11__)
 typedef int x8_v4i __attribute__((ext_vector_type(4)));
 #ifndef X8_RT
@@ -22,6 +28,9 @@ typedef int x8_v4i __attribute__((ext_vector_type(4)));
 #ifndef X8_PF
 #define X8_PF 3u /* blocks of weights in flight ahead of the math: 1, 3 or 7 (X8_PF + 1 divides X8_KB) */
 #endif
+#ifndef X8_NP
+#define X8_NP 1u /* ie_gemm_q8w: passes per workgroup (src/hip.c: IE_Q8W_TOK) */
+#endif
 #ifndef X8_DIAG
 #define X8_DIAG 0 /* experiments only (wrong output): 1 the loads without the math, 2 the math without weight loads */
 #endif
@@ -30,18 +39,15 @@ typedef int x8_v4i __attribute__((ext_vector_type(4)));
 #define X8_TP (16u * X8_TT)       /* pairs per pass */
 #define X8_QS (X8_KB * 32u + 16u) /* LDS bytes per pair: padded so the 16 rows of a tile fall in different banks */
 #define X8_NQ (X8_TP * X8_KB * 2u / NT) /* 16-byte quant pieces per thread and stage */
+#define X8_ND ((X8_TP * X8_KB + NT - 1u) / NT) /* activation scales per thread and stage */
 static LDS u8 x8_q[2][X8_TP * X8_QS] __attribute__((aligned(16)));
 static LDS float x8_d[2][X8_KB * X8_TP] __attribute__((aligned(16))); /* [block][tile][half][e]: pair 16 j + 2 e + h */
-KERNEL ie_gemm_x8(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb, const G u32 *list,
-                  const G u32 *offs, u32 np, u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind, const G u8 *res, u32 rs) {
-  (void)kind;
-  const u32 e = list ? tokid() : 0u;
-  const u32 p0 = list ? offs[e] : 0u, p1 = list ? offs[e + 1u] : np;
-  if (p0 >= p1 || wgid() * X8_WR >= rows) return; /* the whole workgroup */
+static inline __attribute__((always_inline)) void x8_gemm(const G u8 *qw, const G f16 *qs, const G u8 *X, G u8 *Y,
+                                                          u32 rows, u32 nb, const G u32 *list, u32 p0, u32 p1, u32 rb,
+                                                          u32 xs, u32 ys, u32 xdiv, const G float *bias, const G u8 *res,
+                                                          u32 rs) {
   const u32 t0 = tid(), w = t0 >> 5, l = lane(), h = l >> 4, c = l & 15u;
-  const u32 rw = wgid() * X8_WR + w * 16u * X8_RT; /* the wave's first row */
-  const G u8 *qw = (const G u8 *)(qw0 + (unsigned long)e * qwn);
-  const G f16 *qs = (const G f16 *)(qs0 + (unsigned long)e * qsn);
+  const u32 rw = rb + w * 16u * X8_RT; /* the wave's first row */
   const G u8 *wrow[X8_RT];
   const G f16 *srow[X8_RT];
 #pragma unroll
@@ -63,24 +69,28 @@ KERNEL ie_gemm_x8(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u3
       xq[s] = X + (unsigned long)(pid / xdiv) * xs + o * 16u;
       lq[s] = pj * X8_QS + o * 16u;
     }
-    const u32 dk = t0 / X8_TP, dj = t0 % X8_TP, vd = t0 < X8_TP * X8_KB && dj < npp, dm = dj & 15u;
-    const u32 ld = dk * X8_TP + (dj & ~15u) + (dm & 1u) * 8u + (dm >> 1);
-    const G float *xd;
-    {
-      const u32 pid = list ? list[pb + (vd ? dj : 0u)] : pb + dj;
-      xd = (const G float *)(X + (unsigned long)(pid / xdiv) * xs + 32u * nb) + dk;
+    /* and X8_ND scales (block dk of pair dj): the stage's X8_KB X8_TP scales over the NT threads */
+    const G float *xd[X8_ND];
+    u32 ld[X8_ND], vd[X8_ND];
+#pragma unroll
+    for (u32 s = 0; s < X8_ND; s++) {
+      const u32 i = t0 + NT * s, dk = i / X8_TP, dj = i % X8_TP, dm = dj & 15u;
+      vd[s] = i < X8_TP * X8_KB && dj < npp;
+      ld[s] = i < X8_TP * X8_KB ? dk * X8_TP + (dj & ~15u) + (dm & 1u) * 8u + (dm >> 1) : ~0u;
+      const u32 pid = list ? list[pb + (vd[s] ? dj : 0u)] : pb + dj;
+      xd[s] = (const G float *)(X + (unsigned long)(pid / xdiv) * xs + 32u * nb) + dk;
     }
     u32x4 rq[X8_NQ];
-    float rd;
+    float rd[X8_ND];
 #define X8_FETCH(kb0_)                                                                       \
   do {                                                                                       \
     _Pragma("unroll") for (u32 s = 0; s < X8_NQ; s++) rq[s] = vq[s] ? *(const G u32x4 *)(xq[s] + ((kb0_) << 5)) : (u32x4)(0u); \
-    rd = vd ? xd[(kb0_)] : 0.0f;                                                             \
+    _Pragma("unroll") for (u32 s = 0; s < X8_ND; s++) rd[s] = vd[s] ? xd[s][(kb0_)] : 0.0f;                         \
   } while (0)
 #define X8_STORE(bf_)                                                                        \
   do {                                                                                       \
     _Pragma("unroll") for (u32 s = 0; s < X8_NQ; s++) *(LDSP u32x4 *)(x8_q[bf_] + lq[s]) = rq[s]; \
-    if (t0 < X8_TP * X8_KB) x8_d[bf_][ld] = rd;                                              \
+    _Pragma("unroll") for (u32 s = 0; s < X8_ND; s++) if (ld[s] != ~0u) x8_d[bf_][ld[s]] = rd[s];                   \
   } while (0)
     f8 acc[X8_RT][X8_TT];
 #pragma unroll
@@ -159,9 +169,25 @@ KERNEL ie_gemm_x8(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u3
 #pragma unroll
         for (u32 i = 0; i < X8_RT; i++) {
           const u32 r = rw + 16u * i + c;
-          if (r < rows) yr[r] = epilogue(acc[i][j][v], r, 0, rr);
+          if (r < rows) yr[r] = epilogue(acc[i][j][v], r, bias, rr);
         }
       }
   }
+}
+KERNEL ie_gemm_x8(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb, const G u32 *list,
+                  const G u32 *offs, u32 np, u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind, const G u8 *res, u32 rs) {
+  (void)kind;
+  const u32 e = list ? tokid() : 0u;
+  const u32 p0 = list ? offs[e] : 0u, p1 = list ? offs[e + 1u] : np;
+  if (p0 >= p1 || wgid() * X8_WR >= rows) return; /* the whole workgroup */
+  x8_gemm((const G u8 *)(qw0 + (unsigned long)e * qwn), (const G f16 *)(qs0 + (unsigned long)e * qsn), X, Y, rows, nb,
+          list, p0, p1, wgid() * X8_WR, xs, ys, xdiv, 0, res, rs);
+}
+KERNEL ie_gemm_q8w(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb, const G float *bias,
+                   const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
+  const u32 p0 = wgid() * (X8_TP * X8_NP), rb = tokid() * X8_WR;
+  if (p0 >= T || rb >= rows) return; /* the whole workgroup */
+  const u32 p1 = T - p0 < X8_TP * X8_NP ? T : p0 + X8_TP * X8_NP;
+  x8_gemm((const G u8 *)qw, qs, xq, (G u8 *)y, rows, nb, 0, p0, p1, rb, xs, 4u * ys, 1u, bias, (const G u8 *)res, 4u * rs);
 }
 #endif
