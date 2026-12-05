@@ -308,6 +308,54 @@ KERNEL ie_inkling_gexp_iq3xxs_flute_situ_t1_r7(
  * Compact active-pack verify (T=2..16) FLUTE SoA IQ3_XXS Gate/Up + SITU + Q8_0.
  * ========================================================================== */
 
+static inline __attribute__((always_inline)) void ink_r7_fl_cm_ksw(
+    const u32 g0, const u32 g1, const u32 s7, u32 *w0_out, u32 *w1_out) {
+  const u32 p_ = s7 * 0x00204081u;
+  const u32 t0 = p_ & 0x01010101u;
+  const u32 t1 = ((p_ >> 4u) | ((u32)__builtin_popcount(s7) << 24u)) & 0x01010101u;
+  const u32 m0 = __builtin_amdgcn_perm(0u, 0u, t0 | 0x0C0C0C0Cu);
+  const u32 m1 = __builtin_amdgcn_perm(0u, 0u, t1 | 0x0C0C0C0Cu);
+  *w0_out = (g0 ^ m0) + t0;
+  *w1_out = (g1 ^ m1) + t1;
+}
+
+static inline __attribute__((always_inline)) float ink_r7_fl_cm_stream_dot(
+    const LDSP u32 *ulut, u32 d16, u32 aux, ink_r7_fl_u32x2 q0123,
+    u32x4 x0, u32x4 x1, float dav) {
+#pragma clang fp contract(off)
+  const float dw = ie_rq_h2f(d16) * (0.5f + (float)(aux >> 28u)) * 0.5f;
+  const u32 q01 = q0123.x, q23 = q0123.y;
+  const u32 qp0 = q01 & 0xFFFFu, qp1 = q01 >> 16u;
+  const u32 qp2 = q23 & 0xFFFFu, qp3 = q23 >> 8u;
+  const u32 g_lo0 = ulut[qp0 & 255u], g_hi0 = ulut[qp0 >> 8u];
+  const u32 g_lo1 = ulut[qp1 & 255u], g_hi1 = ulut[qp1 >> 8u];
+  const u32 g_lo2 = ulut[qp2 & 255u], g_hi2 = ulut[qp2 >> 8u];
+  const u32 g_lo3 = ulut[(q23 >> 16u) & 255u], g_hi3 = ulut[qp3 >> 16u];
+
+  const u32 x00 = x0.x, x01 = x0.y, x02 = x0.z, x03 = x0.w;
+  const u32 x10 = x1.x, x11 = x1.y, x12 = x1.z, x13 = x1.w;
+
+  u32 wl0, wh0, wl1, wh1, wl2, wh2, wl3, wh3;
+  ink_r7_fl_cm_ksw(g_lo0, g_hi0, aux & 127u, &wl0, &wh0);
+  u32 idot = ie_dot4_ss(0u, wl0, x00);
+  idot = ie_dot4_ss(idot, wh0, x01);
+
+  ink_r7_fl_cm_ksw(g_lo1, g_hi1, (aux >> 7u) & 127u, &wl1, &wh1);
+  idot = ie_dot4_ss(idot, wl1, x02);
+  idot = ie_dot4_ss(idot, wh1, x03);
+
+  ink_r7_fl_cm_ksw(g_lo2, g_hi2, (aux >> 14u) & 127u, &wl2, &wh2);
+  idot = ie_dot4_ss(idot, wl2, x10);
+  idot = ie_dot4_ss(idot, wh2, x11);
+
+  ink_r7_fl_cm_ksw(g_lo3, g_hi3, (aux >> 21u) & 127u, &wl3, &wh3);
+  idot = ie_dot4_ss(idot, wl3, x12);
+  idot = ie_dot4_ss(idot, wh3, x13);
+
+  return dav * (dw * (float)(int)idot);
+}
+
+__attribute__((amdgpu_waves_per_eu(16, 16)))
 KERNEL ie_inkling_gexp_iq3xxs_flute_situ_compact_r7(
     const G u8 *qw, const G u8 *X, G float *b_out, G u8 *q_out,
     u32 eff, u32 nb, const G u32 *list, const G u32 *packs, const G u32 *n_packs,
@@ -379,11 +427,9 @@ KERNEL ie_inkling_gexp_iq3xxs_flute_situ_compact_r7(
           const ink_r7_fl_u32x2 qu_c = ink_r7_fl_ld2(p_qs + gu * 32ul + (unsigned long)l);
           const u32 auxu_c = p_aux[gu * 32ul + (unsigned long)l];
           const u32 du_c = (u32)p_d[gu * 4ul + (unsigned long)k];
-          __builtin_amdgcn_sched_barrier(0);
 
-          const float vg = ink_r7_fl_iq3_stream_dot(ink_r7_fl_cm_lut, dg_c, auxg_c, qg_c, x0_c, x1_c, dav_c);
+          const float vg = ink_r7_fl_cm_stream_dot(ink_r7_fl_cm_lut, dg_c, auxg_c, qg_c, x0_c, x1_c, dav_c);
           INK_R7_FL_ADD4(ag0, ag1, ag2, ag3, j_acc, vg);
-          __builtin_amdgcn_sched_barrier(0);
 
           ink_r7_fl_u32x2 qg_n = (ink_r7_fl_u32x2){0u, 0u};
           u32 auxg_n = 0u, dg_n = 0u;
@@ -399,11 +445,9 @@ KERNEL ie_inkling_gexp_iq3xxs_flute_situ_compact_r7(
             x1_n = ink_r7_fl_ld4(xp0 + (bn << 5u) + 16u);
             dav_n = dap0[bn];
           }
-          __builtin_amdgcn_sched_barrier(0);
 
-          const float vu = ink_r7_fl_iq3_stream_dot(ink_r7_fl_cm_lut, du_c, auxu_c, qu_c, x0_c, x1_c, dav_c);
+          const float vu = ink_r7_fl_cm_stream_dot(ink_r7_fl_cm_lut, du_c, auxu_c, qu_c, x0_c, x1_c, dav_c);
           INK_R7_FL_ADD4(au0, au1, au2, au3, j_acc, vu);
-          __builtin_amdgcn_sched_barrier(0);
 
           qg_c = qg_n; auxg_c = auxg_n; dg_c = dg_n;
           x0_c = x0_n; x1_c = x1_n; dav_c = dav_n;
@@ -468,17 +512,13 @@ KERNEL ie_inkling_gexp_iq3xxs_flute_situ_compact_r7(
       const u32 g_lo1 = ink_r7_fl_cm_lut[qp1 & 255u], g_hi1 = ink_r7_fl_cm_lut[qp1 >> 8u];
       const u32 g_lo2 = ink_r7_fl_cm_lut[qp2 & 255u], g_hi2 = ink_r7_fl_cm_lut[qp2 >> 8u];
       const u32 g_lo3 = ink_r7_fl_cm_lut[qp3 & 255u], g_hi3 = ink_r7_fl_cm_lut[qp3 >> 8u];
-      __builtin_amdgcn_sched_barrier(0);
 
       const float dw = ie_rq_h2f(d_c) * (0.5f + (float)(aux_c >> 28u)) * 0.5f;
-      const u32 s8_0 = rq_ksign7(aux_c & 127u);
-      const u32 wl0 = ie_rq_ssign(g_lo0, ie_rq_mask4(s8_0 & 15u)), wh0 = ie_rq_ssign(g_hi0, ie_rq_mask4(s8_0 >> 4u));
-      const u32 s8_1 = rq_ksign7((aux_c >> 7u) & 127u);
-      const u32 wl1 = ie_rq_ssign(g_lo1, ie_rq_mask4(s8_1 & 15u)), wh1 = ie_rq_ssign(g_hi1, ie_rq_mask4(s8_1 >> 4u));
-      const u32 s8_2 = rq_ksign7((aux_c >> 14u) & 127u);
-      const u32 wl2 = ie_rq_ssign(g_lo2, ie_rq_mask4(s8_2 & 15u)), wh2 = ie_rq_ssign(g_hi2, ie_rq_mask4(s8_2 >> 4u));
-      const u32 s8_3 = rq_ksign7((aux_c >> 21u) & 127u);
-      const u32 wl3 = ie_rq_ssign(g_lo3, ie_rq_mask4(s8_3 & 15u)), wh3 = ie_rq_ssign(g_hi3, ie_rq_mask4(s8_3 >> 4u));
+      u32 wl0, wh0, wl1, wh1, wl2, wh2, wl3, wh3;
+      ink_r7_fl_cm_ksw(g_lo0, g_hi0, aux_c & 127u, &wl0, &wh0);
+      ink_r7_fl_cm_ksw(g_lo1, g_hi1, (aux_c >> 7u) & 127u, &wl1, &wh1);
+      ink_r7_fl_cm_ksw(g_lo2, g_hi2, (aux_c >> 14u) & 127u, &wl2, &wh2);
+      ink_r7_fl_cm_ksw(g_lo3, g_hi3, (aux_c >> 21u) & 127u, &wl3, &wh3);
 
       const float v0 = ink_r7_fl_iq3_dot_pre(wl0, wh0, wl1, wh1, wl2, wh2, wl3, wh3, dw,
                                              ink_r7_fl_ld4(xp0 + (b << 5u)), ink_r7_fl_ld4(xp0 + (b << 5u) + 16u), dap0[b]);
@@ -511,17 +551,13 @@ KERNEL ie_inkling_gexp_iq3xxs_flute_situ_compact_r7(
       const u32 g_lo1 = ink_r7_fl_cm_lut[qp1 & 255u], g_hi1 = ink_r7_fl_cm_lut[qp1 >> 8u];
       const u32 g_lo2 = ink_r7_fl_cm_lut[qp2 & 255u], g_hi2 = ink_r7_fl_cm_lut[qp2 >> 8u];
       const u32 g_lo3 = ink_r7_fl_cm_lut[qp3 & 255u], g_hi3 = ink_r7_fl_cm_lut[qp3 >> 8u];
-      __builtin_amdgcn_sched_barrier(0);
 
       const float dw = ie_rq_h2f(d_c) * (0.5f + (float)(aux_c >> 28u)) * 0.5f;
-      const u32 s8_0 = rq_ksign7(aux_c & 127u);
-      const u32 wl0 = ie_rq_ssign(g_lo0, ie_rq_mask4(s8_0 & 15u)), wh0 = ie_rq_ssign(g_hi0, ie_rq_mask4(s8_0 >> 4u));
-      const u32 s8_1 = rq_ksign7((aux_c >> 7u) & 127u);
-      const u32 wl1 = ie_rq_ssign(g_lo1, ie_rq_mask4(s8_1 & 15u)), wh1 = ie_rq_ssign(g_hi1, ie_rq_mask4(s8_1 >> 4u));
-      const u32 s8_2 = rq_ksign7((aux_c >> 14u) & 127u);
-      const u32 wl2 = ie_rq_ssign(g_lo2, ie_rq_mask4(s8_2 & 15u)), wh2 = ie_rq_ssign(g_hi2, ie_rq_mask4(s8_2 >> 4u));
-      const u32 s8_3 = rq_ksign7((aux_c >> 21u) & 127u);
-      const u32 wl3 = ie_rq_ssign(g_lo3, ie_rq_mask4(s8_3 & 15u)), wh3 = ie_rq_ssign(g_hi3, ie_rq_mask4(s8_3 >> 4u));
+      u32 wl0, wh0, wl1, wh1, wl2, wh2, wl3, wh3;
+      ink_r7_fl_cm_ksw(g_lo0, g_hi0, aux_c & 127u, &wl0, &wh0);
+      ink_r7_fl_cm_ksw(g_lo1, g_hi1, (aux_c >> 7u) & 127u, &wl1, &wh1);
+      ink_r7_fl_cm_ksw(g_lo2, g_hi2, (aux_c >> 14u) & 127u, &wl2, &wh2);
+      ink_r7_fl_cm_ksw(g_lo3, g_hi3, (aux_c >> 21u) & 127u, &wl3, &wh3);
 
       const float v0 = ink_r7_fl_iq3_dot_pre(wl0, wh0, wl1, wh1, wl2, wh2, wl3, wh3, dw,
                                              ink_r7_fl_ld4(xp0 + (b << 5u)), ink_r7_fl_ld4(xp0 + (b << 5u) + 16u), dap0[b]);

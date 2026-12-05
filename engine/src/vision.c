@@ -8,6 +8,10 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <wincodec.h>
+#else
+#include <jpeglib.h>
+#include <png.h>
+#include <setjmp.h>
 #endif
 
 #include "backend.h"
@@ -33,11 +37,13 @@ typedef struct {
   const gguf_tensor *ls2_w;                                 /* Inkling2V LayerScale 2 */
 } vis_blk;
 
-typedef struct {
+typedef struct vis_cache_ent {
+  vision_ctx *vc;
   uint64_t hash;
   size_t url_len;
   uint32_t n_tok, nx, ny, proj_dim;
   uint64_t used;
+  uint32_t borrowed;
   float *embd;
 } vis_cache_ent;
 
@@ -651,9 +657,109 @@ done:
   return rgb;
 }
 #else
+/* Linux: decode PNG (libpng) and JPEG (libjpeg) to packed RGB24. */
+static uint8_t *decode_png_rgb(const uint8_t *data, size_t nbytes, uint32_t *ow, uint32_t *oh, char *err, size_t errn) {
+  png_image img;
+  memset(&img, 0, sizeof img);
+  img.version = PNG_IMAGE_VERSION;
+  if (!png_image_begin_read_from_memory(&img, data, nbytes)) {
+    snprintf(err, errn, "PNG: %s", img.message);
+    return NULL;
+  }
+  if (!img.width || !img.height || img.width > 16384u || img.height > 16384u) {
+    snprintf(err, errn, "invalid image dimensions %ux%u", (unsigned)img.width, (unsigned)img.height);
+    png_image_free(&img);
+    return NULL;
+  }
+  /* Read RGBA and drop alpha, like the WIC conversion to 24bppRGB. Asking
+   * libpng for RGB with a NULL background would composite onto whatever the
+   * buffer holds. */
+  img.format = PNG_FORMAT_RGBA;
+  uint8_t *rgb = malloc(PNG_IMAGE_SIZE(img));
+  if (!rgb) {
+    png_image_free(&img);
+    snprintf(err, errn, "out of memory for RGB image");
+    return NULL;
+  }
+  if (!png_image_finish_read(&img, NULL, rgb, 0, NULL)) {
+    snprintf(err, errn, "PNG: %s", img.message);
+    free(rgb);
+    png_image_free(&img);
+    return NULL;
+  }
+  const size_t npx = (size_t)img.width * img.height;
+  for (size_t i = 0; i < npx; i++) {
+    rgb[i * 3 + 0] = rgb[i * 4 + 0];
+    rgb[i * 3 + 1] = rgb[i * 4 + 1];
+    rgb[i * 3 + 2] = rgb[i * 4 + 2];
+  }
+  *ow = img.width, *oh = img.height;
+  png_image_free(&img);
+  return rgb;
+}
+
+typedef struct {
+  struct jpeg_error_mgr pub;
+  jmp_buf jb;
+  char msg[JMSG_LENGTH_MAX];
+} ie_jpeg_err;
+
+static void ie_jpeg_error_exit(j_common_ptr cinfo) {
+  ie_jpeg_err *e = (ie_jpeg_err *)cinfo->err;
+  (*cinfo->err->format_message)(cinfo, e->msg);
+  longjmp(e->jb, 1);
+}
+
+static uint8_t *decode_jpeg_rgb(const uint8_t *data, size_t nbytes, uint32_t *ow, uint32_t *oh, char *err, size_t errn) {
+  struct jpeg_decompress_struct cinfo;
+  ie_jpeg_err jerr;
+  uint8_t *volatile rgb = NULL;
+  memset(&cinfo, 0, sizeof cinfo);
+  memset(&jerr, 0, sizeof jerr);
+  cinfo.err = jpeg_std_error(&jerr.pub);
+  jerr.pub.error_exit = ie_jpeg_error_exit;
+  if (setjmp(jerr.jb)) {
+    jpeg_destroy_decompress(&cinfo);
+    free(rgb);
+    snprintf(err, errn, "JPEG: %s", jerr.msg);
+    return NULL;
+  }
+  jpeg_create_decompress(&cinfo);
+  jpeg_mem_src(&cinfo, (unsigned char *)(uintptr_t)data, (unsigned long)nbytes);
+  jpeg_read_header(&cinfo, TRUE);
+  /* Check the header size before jpeg_start_decompress: for progressive files
+   * it allocates and zeroes coefficient buffers for the whole image. */
+  if (!cinfo.image_width || !cinfo.image_height || cinfo.image_width > 16384u || cinfo.image_height > 16384u) {
+    snprintf(err, errn, "invalid image dimensions %ux%u", (unsigned)cinfo.image_width, (unsigned)cinfo.image_height);
+    jpeg_destroy_decompress(&cinfo);
+    return NULL;
+  }
+  cinfo.out_color_space = JCS_RGB;
+  jpeg_start_decompress(&cinfo);
+  const uint32_t w = cinfo.output_width, h = cinfo.output_height;
+  const size_t stride = (size_t)w * 3u;
+  rgb = malloc(stride * h);
+  if (!rgb) {
+    jpeg_destroy_decompress(&cinfo);
+    snprintf(err, errn, "out of memory for RGB image");
+    return NULL;
+  }
+  while (cinfo.output_scanline < cinfo.output_height) {
+    uint8_t *row = rgb + (size_t)cinfo.output_scanline * stride;
+    JSAMPROW rows[1] = { row };
+    jpeg_read_scanlines(&cinfo, rows, 1);
+  }
+  jpeg_finish_decompress(&cinfo);
+  jpeg_destroy_decompress(&cinfo);
+  *ow = w, *oh = h;
+  return rgb;
+}
+
 static uint8_t *decode_image_rgb(vision_ctx *vc, const uint8_t *data, size_t nbytes, uint32_t *ow, uint32_t *oh, char *err, size_t errn) {
-  (void)vc; (void)data; (void)nbytes; (void)ow; (void)oh;
-  snprintf(err, errn, "image decoding requires Windows WIC");
+  (void)vc;
+  if (nbytes >= 8 && !memcmp(data, "\x89PNG\r\n\x1a\n", 8)) return decode_png_rgb(data, nbytes, ow, oh, err, errn);
+  if (nbytes >= 2 && data[0] == 0xFF && data[1] == 0xD8) return decode_jpeg_rgb(data, nbytes, ow, oh, err, errn);
+  snprintf(err, errn, "unsupported image format (PNG or JPEG expected)");
   return NULL;
 }
 #endif
@@ -1945,6 +2051,8 @@ static int vis_cache_lookup(vision_ctx *vc, uint64_t h, size_t len, vision_emb *
         out->proj_dim = e->proj_dim;
         out->hash = e->hash;
         out->owned = 0;
+        out->cache_ent = e;
+        e->borrowed++;
         fprintf(stderr, "vision: cache hit (%ux%u grid, %u tokens)\n", e->nx, e->ny, e->n_tok);
       }
       pthread_mutex_unlock(&vc->cache_mu);
@@ -1961,32 +2069,48 @@ static void vis_cache_insert(vision_ctx *vc, uint64_t h, size_t len, const visio
   if (!cached_copy) return;
   memcpy(cached_copy, tmp->embd, bytes);
   pthread_mutex_lock(&vc->cache_mu);
-  int slot = 0;
+  int slot = -1;
   for (int i = 0; i < VIS_CACHE_N; i++) {
     if (!vc->cache[i].embd) { slot = i; break; }
-    if (vc->cache[i].used < vc->cache[slot].used) slot = i;
+    if (!vc->cache[i].borrowed && (slot < 0 || vc->cache[i].used < vc->cache[slot].used)) slot = i;
+  }
+  if (slot < 0) { /* every entry is in use by the request being encoded */
+    pthread_mutex_unlock(&vc->cache_mu);
+    free(cached_copy);
+    return;
   }
   free(vc->cache[slot].embd);
   vc->cache[slot] = (vis_cache_ent){
-      .hash = h, .url_len = len, .n_tok = tmp->n_tok, .nx = tmp->nx, .ny = tmp->ny,
+      .vc = vc, .hash = h, .url_len = len, .n_tok = tmp->n_tok, .nx = tmp->nx, .ny = tmp->ny,
       .proj_dim = tmp->proj_dim, .used = ++vc->tick, .embd = cached_copy,
   };
   pthread_mutex_unlock(&vc->cache_mu);
 }
 
+static void vis_cache_release(vis_cache_ent *e) {
+  vision_ctx *vc = e->vc;
+  pthread_mutex_lock(&vc->cache_mu);
+  if (e->borrowed) e->borrowed--;
+  pthread_mutex_unlock(&vc->cache_mu);
+}
+
 /* Thread-safe off-engine-thread image decode + bicubic resize/normalize (called from handle_chat).
- * On cache hit, sets *out_chw = NULL and returns 1 without decoding. */
+ * On cache hit, sets *out_chw = NULL; the ViT encode is skipped later on the engine thread. */
 int vision_prepare_url(vision_ctx *vc, const char *url, size_t len, float **out_chw, uint32_t *ow, uint32_t *oh,
                        uint64_t *out_hash, char *err, size_t errn) {
-  const uint64_t h = fnv1a64(url, len);
-  *out_hash = h;
+  *out_hash = 0;
   *out_chw = NULL;
   *ow = 0;
   *oh = 0;
-  if (vis_cache_lookup(vc, h, len, NULL)) return 1;
   size_t raw_n = 0;
   uint8_t *raw = url_to_bytes(url, len, &raw_n, err, errn);
   if (!raw) return 0;
+  const uint64_t h = fnv1a64(raw, raw_n);
+  *out_hash = h;
+  if (vis_cache_lookup(vc, h, len, NULL)) {
+    free(raw);
+    return 1;
+  }
   uint32_t iw = 0, ih = 0;
   uint8_t *rgb = decode_image_rgb(vc, raw, raw_n, &iw, &ih, err, errn);
   free(raw);
@@ -2040,11 +2164,14 @@ int vision_encode_prepared(vision_ctx *vc, const char *url, size_t len, uint64_t
 }
 
 int vision_encode_url(vision_ctx *vc, const char *url, size_t len, vision_emb *out, char *err, size_t errn) {
-  const uint64_t h = fnv1a64(url, len);
-  if (vis_cache_lookup(vc, h, len, out)) return 1;
   size_t raw_n = 0;
   uint8_t *raw = url_to_bytes(url, len, &raw_n, err, errn);
   if (!raw) return 0;
+  const uint64_t h = fnv1a64(raw, raw_n);
+  if (vis_cache_lookup(vc, h, len, out)) {
+    free(raw);
+    return 1;
+  }
   uint32_t iw = 0, ih = 0;
   uint8_t *rgb = decode_image_rgb(vc, raw, raw_n, &iw, &ih, err, errn);
   free(raw);
@@ -2087,5 +2214,6 @@ int vision_encode_url(vision_ctx *vc, const char *url, size_t len, vision_emb *o
 
 void vision_emb_free(vision_emb *e) {
   if (e && e->owned) free(e->embd);
+  else if (e && e->cache_ent) vis_cache_release(e->cache_ent);
   if (e) memset(e, 0, sizeof *e);
 }

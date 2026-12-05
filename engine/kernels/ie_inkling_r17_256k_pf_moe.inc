@@ -1554,7 +1554,11 @@ static inline __attribute__((always_inline)) void ink_r17_iq4_store_strip(
   }
 }
 
+/* Capped at 120 VGPRs (12 waves per SIMD) on amdclang 24+: unconstrained it takes 121.
+ * amdclang 23 spills 3 VGPRs under the cap, so leave it uncapped on older compilers. */
+#if defined(__clang_major__) && __clang_major__ >= 24
 __attribute__((amdgpu_waves_per_eu(12, 16)))
+#endif
 KERNEL ie_inkling_gemm_iq4nl_wave_m64_r17(
     const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y,
     u32 rows, u32 nb, const G u32 *list, const G u32 *offs, u32 np,

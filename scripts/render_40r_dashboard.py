@@ -69,7 +69,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           "name": "How fast does Inkling-2-Mini (26B IQ3_XXS) run on an AMD RX 9070 XT 16GB?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "On a single RX 9070 XT 16GB on Windows WDDM, rdna4-amd-infer reaches 6,135 tok/s at 4K prefill (5,716 tok/s at 16K), 127.3 tok/s plain T=1 decode, 320.0 tok/s short code peak with DSpark, 191.2 tok/s live greedy ie-serve, 90.2 tok/s at filled 128K context, and 107.5 tok/s greedy (137.0 sampled) at filled 256K context with DSpark."
+            "text": "On a single RX 9070 XT 16GB on Windows WDDM, rdna4-amd-infer reaches 221.3 tok/s on HTML snake through omp (206.3 tok/s avg at 24K-40K OMP context), 5,396 tok/s on a 24.1K cold OMP prompt (4.46 s TTFT), 6,135 tok/s at 4K prefill (5,716 tok/s at 16K), 127.3 tok/s plain T=1 decode, 320.0 tok/s short code peak with DSpark, 90.2 tok/s at filled 128K context, and 107.5 tok/s greedy (137.0 sampled) at filled 256K context with DSpark."
           }
         },
         {
