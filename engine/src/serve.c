@@ -200,6 +200,21 @@ static job *QH, *QT;
 static int QN, BUSY, IS_READY;
 static unsigned long NEXT_RID;
 
+/* IE_MAX_NEW=N: an opt-in hard cap on the output tokens of one request
+ * (default 0: off, so an explicit max_tokens from a client is not narrowed).
+ * Without it a client that asks for the whole context can let a looping model
+ * run for tens of thousands of tokens (seen: 37k); set it to bound that. */
+static uint32_t max_new_limit(void) {
+  const char *e = getenv("IE_MAX_NEW");
+  if (!e || !*e) return 0u;
+  const long v = atol(e);
+  return v > 0 ? (uint32_t)v : 0u;
+}
+static void clamp_max_new(job *j) {
+  const uint32_t cap = max_new_limit();
+  if (cap && j->gp.max_new > cap) j->gp.max_new = cap;
+}
+
 /* ---- socket helpers ---- */
 static int send_all(int fd, const char *p, size_t n) {
   while (n) {
@@ -983,6 +998,7 @@ static void run_job(job *j) {
     uint32_t room = O.ctx - used;
     if (j->req_max_tok && j->req_max_tok < room) room = j->req_max_tok;
     j->gp.max_new = room;
+    clamp_max_new(j);
     j->gp.imgs = gimgs;
     j->gp.n_imgs = (uint32_t)j->n_img_urls;
   }
@@ -1799,9 +1815,23 @@ static void handle_chat(int fd, const request *r) {
     else ink_think = 1;
   }
   j->think = FLINT || MIMO || INKLING2 ? 0 : think, j->auto_think = FLINT || (MIMO && think); /* MiMo: the model opens <think> */
-  if (j->think && THINK_END_ID >= 0) {
-    j->gp.reasoning_budget = O.reasoning_budget;
-    if (num_field(root, "reasoning_budget", &v) && v >= 0 && v <= O.ctx) j->gp.reasoning_budget = (uint32_t)v;
+  if ((j->think || (INKLING2 && ink_think)) && THINK_END_ID >= 0) {
+    const int req_budget = num_field(root, "reasoning_budget", &v) && v >= 0 && v <= O.ctx;
+    if (req_budget) {
+      j->gp.reasoning_budget = (uint32_t)v; /* an explicit 0 means off, also for Inkling */
+    } else {
+      j->gp.reasoning_budget = O.reasoning_budget; /* --reasoning-budget, 0 = off */
+      /* Inkling has no <think> block: THINK_END_ID is <|content_text|>, and a
+       * budget closes the reasoning by forcing it. Opt-in: IE_INK_BUDGET. */
+      if (INKLING2 && !j->gp.reasoning_budget) {
+        const char *ib = getenv("IE_INK_BUDGET");
+        if (ib && *ib) j->gp.reasoning_budget = (uint32_t)strtoul(ib, NULL, 10);
+      }
+    }
+  }
+  if (INKLING2) { /* the ids a reasoning budget forces at the end of the thinking block */
+    j->gp.ink_end_message_id = TOOL_CALL_CLOSE_ID >= 0 ? (uint32_t)TOOL_CALL_CLOSE_ID : 0u;
+    j->gp.ink_content_text_id = THINK_END_ID >= 0 ? (uint32_t)THINK_END_ID : 0u;
   }
   /* sampling: the request's values, else the defaults for its thinking mode (flint decides itself: thinking) */
   const sampling *sd = &SAMPLING[INKLING2 ? ink_think : (FLINT || think)];
@@ -1893,6 +1923,7 @@ static void handle_chat(int fd, const request *r) {
     if (j->req_max_tok < room) room = j->req_max_tok;
   }
   j->gp.max_new = room;
+  clamp_max_new(j);
 
   pthread_mutex_lock(&QM);
   if (QN >= O.queue_max) {

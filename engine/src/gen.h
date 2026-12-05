@@ -43,6 +43,7 @@ typedef struct {
   uint32_t dry_hits;               /* candidates penalized in this request */
   uint32_t vocab;                  /* upper bound on valid candidate ids (0: 0xFFFFFFFFu sentinel only) */
   uint32_t reasoning_end_plus_one, reasoning_left; /* active only while a budgeted reasoning block is open */
+  uint32_t reasoning_next_plus_one; /* Inkling: the token forced right after the end token (0: none) */
   int reasoning_limited;
 } sampler;
 
@@ -73,6 +74,8 @@ uint32_t sample_cands(sampler *sp, float *v, uint32_t *id, uint32_t n);
 /* The loop penalty: start a request (forget the output), and add output tokens. */
 void dry_begin(sampler *sp);
 void dry_commit(sampler *sp, const uint32_t *t, uint32_t n);
+/* Record one output token (DRY state and the reasoning budget); tests use it directly. */
+void ie_commit_output_token(sampler *sp, uint32_t token);
 /* The top K candidates of rows r0 .. r0 + n - 1 of the logits on the GPU:
  * 1 if done, 0 if the backend cannot (then the host selects). */
 int gpu_cands(const sampler *sp, backend *b, const graph *g, uint32_t r0, uint32_t n, uint32_t V, float *cv, uint32_t *ci);
@@ -129,6 +132,9 @@ typedef struct {
   uint32_t dry_pause_open_plus_one, dry_pause_close_plus_one; /* pause DRY inside [open, close] (0: off) */
   int dry_pause_after_reset; /* ignore open/close until dry_reset has been seen */
   uint32_t reasoning_budget; /* 0: no cap on the reasoning block */
+  /* Inkling: a budget closes the thinking block by forcing <|end_message|>
+   * and then <|content_text|> (0: not Inkling; the Qwen path uses dry_reset). */
+  uint32_t ink_end_message_id, ink_content_text_id;
   uint32_t chunk;   /* prompt chunk (GPU) */
   int cache;        /* use and update the prompt cache (needs backend.snap) */
   /* where the messages are in the prompt (token positions; 0: unknown): sys_end, the end of the first (system) message

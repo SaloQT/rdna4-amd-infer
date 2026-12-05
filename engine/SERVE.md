@@ -85,7 +85,7 @@ Note: if `--host` is not 127.0.0.1, every device on the network that can reach t
 | `--tool-temp T` | -1 (off) | A non-thinking request that carries `tools` and sets no `temperature` uses T (a thinking request, such as an `omp` session, keeps the thinking temperature and the loop penalty). `serve-saluki.ps1` passes 0, the Saluki card's direct tool-call recipe; sampling only, so 0 (greedy) has no loop penalty. A request's own temperature wins |
 | `--no-think` | off | Appends an empty `<think></think>` to the end of the prompt; the model does not output its reasoning |
 | `--effort E` | xhigh (Qwen), high (Inkling-2) | Reasoning effort when thinking. Qwen: xhigh, medium, low (the template's reasoning_effort). Inkling-2: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number from 0 to 0.99; `none` or 0 turns thinking off, and an unknown value is rejected with HTTP 400 (a request's `reasoning_effort` or `chat_template_kwargs.reasoning_effort` takes the same values) |
-| `--reasoning-budget N` | 0 (unlimited) | For Qwen chat with thinking enabled, close the reasoning block after N generated tokens and continue the answer within the request's completion limit |
+| `--reasoning-budget N` | 0 (unlimited) | Close the reasoning block after N generated tokens and continue the answer within the request's completion limit. Qwen thinking, and Inkling-2 thinking (there it forces `<|end_message|>` then `<|content_text|>`; only when the budget actually ran out, a natural end of thinking disarms it). A request's `reasoning_budget` wins, and 0 means off for both |
 | `--queue N` | 8 | Maximum number of queued requests. Beyond that, HTTP 503 is returned |
 | `--no-cache` | off | Turns off the prompt cache; every request is computed from position 0 |
 | `--think-in-content` | off | Writes the reasoning into `content`, wrapped in `<think>…</think>` (old format). Default: the reasoning is in the `reasoning_content` field and `content` holds only the answer |
@@ -101,6 +101,8 @@ Environment variables that change how the server starts or streams (the cache va
 | `IE_DRAFT_VOCAB_DIR` | The folder with the draft-vocabulary shortlist maps that `IE_DRAFT_VOCAB` names (`serve-saluki.ps1` points it at `data\mtp-vocab-pilot\maps\default`) |
 | `IE_DS_W1_HOST=1` | Keeps the DSpark Markov embedding table (`markov.w1.weight`) in pinned host memory instead of VRAM (default: VRAM) |
 | `IE_DRY_TOOL_PAUSE=0` | Keeps the loop penalty active inside tool-call blocks (it is paused there by default) |
+| `IE_INK_BUDGET=N` | The default Inkling-2 reasoning budget when neither `--reasoning-budget` nor the request sets one (unset: off) |
+| `IE_MAX_NEW=N` | An opt-in hard cap on the output tokens of one request, also below an explicit `max_tokens` (unset or 0: off) |
 | `IE_HIP_DEVICE=N` | Windows: picks the GPU for `scripts/env-rocm.ps1` (sets `HIP_VISIBLE_DEVICES`); use it on a PC with an integrated GPU when the detection does not find the RX 9070 XT |
 
 ### DSpark drafter for Inkling-2-Mini
