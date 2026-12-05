@@ -1067,8 +1067,10 @@ KERNEL_HEAVY ie_gemv_q6kq8_ts4(const G u32 *qw, const G u16 *qs, const G u8 *xq,
 /* y = W x: W is Q8_0 (GPU layout: 8 int8 words per block in qw, f16 scales
  * qs), x is Q8. The same grid, lane split and reduction as ie_gemv_q4q8;
  * the block dot product is ie_q8q8_block (8 v_dot4_i32_iu8, both signed). */
-static inline void gemv_q8q8_rows(u32 g, const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
-                                   const G float *bias, const G float *res) {
+/* tiled: the weights in the tiled layout (ie_q8t_blk); 0 for every caller but ie_gexp */
+static inline __attribute__((always_inline)) void gemv_q8q8_rows_t(u32 g, const G u32 *qw, const G f16 *qs, const G u8 *xq,
+                                                                   G float *y, u32 rows, u32 nb, const G float *bias,
+                                                                   const G float *res, u32 tiled) {
   const u32 r = ie_gemv_row(g, tid() >> 5), l = lane();
   if (r < rows) {
     const G u32 *aw = (const G u32 *)xq;
@@ -1082,12 +1084,13 @@ static inline void gemv_q8q8_rows(u32 g, const G u32 *qw, const G f16 *qs, const
         ok[k] = ie_lane_blk(l, t + k) < nb;
         const u32 b = ok[k] ? ie_lane_blk(l, t + k) : ie_lane_blk(l, t);
         /* two 128-bit loads of the 8 weight words, two of the 8 activation words */
-        const G u32 *wp = qw + ie_q8_dst_word(r, b, 0u, nb);
+        const u32 bi = tiled ? ie_q8t_blk(r, b, nb) : ie_q8_dst_scale(r, b, nb);
+        const G u32 *wp = qw + bi * 8u;
         w0[k] = *(const G u32x4 *)wp;
         w1[k] = *(const G u32x4 *)(wp + 4u);
         a0[k] = *(const G u32x4 *)(aw + b * 8u);
         a1[k] = *(const G u32x4 *)(aw + b * 8u + 4u);
-        sc[k] = (float)qs[ie_q8_dst_scale(r, b, nb)] * da[b];
+        sc[k] = (float)qs[bi] * da[b];
       }
       for (u32 k = 0; k < GEMV_U; k++) {
         const u32 wq[8] = {w0[k].x, w0[k].y, w0[k].z, w0[k].w, w1[k].x, w1[k].y, w1[k].z, w1[k].w};
@@ -1100,6 +1103,10 @@ static inline void gemv_q8q8_rows(u32 g, const G u32 *qw, const G f16 *qs, const
     acc = wave_tree_f(acc);
     if (l == 0u) y[r] = epilogue(acc, r, bias, res);
   }
+}
+static inline void gemv_q8q8_rows(u32 g, const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+                                   const G float *bias, const G float *res) {
+  gemv_q8q8_rows_t(g, qw, qs, xq, y, rows, nb, bias, res, 0u);
 }
 KERNEL ie_gemv_q8q8(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
                      const G float *bias, const G float *res, const G float *nw, G float *ny, G u8 *nq, float eps,
@@ -6293,12 +6300,13 @@ static inline float gexp_dot(float acc, u32 kind, const G u32 *qw, const G u16 *
                              const u32 av[8], float da, u32 asb) {
 #pragma clang fp contract(off)
   const Mem am = {av};
-  if (kind == 2u) {
-    const G u32 *wp = qw + ie_q8_dst_word(r, b, 0u, nb);
+  if (kind == 2u || kind == IE_KIND_Q8T) {
+    const u32 bi = kind == IE_KIND_Q8T ? ie_q8t_blk(r, b, nb) : ie_q8_dst_scale(r, b, nb);
+    const G u32 *wp = qw + bi * 8u;
     const u32x4 w0 = *(const G u32x4 *)wp, w1 = *(const G u32x4 *)(wp + 4u);
     const u32 wq[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
     const Mem qm = {wq};
-    const float sc = (float)((const G f16 *)qs)[ie_q8_dst_scale(r, b, nb)] * da;
+    const float sc = (float)((const G f16 *)qs)[bi] * da;
     return acc + sc * (float)(int)ie_q8q8_block(qm, 0u, am, 0u);
   }
   const u32x4 w4 = *(const G u32x4 *)(qw + ie_q4_dst_word(r, b, 0u, nb));
@@ -6401,6 +6409,7 @@ KERNEL ie_gexp(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y, u32
   else if (nb <= 64u && !two_off) gexp_two_rows(wgid(), kind, w, q, x, o, rows, nb);
   else if (kind == 0u) gemv_q4q8_rows(wgid(), w, (const G f16 *)q, x, o, rows, nb, 0, 0);
   else if (kind == 2u) gemv_q8q8_rows(wgid(), w, (const G f16 *)q, x, o, rows, nb, 0, 0);
+  else if (kind == IE_KIND_Q8T) gemv_q8q8_rows_t(wgid(), w, (const G f16 *)q, x, o, rows, nb, 0, 0, 1u);
   else if (kind == 3u) gemv_q4kq8_rows(wgid(), w, q, x, o, rows, nb, 0, 0);
   else if (kind == 4u) gemv_q6kq8_rows(wgid(), w, q, x, o, rows, nb, 0, 0);
   else if (kind == 5u) gemv_q5kq8_rows(wgid(), w, q, x, o, rows, nb, 0, 0);

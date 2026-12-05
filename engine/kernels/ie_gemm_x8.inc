@@ -3,7 +3,8 @@
  *
  * ie_gemm_x8: by groups like ie_gexp_t, with its signature: group e = grid y (the pairs list[offs[e] .. offs[e + 1]),
  * or 0 .. np - 1 without a list), workgroup (grid x) = X8_WR rows. Pair p reads the Q8 row X + (p / xdiv) xs (40 nb
- * bytes: quants, then nb f32 scales) and writes the floats Y + p ys, plus the row res + p rs when res.
+ * bytes: quants, then nb f32 scales) and writes the floats Y + p ys, plus the row res + p rs when res. kind
+ * IE_KIND_Q8T: the weights in the tiled layout (ie_q8t_blk, src/hip.c q8_tile_experts), else row-major.
  *
  * ie_gemm_q8w: one matrix, the signature of ie_gemm_q8r (y = W x + bias + res for T tokens; xs: bytes between Q8
  * rows, ys and rs: floats between rows), grid x = windows of X8_TP X8_NP tokens, grid y = X8_WR rows. The windows of
@@ -45,16 +46,19 @@ static LDS float x8_d[2][X8_KB * X8_TP] __attribute__((aligned(16))); /* [block]
 static inline __attribute__((always_inline)) void x8_gemm(const G u8 *qw, const G f16 *qs, const G u8 *X, G u8 *Y,
                                                           u32 rows, u32 nb, const G u32 *list, u32 p0, u32 p1, u32 rb,
                                                           u32 xs, u32 ys, u32 xdiv, const G float *bias, const G u8 *res,
-                                                          u32 rs) {
+                                                          u32 rs, u32 tiled) {
   const u32 t0 = tid(), w = t0 >> 5, l = lane(), h = l >> 4, c = l & 15u;
   const u32 rw = rb + w * 16u * X8_RT; /* the wave's first row */
+  /* a row's blocks: 32 bytes and one scale apart, or in the tiled layout (ie_q8t_blk) 16 times that */
+  const u32 wst = tiled ? 512u : 32u, sst = tiled ? 16u : 1u;
   const G u8 *wrow[X8_RT];
   const G f16 *srow[X8_RT];
 #pragma unroll
   for (u32 i = 0; i < X8_RT; i++) {
     const u32 r = rw + 16u * i + c, rr = r < rows ? r : rows - 1u; /* rows past the end: computed, not stored */
-    wrow[i] = qw + (unsigned long)rr * nb * 32u;
-    srow[i] = qs + (unsigned long)rr * nb;
+    const unsigned long bi = tiled ? (unsigned long)(rr >> 4) * nb * 16u + (rr & 15u) : (unsigned long)rr * nb;
+    wrow[i] = qw + bi * 32u;
+    srow[i] = qs + bi;
   }
   for (u32 pb = p0; pb < p1; pb += X8_TP) {
     const u32 npp = p1 - pb < X8_TP ? p1 - pb : X8_TP;
@@ -108,9 +112,9 @@ static inline __attribute__((always_inline)) void x8_gemm(const G u8 *qw, const 
 #pragma unroll
       for (u32 i = 0; i < X8_RT; i++) {
         const u32 g = q < nb ? q : nb - 1u;
-        const G u32x4 *p = (const G u32x4 *)(wrow[i] + (g << 5));
+        const G u32x4 *p = (const G u32x4 *)(wrow[i] + g * wst);
         w0[q][i] = __builtin_bit_cast(x8_v4i, p[0]), w1[q][i] = __builtin_bit_cast(x8_v4i, p[1]);
-        wd[q][i] = (float)srow[i][g];
+        wd[q][i] = (float)srow[i][g * sst];
       }
     u32 bf = 0;
     for (u32 kb0 = 0; kb0 < nb; kb0 += X8_KB) {
@@ -125,9 +129,9 @@ static inline __attribute__((always_inline)) void x8_gemm(const G u8 *qw, const 
 #if X8_DIAG == 2 /* experiment (wrong output): the math without the weight loads */
           w0[sn][i] = (x8_v4i)((int)gn), w1[sn][i] = (x8_v4i)((int)gn + 1), wd[sn][i] = 1.0f;
 #else
-          const G u32x4 *p = (const G u32x4 *)(wrow[i] + (gn << 5));
+          const G u32x4 *p = (const G u32x4 *)(wrow[i] + gn * wst);
           w0[sn][i] = __builtin_bit_cast(x8_v4i, p[0]), w1[sn][i] = __builtin_bit_cast(x8_v4i, p[1]);
-          wd[sn][i] = (float)srow[i][gn];
+          wd[sn][i] = (float)srow[i][gn * sst];
 #endif
         }
 #pragma unroll
@@ -176,18 +180,17 @@ static inline __attribute__((always_inline)) void x8_gemm(const G u8 *qw, const 
 }
 KERNEL ie_gemm_x8(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb, const G u32 *list,
                   const G u32 *offs, u32 np, u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind, const G u8 *res, u32 rs) {
-  (void)kind;
   const u32 e = list ? tokid() : 0u;
   const u32 p0 = list ? offs[e] : 0u, p1 = list ? offs[e + 1u] : np;
   if (p0 >= p1 || wgid() * X8_WR >= rows) return; /* the whole workgroup */
   x8_gemm((const G u8 *)(qw0 + (unsigned long)e * qwn), (const G f16 *)(qs0 + (unsigned long)e * qsn), X, Y, rows, nb,
-          list, p0, p1, wgid() * X8_WR, xs, ys, xdiv, 0, res, rs);
+          list, p0, p1, wgid() * X8_WR, xs, ys, xdiv, 0, res, rs, kind == IE_KIND_Q8T);
 }
 KERNEL ie_gemm_q8w(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb, const G float *bias,
                    const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
   const u32 p0 = wgid() * (X8_TP * X8_NP), rb = tokid() * X8_WR;
   if (p0 >= T || rb >= rows) return; /* the whole workgroup */
   const u32 p1 = T - p0 < X8_TP * X8_NP ? T : p0 + X8_TP * X8_NP;
-  x8_gemm((const G u8 *)qw, qs, xq, (G u8 *)y, rows, nb, 0, p0, p1, rb, xs, 4u * ys, 1u, bias, (const G u8 *)res, 4u * rs);
+  x8_gemm((const G u8 *)qw, qs, xq, (G u8 *)y, rows, nb, 0, p0, p1, rb, xs, 4u * ys, 1u, bias, (const G u8 *)res, 4u * rs, 0u);
 }
 #endif

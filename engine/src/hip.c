@@ -2063,9 +2063,37 @@ static void *sdev_put(void *host, size_t bytes, int in_host) {
   free(host);
   return dev;
 }
+/* MAT_Q8 experts go to the device in the tiled layout (ie_q8t_blk): each 16-row tile of an expert streams from one
+ * contiguous range instead of 16 rows 32 bytes at a time, which ie_gemm_x8 reads 1.65 times faster on the gate/up
+ * experts (ie_gexp: within 3%). The kernels read it as kind IE_KIND_Q8T. IE_Q8_TILED=0: row-major as everywhere else. */
+static void q8_tile_experts(mat *w) {
+  static int on = -1;
+  if (on < 0) on = !(getenv("IE_Q8_TILED") && getenv("IE_Q8_TILED")[0] == '0');
+  if (!on || w->kind != MAT_Q8 || w->n_exp <= 1 || w->rows % 16u || !w->qw || !w->qs) return;
+  const uint32_t rows = w->rows, nb = w->nb;
+  const size_t nbk = (size_t)rows * nb; /* blocks of one expert */
+  uint32_t *tw = malloc(nbk * 32u);
+  uint16_t *ts = malloc(nbk * 2u);
+  if (!tw || !ts) ie_die("q8_tile_experts: out of memory");
+  for (uint32_t e = 0; e < w->n_exp; e++) {
+    uint32_t *qw = w->qw + (size_t)e * nbk * 8u;
+    uint16_t *qs = w->qs + (size_t)e * nbk;
+    for (uint32_t r = 0; r < rows; r++)
+      for (uint32_t b0 = 0; b0 < nb; b0++) {
+        const size_t i = ie_q8t_blk(r, b0, nb), s = (size_t)r * nb + b0;
+        memcpy(tw + i * 8u, qw + s * 8u, 32u);
+        ts[i] = qs[s];
+      }
+    memcpy(qw, tw, nbk * 32u);
+    memcpy(qs, ts, nbk * 2u);
+  }
+  free(tw), free(ts);
+  w->tiled = 1;
+}
 static void gpu_sink(mat *w) {
   if (!w->rows || w->d0) return;
   g_weights_loaded = 1;
+  q8_tile_experts(w);
   const size_t ne = w->n_exp > 1 ? w->n_exp : 1; /* experts: n_exp matrices one after the other */
   if (w->kind == MAT_RAWQ) { /* raw GGUF blocks: qs only */
     if (!w->qs) return;
@@ -6956,7 +6984,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         if (w->kind != MAT_Q4 && w->kind != MAT_Q8 && w->kind != MAT_Q4K && w->kind != MAT_Q6K &&
             w->kind != MAT_Q5K && w->kind != MAT_IQ4XS && w->kind != MAT_IQ4NL)
           ie_die("expert GEMV: kind %d has no GPU kernel", w->kind);
-        u32 rows = w->rows, nb = w->nb, as = o->astr, bs = o->bstr, kind = (u32)w->kind;
+        u32 rows = w->rows, nb = w->nb, as = o->astr, bs = o->bstr, kind = w->tiled ? IE_KIND_Q8T : (u32)w->kind;
         u32 qwn = (u32)mat_qw_words(w->kind, w->rows, w->cols), qsn = (u32)mat_qs_n(w->kind, w->rows, w->cols);
         /* IE_GEXP_TWO=1: the gate/up experts (nb 64) two rows per wave too. Off by
          * default: measured slower (flint UD-Q4_K_XL: 1.45 vs 1.26 ms per token in ie_gexp) */
@@ -6969,7 +6997,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           u32 xs = as ? as : at, xdiv = as ? 1u : K, zero = 0u;
           void *nul = NULL;
           void *ta[] = {&w0, &w1, &A, &B, &rows, &nb, &b->ms_list, &b->ms_offs, &zero, &qwn, &qsn, &xs, &bs, &xdiv, &kind, &nul, &zero};
-          if (kind == (u32)MAT_Q8 && b->k[K_GEMM_X8] && !mk.rec && nb % 8u == 0u && gemm_x8_on()) {
+          if ((kind == (u32)MAT_Q8 || kind == IE_KIND_Q8T) && b->k[K_GEMM_X8] && !mk.rec && nb % 8u == 0u && gemm_x8_on()) {
             launch_t(b, K_GEMM_X8, (rows + IE_X8_WR - 1u) / IE_X8_WR, m->n_exp, ta);
             break;
           }

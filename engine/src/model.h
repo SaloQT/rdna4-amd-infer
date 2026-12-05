@@ -48,6 +48,8 @@ typedef struct {
   /* 1: the streaming load puts d0, d1 in pinned host memory the device reads
    * (the token embedding: one row per token, 1.3 GB of VRAM saved) */
   int host;
+  /* MAT_Q8 experts on the GPU: d0, d1 in the tiled layout (ie_q8t_blk), the kernels' kind IE_KIND_Q8T */
+  int tiled;
   struct mat_lora *lora;
   /* A Hadamard-folded weight (prism.hadamard): 0 none, else 1 + the index in model.had_sign of the sign vector of
    * width cols. Its GEMV reads the Q8 of OP_HADQ (the rotated f32 input), never the producer's Q8 copy (matvec_into).
