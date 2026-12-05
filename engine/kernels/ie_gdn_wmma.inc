@@ -327,6 +327,273 @@ static LDS __bf16 gw_sq_mh[GC][40] __attribute__((aligned(16)));
 static LDS __bf16 gw_sq_ml[GC][40] __attribute__((aligned(16)));
 static LDS float gw_sq_G[GC];
 
+#if defined(__GFX11__)
+/* gfx11: the same kernel on the native WMMA layouts, without the operand and accumulator swaps of
+ * ie_wmma_compat.h. The state, Delta and O tiles stay in the gfx11 C/D layout (lane l: column 16 w + (l & 15),
+ * element e: row 2e + (l >> 4)); a tile used as the B operand (K = its 16 rows) is rebuilt per lane by gw11_b, and
+ * the A operands (lane: row l & 15 with all 16 K, both half-waves alike) come from LDS. Every product has the
+ * operands and K order of the gfx12 kernel, so the results are bitwise the same. Tile 1 (rows 16..31 of the chunk)
+ * is computed even when n <= 16: its W, Q, K^T rows are staged as zeros and its outputs are not stored, and
+ * without the branches LLVM cannot gather the eight tile-1 blocks after the loop (all eight B operands live). */
+typedef short gw_s16 __attribute__((ext_vector_type(16)));
+typedef unsigned int gw_u8v __attribute__((ext_vector_type(8)));
+
+static inline __attribute__((always_inline)) gw_s16 gw11_a(const LDSP __bf16 *p) { return *(const LDSP gw_s16 *)p; }
+
+/* B operand from a C/D-layout tile x (rows 2e + h of this lane's column): its BF16 hi and lo parts with K = rows
+ * 0..15. Each lane packs its own rows (4i + h, 4i + 2 + h) in dword i, takes the partner half-wave's dword over
+ * permlanex16, and v_perm interleaves the two (s0, s1: the byte selects of this half-wave). */
+static inline __attribute__((always_inline)) void gw11_b(gw_f8 x, u32 s0, u32 s1, gw_s16 *bh, gw_s16 *bl) {
+  gw_u8v oh, ol;
+#pragma unroll
+  for (u32 i = 0; i < 4u; i++) {
+    const float a = x[2u * i], b = x[2u * i + 1u];
+    const u32 ah = gw_rne_bf16_hi32(a), bhi = gw_rne_bf16_hi32(b);
+    const u32 al = gw_rne_bf16_hi32(a - __builtin_bit_cast(float, ah));
+    const u32 blo = gw_rne_bf16_hi32(b - __builtin_bit_cast(float, bhi));
+    const u32 ph = (ah >> 16) | bhi, pl = (al >> 16) | blo;
+    const u32 qh = iwc_xhalf(ph), ql = iwc_xhalf(pl);
+    oh[2u * i] = __builtin_amdgcn_perm(qh, ph, s0), oh[2u * i + 1u] = __builtin_amdgcn_perm(qh, ph, s1);
+    ol[2u * i] = __builtin_amdgcn_perm(ql, pl, s0), ol[2u * i + 1u] = __builtin_amdgcn_perm(ql, pl, s1);
+  }
+  *bh = __builtin_bit_cast(gw_s16, oh);
+  *bl = __builtin_bit_cast(gw_s16, ol);
+}
+
+static inline __attribute__((always_inline)) gw_f8 gw11_pair(gw_s16 ah, gw_s16 al, gw_s16 bh, gw_s16 bl, gw_f8 acc) {
+  acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ah, bh, acc);
+  acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ah, bl, acc);
+  acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(al, bh, acc);
+  __asm__ volatile("" : "+v"(acc)); /* the WMMAs are pure: LLVM would sink them to their uses, keeping their operands
+                                      * (all eight k-tiles' A and B) live */
+  return acc;
+}
+
+KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float *W, const G float *Mb,
+                             const G float *Gc, const G float *in, const G float *nw, G float *out, G u8 *oq,
+                             u32 cd, float eps, u32 is, u32 os, u32 qs,
+                             G float *S, u32 c, u32 ns, u32 pos, u32 T, u32 nk, u32 nv) {
+  const u32 h = wgid();
+  if (h >= nv || T == 0u) return;
+  const u32 kh = h % nk, th = tid(), w = th >> 5, l = lane(), hl = l >> 4, rl = l & 15u;
+  const u32 col = 16u * w + rl;
+  const u32 s0 = hl ? 0x01000504u : 0x05040100u, s1 = hl ? 0x03020706u : 0x07060302u;
+  const unsigned long slot = (unsigned long)nv * 16384u;
+  const unsigned long wrs = (unsigned long)nv * 128u, qrs = (unsigned long)nk * 256u;
+  const G float *Sp = S + (unsigned long)c * slot + (unsigned long)h * 16384u;
+
+  gw_f8 st[8];
+#pragma unroll
+  for (u32 kd = 0; kd < 8u; kd++)
+#pragma unroll
+    for (u32 e = 0; e < 8u; e++)
+      st[kd][e] = pos ? Sp[(16u * kd + 2u * e + hl) * 128u + col] : 0.0f;
+
+  float nw_q[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  if (nw) {
+#pragma unroll
+    for (u32 q = 0; q < 4u; q++) nw_q[q] = nw[32u * q + l];
+  }
+
+  for (u32 b = 0, t0 = 0; t0 < T; b++, t0 += GC) {
+    const u32 n = T - t0 < GC ? T - t0 : GC;
+    /* opaque copies of the thread/lane numbers: the per-lane addresses are computed in the loop, not kept in
+     * registers across it */
+    u32 tho = th, rlo = rl, hlo = hl;
+    __asm__ volatile("" : "+v"(tho), "+v"(rlo), "+v"(hlo));
+    const u32 th = tho, rl = rlo, hl = hlo, col = 16u * w + rlo;
+
+    /* Stage W, Q, M (BF16-pair) + Gc into LDS, and preload U into VGPRs */
+    {
+      f4 w4[4], q4[4];
+#pragma unroll
+      for (u32 m = 0; m < 4u; m++) {
+        const u32 e = th + NT * m, r = e >> 5, c4 = 4u * (e & 31u);
+        w4[m] = r < n ? *(const G f4 *)(W + (unsigned long)(t0 + r) * wrs + h * 128u + c4) : (f4){0.0f, 0.0f, 0.0f, 0.0f};
+        q4[m] = r < n ? *(const G f4 *)(qk + (unsigned long)(t0 + r) * qrs + kh * 256u + c4) : (f4){0.0f, 0.0f, 0.0f, 0.0f};
+      }
+      const u32 mr = th >> 3, mc4 = 4u * (th & 7u);
+      const f4 mv = *(const G f4 *)(Mb + (((unsigned long)b * nv + h) * GC + mr) * GC + mc4);
+      const float gv = th < n ? Gc[(unsigned long)(t0 + th) * nv + h] : 0.0f;
+
+#pragma unroll
+      for (u32 m = 0; m < 4u; m++) {
+        const u32 e = th + NT * m, r = e >> 5, c4 = 4u * (e & 31u);
+        gw_u2 whi, wlo, qhi, qlo;
+        gw_split_f4(w4[m], &whi, &wlo);
+        gw_split_f4(q4[m], &qhi, &qlo);
+        *(LDSP gw_u2 *)&gw_sq_u1.w.wh[r][c4] = whi;
+        *(LDSP gw_u2 *)&gw_sq_u1.w.wl[r][c4] = wlo;
+        *(LDSP gw_u2 *)&gw_sq_qh[r][c4] = qhi;
+        *(LDSP gw_u2 *)&gw_sq_ql[r][c4] = qlo;
+      }
+      {
+        gw_u2 mhi, mlo;
+        gw_split_f4(mv, &mhi, &mlo);
+        *(LDSP gw_u2 *)&gw_sq_mh[mr][mc4] = mhi;
+        *(LDSP gw_u2 *)&gw_sq_ml[mr][mc4] = mlo;
+      }
+      if (th < GC) gw_sq_G[th] = gv;
+    }
+
+    gw_f8 u_reg[2];
+#pragma unroll
+    for (u32 mt = 0; mt < 2u; mt++)
+#pragma unroll
+      for (u32 v = 0; v < 8u; v++) {
+        const u32 rt = 16u * mt + 2u * v + hl;
+        u_reg[mt][v] = rt < n ? U[(unsigned long)(t0 + rt) * wrs + h * 128u + col] : 0.0f;
+      }
+
+    lbarrier();
+
+    /* W * S0 and Q * S0 directly from st[kd] registers */
+    gw_f8 ws[2] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+                   {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+    gw_f8 qs_acc[2] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+                       {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+#pragma unroll
+    for (u32 kd = 0; kd < 8u; kd++) {
+      gw_s16 sh, sl;
+      gw11_b(st[kd], s0, s1, &sh, &sl);
+      ws[0] = gw11_pair(gw11_a(&gw_sq_u1.w.wh[rl][16u * kd]), gw11_a(&gw_sq_u1.w.wl[rl][16u * kd]), sh, sl, ws[0]);
+      qs_acc[0] = gw11_pair(gw11_a(&gw_sq_qh[rl][16u * kd]), gw11_a(&gw_sq_ql[rl][16u * kd]), sh, sl, qs_acc[0]);
+      {
+        ws[1] = gw11_pair(gw11_a(&gw_sq_u1.w.wh[16u + rl][16u * kd]), gw11_a(&gw_sq_u1.w.wl[16u + rl][16u * kd]), sh, sl,
+                          ws[1]);
+        qs_acc[1] = gw11_pair(gw11_a(&gw_sq_qh[16u + rl][16u * kd]), gw11_a(&gw_sq_ql[16u + rl][16u * kd]), sh, sl,
+                              qs_acc[1]);
+      }
+    }
+
+    /* Delta = U - W * S0 */
+    gw_f8 d_reg[2], o_acc[2];
+    gw_s16 dh[2], dl[2];
+#pragma unroll
+    for (u32 mt = 0; mt < 2u; mt++) {
+#pragma unroll
+      for (u32 v = 0; v < 8u; v++) {
+        const u32 rt = 16u * mt + 2u * v + hl;
+        const float gl = gw_sq_G[rt];
+        d_reg[mt][v] = rt < n ? (u_reg[mt][v] - ws[mt][v]) : 0.0f;
+        o_acc[mt][v] = rt < n ? (__builtin_expf(gl) * qs_acc[mt][v]) : 0.0f;
+      }
+      gw11_b(d_reg[mt], s0, s1, &dh[mt], &dl[mt]);
+    }
+
+    /* O = diag(gamma) Q S0 + M * Delta (M is lower-triangular: (0,0), (1,0), (1,1)) */
+    o_acc[0] = gw11_pair(gw11_a(&gw_sq_mh[rl][0]), gw11_a(&gw_sq_ml[rl][0]), dh[0], dl[0], o_acc[0]);
+    {
+      o_acc[1] = gw11_pair(gw11_a(&gw_sq_mh[16u + rl][0]), gw11_a(&gw_sq_ml[16u + rl][0]), dh[0], dl[0], o_acc[1]);
+      o_acc[1] = gw11_pair(gw11_a(&gw_sq_mh[16u + rl][16u]), gw11_a(&gw_sq_ml[16u + rl][16u]), dh[1], dl[1], o_acc[1]);
+    }
+
+    /* Rescale Delta_tilde = diag(gamma_n / gamma) * Delta in registers */
+    const float Gn = gw_sq_G[n - 1u], eg = __builtin_expf(Gn);
+#pragma unroll
+    for (u32 kt = 0; kt < 2u; kt++) {
+      gw_f8 d_sc;
+#pragma unroll
+      for (u32 v = 0; v < 8u; v++) {
+        const u32 rt = 16u * kt + 2u * v + hl;
+        d_sc[v] = rt < n ? (__builtin_expf(Gn - gw_sq_G[rt]) * d_reg[kt][v]) : 0.0f;
+      }
+      gw11_b(d_sc, s0, s1, &dh[kt], &dl[kt]);
+    }
+
+    lbarrier(); /* W reads complete before K^T stages into gw_sq_u1.kt */
+
+    /* Stage K^T [128][32] into gw_sq_u1.kt */
+    {
+      f4 k4[4];
+#pragma unroll
+      for (u32 m = 0; m < 4u; m++) {
+        const u32 e = th + NT * m, r = e >> 5, c4 = 4u * (e & 31u);
+        k4[m] = r < n ? *(const G f4 *)(qk + (unsigned long)(t0 + r) * qrs + kh * 256u + 128u + c4)
+                      : (f4){0.0f, 0.0f, 0.0f, 0.0f};
+      }
+#pragma unroll
+      for (u32 m = 0; m < 4u; m++) {
+        const u32 e = th + NT * m, r = e >> 5, c4 = 4u * (e & 31u);
+        __bf16 kh0, kl0, kh1, kl1, kh2, kl2, kh3, kl3;
+        gw_split_scalar(k4[m].x, &kh0, &kl0);
+        gw_split_scalar(k4[m].y, &kh1, &kl1);
+        gw_split_scalar(k4[m].z, &kh2, &kl2);
+        gw_split_scalar(k4[m].w, &kh3, &kl3);
+        gw_sq_u1.kt.kth[c4 + 0u][r] = kh0, gw_sq_u1.kt.ktl[c4 + 0u][r] = kl0;
+        gw_sq_u1.kt.kth[c4 + 1u][r] = kh1, gw_sq_u1.kt.ktl[c4 + 1u][r] = kl1;
+        gw_sq_u1.kt.kth[c4 + 2u][r] = kh2, gw_sq_u1.kt.ktl[c4 + 2u][r] = kl2;
+        gw_sq_u1.kt.kth[c4 + 3u][r] = kh3, gw_sq_u1.kt.ktl[c4 + 3u][r] = kl3;
+      }
+    }
+    lbarrier();
+
+    /* S_new = gamma_n * S0 + K^T * Delta_tilde (accumulates directly into st[kd]) */
+#pragma unroll
+    for (u32 kd = 0; kd < 8u; kd++) {
+      st[kd] *= eg;
+      st[kd] = gw11_pair(gw11_a(&gw_sq_u1.kt.kth[16u * kd + rl][0]), gw11_a(&gw_sq_u1.kt.ktl[16u * kd + rl][0]), dh[0],
+                         dl[0], st[kd]);
+      st[kd] = gw11_pair(gw11_a(&gw_sq_u1.kt.kth[16u * kd + rl][16u]), gw11_a(&gw_sq_u1.kt.ktl[16u * kd + rl][16u]),
+                         dh[1], dl[1], st[kd]);
+    }
+
+    if (!nw) {
+      if (out) {
+#pragma unroll
+        for (u32 mt = 0; mt < 2u; mt++)
+#pragma unroll
+          for (u32 v = 0; v < 8u; v++) {
+            const u32 rt = 16u * mt + 2u * v + hl;
+            if (rt < n) out[(unsigned long)(t0 + rt) * os + h * 128u + col] = o_acc[mt][v];
+          }
+      }
+      lbarrier();
+    } else {
+      lbarrier(); /* K^T reads complete before O stages into gw_sq_u1.o */
+#pragma unroll
+      for (u32 mt = 0; mt < 2u; mt++)
+#pragma unroll
+        for (u32 v = 0; v < 8u; v++) gw_sq_u1.o[16u * mt + 2u * v + hl][col] = o_acc[mt][v];
+      lbarrier();
+
+      const u32 nb_tot = (nv * 128u) >> 5;
+      for (u32 rt = w; rt < n; rt += 8u) {
+        float ov[4], s2 = 0.0f;
+#pragma unroll
+        for (u32 q = 0; q < 4u; q++) {
+          ov[q] = gw_sq_u1.o[rt][32u * q + l];
+          s2 += ov[q] * ov[q];
+        }
+        s2 = wave_sum_all(s2);
+        const int sig_z = eps < 0.0f;
+        const float aeps = sig_z ? -eps : eps;
+        const float r = 1.0f / __builtin_sqrtf(s2 / 128.0f + aeps);
+        const G float *in_z = in + (unsigned long)(t0 + rt) * is + cd + h * 128u;
+        G float *out_r = out ? (out + (unsigned long)(t0 + rt) * os + h * 128u) : (G float *)0;
+        G u8 *oq_r = oq ? (oq + (unsigned long)(t0 + rt) * qs) : (G u8 *)0;
+#pragma unroll
+        for (u32 q = 0; q < 4u; q++) {
+          const u32 jj = 32u * q + l;
+          const float z = in_z[jj];
+          const float zg = sig_z ? (1.0f / (1.0f + __builtin_expf(-z))) : (z / (1.0f + __builtin_expf(-z)));
+          const float y = ov[q] * r * nw_q[q] * zg;
+          if (out_r) out_r[jj] = y;
+          if (oq_r) quant_wave(y, (h * 128u + 32u * q) >> 5, oq_r, nb_tot);
+        }
+      }
+      lbarrier();
+    }
+  }
+
+  G float *Sw = S + (unsigned long)((c + T - 1u) % ns) * slot + (unsigned long)h * 16384u;
+#pragma unroll
+  for (u32 kd = 0; kd < 8u; kd++)
+#pragma unroll
+    for (u32 e = 0; e < 8u; e++)
+      Sw[(16u * kd + 2u * e + hl) * 128u + col] = st[kd][e];
+}
+#else
 KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float *W, const G float *Mb,
                              const G float *Gc, const G float *in, const G float *nw, G float *out, G u8 *oq,
                              u32 cd, float eps, u32 is, u32 os, u32 qs,
@@ -570,5 +837,6 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
     for (u32 e = 0; e < 8u; e++)
       Sw[(16u * kd + 8u * hl + e) * 128u + col] = st[kd][e];
 }
+#endif /* __GFX11__ */
 
 #endif /* !IE_MEGA */
