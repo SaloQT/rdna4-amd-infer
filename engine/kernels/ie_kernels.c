@@ -10129,6 +10129,46 @@ KERNEL ie_hc_norm_t(const G float *a, const G float *c, const G float *inj, floa
                eps);
 }
 
+/* ie_hc_norm_rn_t: ie_hc_norm_t without the 134 MB xn float write; stores only the 4 inv-rms floats per token in
+ * xn[0..3] so ie_hc_upmix_rn_t recomputes xn = (res_next * r) * nw bitwise identically. */
+KERNEL ie_hc_norm_rn_t(const G float *a, const G float *c, const G float *inj, float escale, G float *res_next,
+                       const G float *nw, G float *xn, G u8 *xq, float eps, u32 as, u32 cs, u32 is, u32 rs, u32 xs,
+                       u32 qs) {
+  a = TOKC(a, as);
+  c = c ? TOKC(c, cs) : c;
+  inj = TOKC(inj, is);
+  res_next = TOK(res_next, rs);
+  xn = TOK(xn, xs);
+  xq = TOK(xq, qs);
+  const u32 s = wgid(), t0 = tid(), wid = t0 >> 5, l = lane();
+  const u32 kn = HC_N / NT, nbt = (HC_NH * HC_N) >> 5;
+  const float ws = c ? 2.0f * sigmoidf(inj[s] * escale) : 0.0f;
+  float v[HC_N / NT], wv[HC_N / NT];
+  float ss = 0.0f;
+#pragma unroll
+  for (u32 k = 0; k < kn; k++) {
+    const u32 j = s * HC_N + t0 + k * NT;
+    v[k] = c ? a[j] + c[t0 + k * NT] * ws : a[j];
+    wv[k] = nw[j];
+    ss += v[k] * v[k];
+  }
+  ss = wave_sum_all(ss);
+  if (l == 0u) q4_red[wid] = ss;
+  lbarrier();
+  float tot = 0.0f;
+#pragma unroll
+  for (u32 k = 0; k < 8u; k++) tot += q4_red[k];
+  const float r = 1.0f / __builtin_sqrtf(tot / (float)HC_N + eps);
+  if (t0 == 0u) xn[s] = r;
+#pragma unroll
+  for (u32 k = 0; k < kn; k++) {
+    const u32 j = s * HC_N + t0 + k * NT;
+    const float y = v[k] * r * wv[k];
+    if (c) res_next[j] = v[k];
+    quant_wave(y, j >> 5, xq, nbt);
+  }
+}
+
 /* Grid n / 32, block 256, T = 1; lo has 256 values (the w_up GEMV: nb = 8, one block per lane, 8 lanes per row) and
  * there are 4 streams (the 4 lane groups of a wave: stream s = lane / 8). Wave v of workgroup g does dims
  * d = 32 g + 4 v + k (k < 4): it first issues the loads of their 16 weight rows and of xn, then every workgroup

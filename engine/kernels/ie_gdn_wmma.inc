@@ -215,6 +215,92 @@ KERNEL ie_gdn_prep_ring(const G float *in, G float *ring, const G float *cw, con
   }
 }
 
+
+/* ie_gdn_prep_ring_s: bitwise-identical to ie_gdn_prep_ring with contiguous per-wave token slices and a
+ * 3-element shift register so in[] is read once per token instead of 4 times. */
+KERNEL ie_gdn_prep_ring_s(const G float *in, G float *ring, const G float *cw, const G float *dtb, const G float *sa,
+                          u32 pos, u32 T, u32 cd, u32 nk, u32 nv, float eps, u32 is, G float *qk, G float *vv, G float *bg) {
+#pragma clang fp contract(off)
+  const u32 wg = wgid(), th = tid(), w = th >> 5, l = lane();
+  const u32 n_heads = 2u * nk + nv, inner = nv * 128u;
+  if (wg >= n_heads || T == 0u) return;
+  const u32 c_base = wg * 128u;
+
+  f4 wc[4];
+  float x1[4], x2[4], x3[4];
+  const u32 per = (T + 7u) >> 3;
+  const u32 tb = w * per;
+  const u32 te = tb + per < T ? tb + per : T;
+
+#pragma unroll
+  for (u32 q = 0; q < 4u; q++) {
+    const u32 c = c_base + 32u * q + l;
+    wc[q] = *(const G f4 *)(cw + c * 4u);
+    if (tb < te) {
+      x3[q] = tb >= 3u ? in[(unsigned long)(tb - 3u) * is + c]
+                       : (tb == 2u ? (pos >= 1u ? ring[(unsigned long)((pos - 1u) & (GDN_RING - 1u)) * cd + c] : 0.0f)
+                                   : (tb == 1u ? (pos >= 2u ? ring[(unsigned long)((pos - 2u) & (GDN_RING - 1u)) * cd + c] : 0.0f)
+                                               : (pos >= 3u ? ring[(unsigned long)((pos - 3u) & (GDN_RING - 1u)) * cd + c] : 0.0f)));
+      x2[q] = tb >= 2u ? in[(unsigned long)(tb - 2u) * is + c]
+                       : (tb == 1u ? (pos >= 1u ? ring[(unsigned long)((pos - 1u) & (GDN_RING - 1u)) * cd + c] : 0.0f)
+                                   : (pos >= 2u ? ring[(unsigned long)((pos - 2u) & (GDN_RING - 1u)) * cd + c] : 0.0f));
+      x1[q] = tb >= 1u ? in[(unsigned long)(tb - 1u) * is + c]
+                       : (pos >= 1u ? ring[(unsigned long)((pos - 1u) & (GDN_RING - 1u)) * cd + c] : 0.0f);
+    }
+  }
+
+  for (u32 t = tb; t < te; t++) {
+    float y4[4], ss = 0.0f;
+#pragma unroll
+    for (u32 q = 0; q < 4u; q++) {
+      const u32 c = c_base + 32u * q + l;
+      const float x0 = in[(unsigned long)t * is + c];
+      const float acc = ((x3[q] * wc[q].x + x2[q] * wc[q].y) + x1[q] * wc[q].z) + x0 * wc[q].w;
+      x3[q] = x2[q];
+      x2[q] = x1[q];
+      x1[q] = x0;
+      const float y = acc / (1.0f + __builtin_expf(-acc));
+      y4[q] = y;
+      ss += y * y;
+    }
+    if (wg < 2u * nk) {
+      const u32 isk = wg >= nk ? 1u : 0u, kh = isk ? (wg - nk) : wg;
+      ss = wave_sum_all(ss);
+      const float r = (1.0f / __builtin_sqrtf(ss + eps)) * (isk ? 1.0f : (1.0f / __builtin_sqrtf(128.0f)));
+      G float *dst = qk + ((unsigned long)t * nk + kh) * 256u + isk * 128u;
+#pragma unroll
+      for (u32 q = 0; q < 4u; q++) dst[32u * q + l] = y4[q] * r;
+    } else {
+      const u32 hv = wg - 2u * nk;
+      G float *dst = vv + (unsigned long)t * inner + hv * 128u;
+#pragma unroll
+      for (u32 q = 0; q < 4u; q++) dst[32u * q + l] = y4[q];
+    }
+  }
+
+  if (wg >= 2u * nk) {
+    const u32 hv = wg - 2u * nk;
+    const float dtb_h = dtb[hv], sa_h = sa[hv];
+    for (u32 t = th; t < T; t += NT) {
+      const G float *it = in + (unsigned long)t * is;
+      const float al = it[cd + inner + nv + hv] + dtb_h;
+      const float sp = al > 20.0f ? al : __builtin_logf(1.0f + __builtin_expf(al));
+      bg[((unsigned long)t * nv + hv) * 2u] = 1.0f / (1.0f + __builtin_expf(-it[cd + inner + hv]));
+      bg[((unsigned long)t * nv + hv) * 2u + 1u] = sp * sa_h;
+    }
+  }
+
+  barrier();
+  const u32 nr = T < 3u ? T : 3u;
+  if (w < nr) {
+    const u32 tw = T - nr + w;
+    G float *rdst = ring + (unsigned long)((pos + tw) & (GDN_RING - 1u)) * cd + c_base;
+    const G float *rsrc = in + (unsigned long)tw * is + c_base;
+#pragma unroll
+    for (u32 q = 0; q < 4u; q++) rdst[32u * q + l] = rsrc[32u * q + l];
+  }
+}
+
 /* 2. Chunked WY representation using BF16-pair WMMA (GC = 32):
  *    Grid: nv * ((T + 31) / 32) workgroups (drop-in signature & buffer match for ie_gdn_wy).
  *    Waves 0..2 compute lower-triangular tiles (0,0), (1,0), (1,1) of K*K^T;

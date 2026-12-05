@@ -4628,10 +4628,10 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
   if (!(db && db[0] == '0') && !(dmp && dmp[0] != '0')) {
     for (uint32_t i = 0; i < g->n_ops; i++) {
       op *p = &g->ops[i];
-      if (p->kind != OP_RMSNORM && p->kind != OP_SWIGLU && p->kind != OP_GDN && p->kind != OP_ATTN) continue;
-      if (p->qo < 0 || p->b < 0 || p->nv != NULL) continue;
-      if (p->kind != OP_SWIGLU && p->boff != 0) continue;
-      const int b = p->b;
+      if (p->kind != OP_RMSNORM && p->kind != OP_SWIGLU && p->kind != OP_MOE_SWIGLU && p->kind != OP_GDN && p->kind != OP_ATTN) continue;
+      const int b = p->kind == OP_MOE_SWIGLU ? p->a : p->b;
+      if (p->qo < 0 || b < 0 || p->nv != NULL) continue;
+      if (p->kind != OP_SWIGLU && p->kind != OP_MOE_SWIGLU && p->boff != 0) continue;
       if (b == x0 || b == g->x) continue;
       int kept = 0;
       for (unsigned k = 0; k < sizeof keep / sizeof keep[0]; k++)

@@ -439,5 +439,152 @@ KERNEL ie_gemm_q8w64_k4(const G u32 *qw, const G f16 *qs, const G u8 *xq, G floa
   }
 }
 #endif
+
+#if defined(__GFX11__) && !defined(X8_SFX) && !defined(X8_SFX2)
+/* ie_hc_upmix_rn_t: dedicated single-stage (nb=8) 64-token w_up WMMA GEMM + HC mix with bitwise xn recompute.
+ * Reuses LDS between {q, d} (19,456 B) and y[32][128] (16,384 B) in two 32-token halves -> 19,456 B total LDS. */
+#define URN_KB 8u
+#define URN_TT 4u
+#define URN_TP (16u * URN_TT)       /* 64 tokens per WG */
+#define URN_QS (URN_KB * 32u + 16u) /* 272 bytes per token */
+#define URN_NQ (URN_TP * URN_KB * 2u / NT) /* 4 u32x4 pieces per thread */
+#define URN_ND (URN_TP * URN_KB / NT)      /* 2 float scales per thread */
+static LDS union {
+  struct {
+    u8 q[URN_TP * URN_QS];    /* 64 * 272 = 17408 B */
+    float d[URN_KB * URN_TP]; /* 8 * 64 * 4 = 2048 B */
+  } s;
+  float y[32u][128u];         /* 32 * 128 * 4 = 16384 B */
+} urn_lds __attribute__((aligned(16)));
+
+KERNEL ie_hc_upmix_rn_t(const G u32 *qw, const G f16 *qs, const G u8 *xq, u32 xs, const G float *rn, u32 rns,
+                        const G float *nw, const G float *rs_inv, u32 rsis, G float *out, u32 bs, G u8 *qo, u32 qstr,
+                        u32 n, float escale, u32 T) {
+  const u32 d0 = wgid() * 32u, p0 = tokid() * URN_TP;
+  if (p0 >= T) return;
+  const u32 np = T - p0 < URN_TP ? T - p0 : URN_TP;
+  const u32 t0 = tid(), w = t0 >> 5, l = lane(), h = l >> 4, c = l & 15u;
+  const u32 rw = (w >> 1) * n + d0 + (w & 1u) * 16u;
+  const G u8 *wrow = (const G u8 *)qw + (unsigned long)(rw + c) * 8u * 32u;
+  const G f16 *srow = qs + (unsigned long)(rw + c) * 8u;
+
+  /* Stage the 64 tokens x 8 blocks of xq into single-buffered LDS */
+#pragma unroll
+  for (u32 s = 0; s < URN_NQ; s++) {
+    const u32 i = t0 + NT * s, pj = i >> 4, o = i & 15u;
+    const u32 v = pj < np;
+    const u32x4 qv = v ? *(const G u32x4 *)(xq + (unsigned long)(p0 + pj) * xs + o * 16u) : (u32x4)(0u);
+    *(LDSP u32x4 *)(urn_lds.s.q + pj * URN_QS + o * 16u) = qv;
+  }
+#pragma unroll
+  for (u32 s = 0; s < URN_ND; s++) {
+    const u32 i = t0 + NT * s, dk = i >> 6, dj = i & 63u, dm = dj & 15u;
+    const u32 ld = dk * URN_TP + (dj & ~15u) + (dm & 1u) * 8u + (dm >> 1);
+    const float dv = dj < np ? ((const G float *)(xq + (unsigned long)(p0 + dj) * xs + 256u))[dk] : 0.0f;
+    urn_lds.s.d[ld] = dv;
+  }
+  /* Prefetch block 0 while LDS stores + barrier complete */
+  const G u32x4 *wp0 = (const G u32x4 *)wrow;
+  x8_v4i w0c = __builtin_bit_cast(x8_v4i, wp0[0]);
+  x8_v4i w1c = __builtin_bit_cast(x8_v4i, wp0[1]);
+  float wdc = (float)srow[0];
+  v8i x8z = (v8i)(0);
+  __asm__ volatile("" : "+v"(x8z));
+  f8 acc[URN_TT];
+#pragma unroll
+  for (u32 j = 0; j < URN_TT; j++) acc[j] = (f8)(0.0f);
+  lbarrier();
+
+  /* Do not unroll k: keeps VGPRs low (0 spills on hal's ROCm LLVM) while prefetching block k+1 */
+#pragma clang loop unroll(disable)
+  for (u32 k = 0; k < URN_KB; k++) {
+    x8_v4i w0n = w0c, w1n = w1c;
+    float wdn = wdc;
+    if (k + 1u < URN_KB) {
+      const G u32x4 *p = (const G u32x4 *)(wrow + ((k + 1u) << 5));
+      w0n = __builtin_bit_cast(x8_v4i, p[0]);
+      w1n = __builtin_bit_cast(x8_v4i, p[1]);
+      wdn = (float)srow[k + 1u];
+    }
+#pragma unroll
+    for (u32 j = 0; j < URN_TT; j++) {
+      if (16u * j >= np) break;
+      const LDSP u8 *ap = urn_lds.s.q + (16u * j + c) * URN_QS + (k << 5);
+      const x8_v4i a0 = *(const LDSP x8_v4i *)ap, a1 = *(const LDSP x8_v4i *)(ap + 16u);
+      const LDSP f32x4 *dp = (const LDSP f32x4 *)(urn_lds.s.d + k * URN_TP + 16u * j + 8u * h);
+      const f32x4 d0 = dp[0], d1 = dp[1];
+      const float dx[8] = {d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w};
+      v8i cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, w0c, x8z, false);
+      cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, w1c, cc, false);
+#pragma unroll
+      for (u32 v = 0; v < 8u; v++) acc[j][v] += (wdc * dx[v]) * (float)cc[v];
+      __asm__ volatile("" : "+v"(acc[j]));
+    }
+    w0c = w0n;
+    w1c = w1n;
+    wdc = wdn;
+  }
+
+  /* Load the 4 stream norm weights for this dim block (constant across all 64 tokens) */
+  float nwv[4];
+#pragma unroll
+  for (u32 s = 0; s < 4u; s++) nwv[s] = nw[s * n + d0 + l];
+
+  /* Two 32-token halves sharing urn_lds.y[32][128] */
+  lbarrier();
+#pragma unroll
+  for (u32 j = 0; j < 2u; j++)
+#pragma unroll
+    for (u32 v = 0; v < 8u; v++) {
+      const u32 pj = 16u * j + 2u * v + h;
+      if (pj < np) urn_lds.y[pj][16u * w + c] = acc[j][v];
+    }
+  lbarrier();
+#pragma unroll
+  for (u32 i = 0; i < 4u; i++) {
+    const u32 pj = w + 8u * i, t = p0 + pj;
+    if (pj >= np) break;
+    const G float *rnp = (const G float *)((const G u8 *)rn + (unsigned long)t * rns) + d0 + l;
+    const G float *rip = (const G float *)((const G u8 *)rs_inv + (unsigned long)t * rsis);
+    float sum = 0.0f;
+#pragma unroll
+    for (u32 s = 0; s < 4u; s++) {
+      const float xn_v = rnp[s * n] * rip[s] * nwv[s];
+      sum += xn_v * sigmoidf(urn_lds.y[pj][32u * s + l]);
+    }
+    const float yv = sum * escale;
+    ((G float *)((G u8 *)out + (unsigned long)t * bs))[d0 + l] = yv;
+    if (qo) quant_wave(yv, (d0 + l) >> 5, qo + (unsigned long)t * qstr, n >> 5);
+  }
+
+  if (np > 32u) {
+    lbarrier();
+#pragma unroll
+    for (u32 j = 0; j < 2u; j++)
+#pragma unroll
+      for (u32 v = 0; v < 8u; v++) {
+        const u32 pj = 32u + 16u * j + 2u * v + h;
+        if (pj < np) urn_lds.y[pj - 32u][16u * w + c] = acc[2u + j][v];
+      }
+    lbarrier();
+#pragma unroll
+    for (u32 i = 0; i < 4u; i++) {
+      const u32 pj = 32u + w + 8u * i, t = p0 + pj;
+      if (pj >= np) break;
+      const G float *rnp = (const G float *)((const G u8 *)rn + (unsigned long)t * rns) + d0 + l;
+      const G float *rip = (const G float *)((const G u8 *)rs_inv + (unsigned long)t * rsis);
+      float sum = 0.0f;
+#pragma unroll
+      for (u32 s = 0; s < 4u; s++) {
+        const float xn_v = rnp[s * n] * rip[s] * nwv[s];
+        sum += xn_v * sigmoidf(urn_lds.y[pj - 32u][32u * s + l]);
+      }
+      const float yv = sum * escale;
+      ((G float *)((G u8 *)out + (unsigned long)t * bs))[d0 + l] = yv;
+      if (qo) quant_wave(yv, (d0 + l) >> 5, qo + (unsigned long)t * qstr, n >> 5);
+    }
+  }
+}
+#endif
 #undef X8N
 #endif

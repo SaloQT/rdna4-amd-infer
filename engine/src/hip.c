@@ -300,11 +300,14 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_HC_NORM_T,          /* ie_hc_norm for prompt chunks */
        K_EMBED_Q8_T,         /* the Q8 token embedding of a prompt chunk in one launch */
        K_HC_UPMIX_T,         /* gfx11: Qwen4 HC w_up GEMM + ie_hc_mix for prompt chunks */
+       K_HC_NORM_RN_T,       /* ie_hc_norm_t skipping xn write (stores 4 inv-rms floats/tok) */
+       K_HC_UPMIX_RN_T,      /* gfx11: single-stage 64-tok w_up + mix recomputing xn from res_next */
        K_GEMV_Q8_X, /* one-token Q8 GEMV, grid-stride on few workgroups, for long rows (gemv_x_groups) */
        K_GEMM_X8, /* gfx11: MAT_Q8 prompt-chunk expert GEMM with native WMMA (kernels/ie_gemm_x8.inc) */
        K_GEMM_Q8W, /* gfx11: the same for one MAT_Q8 matrix, in place of ie_gemm_q8r */
        K_PF_RUN,   /* decode weight prefetch on a second queue (pf_step) */
        K_GEMM_Q8W64, /* gfx11: ie_gemm_q8w with 64-token passes, for chunks of up to 64 tokens */
+       K_GDN_PREP_RING_S, /* ie_gdn_prep_ring with contiguous per-wave slices + 3-elem shift register */
        K_ATTN_FA_FAST, /* gfx11: fast FP16 WMMA flash attention (direct f16 K/V, exp2f, lbarrier) */
        K_GEMM_F32_T64, /* 64x64 register-tiled FP32 GEMM for prompt-chunk router/f32 projections */
        K_GEMM_Q8W64_K4, /* gfx11: small-T dense Q8 WMMA GEMM, 32 rows/WG x 4-way in-WG K-split */
@@ -467,8 +470,8 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_sconv_ring_store", "ie_rel_attn", "ie_rel_attn_pf", "ie_situ", "ie_logit_cap",
                "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
                "ie_hc_init", "ie_grmsnorm", "ie_hc_silu", "ie_hc_mix", "ie_hc_combine", "ie_shexp_gate", "ie_ple_gate", "ie_ple_conv",
-               "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t", "ie_embed_q8_t", "ie_hc_upmix_t",
-               "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_attn_fa_fast", "ie_gemm_f32_t64", "ie_gemm_q8w64_k4", "ie_gexp_gul", "ie_gexp_dnl",
+               "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t", "ie_embed_q8_t", "ie_hc_upmix_t", "ie_hc_norm_rn_t", "ie_hc_upmix_rn_t",
+               "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_gdn_prep_ring_s", "ie_attn_fa_fast", "ie_gemm_f32_t64", "ie_gemm_q8w64_k4", "ie_gexp_gul", "ie_gexp_dnl",
                "ie_gdn1_t1",
                "ie_hc_norm_down",
                "ie_hc_post_x",
@@ -820,6 +823,8 @@ typedef struct {
   void *hc_sq; /* ie_hc_upmix_t's input: ie_hc_silu's Q8 rows of a prompt chunk (the graph may reuse its own buffer
                 * for the mix output, which the fused kernel writes while other workgroups still read the Q8 rows) */
   size_t hc_sq_bytes;
+  int hc_rn_buf, hc_xn_buf;
+  void *hc_rn_nw;
   /* decode weight prefetch (pf_step): -1 off, 0 not yet, 1 recording a one-token step's weight reads, 2 on */
   int pf_state;
   u32 pf_ns, pf_cap, pf_lastk;
@@ -1106,14 +1111,16 @@ static int gemm_x8_on(void) {
 /* ie_gemm_x8 workgroups per expert row tile (each takes every ns-th pass, so a busy expert's passes run side by side
  * and share its weights in the L2): 4 for the wide gate/up rows (nb 64 at Qwen4: chunk 1024 4.8% faster), 1 for
  * short rows (down, nb 16: the split is slower). IE_X8_NS=N forces N (1..16). */
-static u32 x8_split(u32 nb) {
+static u32 x8_split(u32 nb, u32 T) {
   static int env = -1;
   if (env < 0) {
     const char *s = getenv("IE_X8_NS");
     env = s ? atoi(s) : 0;
     if (env < 0 || env > 16) env = 0;
   }
-  return env ? (u32)env : nb >= 32u ? 4u : 1u;
+  if (env) return (u32)env;
+  if (nb < 32u || T < 256u) return 1u;
+  return T < 512u ? 2u : 4u;
 }
 #define IE_Q8W_TOK 32u /* tokens per workgroup of ie_gemm_q8w (X8_TP X8_NP) */
 /* ie_gemm_q8w for the dense MAT_Q8 matrices of a prompt chunk (gfx11 builds): on unless IE_GEMM_Q8W=0. Bitwise the
@@ -3274,7 +3281,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_hadq = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
     }
-    if (i == K_EMBED_Q8_T || i == K_HC_UPMIX_T || i == K_PF_RUN || i == K_GEMM_Q8W64 || i == K_ATTN_FA_FAST || i == K_GEMM_F32_T64 || i == K_GEMM_Q8W64_K4 || i == K_GEXP_GUL || i == K_GEXP_DNL || i == K_GDN1_T1 || i == K_HC_NORM_DOWN || i == K_HC_POST_X || i == K_Q4_SHEXP_DOWN || i == K_Q4_ROUTER_ROUTE) { /* optional: without them, one launch per token / the GEMM and mix apart */
+    if (i == K_EMBED_Q8_T || i == K_HC_UPMIX_T || i == K_HC_NORM_RN_T || i == K_HC_UPMIX_RN_T || i == K_PF_RUN || i == K_GEMM_Q8W64 || i == K_GDN_PREP_RING_S || i == K_ATTN_FA_FAST || i == K_GEMM_F32_T64 || i == K_GEMM_Q8W64_K4 || i == K_GEXP_GUL || i == K_GEXP_DNL || i == K_GDN1_T1 || i == K_HC_NORM_DOWN || i == K_HC_POST_X || i == K_Q4_SHEXP_DOWN || i == K_Q4_ROUTER_ROUTE) { /* optional: without them, one launch per token / the GEMM and mix apart */
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -4942,6 +4949,8 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       }
     }
   }
+  b->hc_rn_buf = -1;
+  b->hc_xn_buf = -1;
   route_stats_init(b);
   return &b->base;
 }
@@ -7131,7 +7140,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           void *nul = NULL;
           void *ta[] = {&w0, &w1, &A, &B, &rows, &nb, &b->ms_list, &b->ms_offs, &zero, &qwn, &qsn, &xs, &bs, &xdiv, &kind, &nul, &zero};
           if ((kind == (u32)MAT_Q8 || kind == IE_KIND_Q8T) && b->k[K_GEMM_X8] && !mk.rec && nb % 8u == 0u && gemm_x8_on()) {
-            u32 ns = x8_split(nb);
+            u32 ns = x8_split(nb, T);
             ta[8] = &ns;
             launch_t(b, K_GEMM_X8, (rows + IE_X8_WR - 1u) / IE_X8_WR, m->n_exp * ns, ta);
             break;
@@ -7274,8 +7283,9 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
       case OP_MOE_SWIGLU: { /* per slot: ie_swiglu with the slot strides (grid y = slot) */
         void *Bu = (char *)A + (size_t)n * 4u;
         u32 as = o->astr, qs = o->bstr; /* the slot strides */
+        u32 n_arg = (o->dead_b && Q && !mk.rec && deadb_on()) ? (n | 0x80000000u) : n;
         float cl0 = 0.0f;
-        void *args[] = {&A, &Bu, &n, &Q, &as, &qs, &cl0};
+        void *args[] = {&A, &Bu, &n_arg, &Q, &as, &qs, &cl0};
         if (T > 1u && (g->bufs[o->a].stride != o->nh * as || g->bufs[o->qo].stride != o->nh * qs))
           ie_die("expert SwiGLU of a chunk: token strides %u, %u (slots %u, %u)", g->bufs[o->a].stride, g->bufs[o->qo].stride, as, qs);
         launch_t(b, K_SWIGLU, elem_groups, o->nh * T, args); /* the pairs t K + k: grid y */
@@ -7566,7 +7576,9 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           }
           if (b->has_gdn_wmma && !gdn_sc && !mk.rec) {
             void *p1[] = {&A, &ring, &cw, &dtb, &sa, &pos, &T, &cd, &nk, &nv, &eps, &is, &b->cq_qk, &b->cq_v, &b->cq_bg};
-            launch(b, K_GDN_PREP_RING, 2u * nk + nv, p1);
+            static int gdn_ps = -1;
+            if (gdn_ps < 0) gdn_ps = !(getenv("IE_GDN_PREP_SHIFT") && getenv("IE_GDN_PREP_SHIFT")[0] == '0');
+            launch(b, (gdn_ps && T >= 32u && b->k[K_GDN_PREP_RING_S]) ? K_GDN_PREP_RING_S : K_GDN_PREP_RING, 2u * nk + nv, p1);
             void *p2[] = {&b->cq_qk, &b->cq_v, &b->cq_bg, &b->cq_u, &b->cq_w, &b->cq_m, &b->cq_g, &T, &nk, &nv};
             if (b->k[K_SALUKI_GDN_WY_WMMA_R11] && !mk.rec && nk == 16u && nv == 48u) {
               u32 gr = ((T + 31u) / 32u) * 16u;
@@ -11827,6 +11839,11 @@ static int hc_fuse_on(void) {
   if (on < 0) on = !(getenv("IE_HC_FUSE") && getenv("IE_HC_FUSE")[0] == '0');
   return on;
 }
+static int hc_xn_recomp_on(void) {
+  static int on = -1;
+  if (on < 0) on = !(getenv("IE_HC_XN_RECOMP") && getenv("IE_HC_XN_RECOMP")[0] == '0');
+  return on;
+}
 /* ie_hc_norm's workgroups read the combine's inputs while the others write the outputs: they must not share memory
  * (the plan may give a buffer whose life starts at the norm the place of one that ends at the combine) */
 static int hc_disjoint(const graph *g, const int *in, int nin, const int *out, int nout) {
@@ -11858,7 +11875,30 @@ static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
       u32 as = g->bufs[o->a].stride, cs = g->bufs[o->c].stride, is = g->bufs[o->gt].stride, rs = g->bufs[o->b].stride;
       u32 xs = g->bufs[on->b].stride, qs = g->bufs[on->qo].stride;
       void *args[] = {&A, &C, &INJ, &esc, &RN, &NW, &XN, &XQ, &eps, &as, &cs, &is, &rs, &xs, &qs};
-      launch_t(b, K_HC_NORM_T, on->nh, T, args);
+      int can_rn = 0;
+      if (b->k[K_HC_NORM_RN_T] && b->k[K_HC_UPMIX_RN_T] && hc_xn_recomp_on() && i + 5u < i1) {
+        const op *od = &g->ops[i + 2u], *os = &g->ops[i + 3u], *ou = &g->ops[i + 4u], *om = &g->ops[i + 5u];
+        if (od->kind == OP_GEMV_Q8 && od->w && od->w->kind == MAT_Q8 && od->a == on->qo &&
+            os->kind == OP_HC_SILU && os->a == od->b && os->qo >= 0 && os->n == 256u && !os->aoff &&
+            ou->kind == OP_GEMV_Q8 && ou->w && ou->w->kind == MAT_Q8 && ou->w->nb == 8u && ou->a == os->qo &&
+            ou->w->rows == 4u * om->n && !ou->v && ou->res < 0 && !ou->boff && !ou->aoff &&
+            !ou->w->lora && !ou->w->had && ou->nout < 0 && !b->d[i + 4u].nw &&
+            om->kind == OP_HC_MIX && om->a == on->b && om->c == ou->b && om->n == 2048u && om->nh == 4u &&
+            !om->aoff && !om->boff && !om->coff) {
+          const int rnin[2] = {o->b, on->b}, rnout[4] = {od->b, os->b, om->b, om->qo};
+          const int min_[1] = {om->a}, mout[2] = {om->b, om->qo};
+          can_rn = hc_disjoint(g, rnin, 2, rnout, 4) && hc_disjoint(g, min_, 1, mout, om->qo >= 0 ? 2 : 1);
+        }
+      }
+      if (can_rn) {
+        b->hc_rn_buf = o->b;
+        b->hc_xn_buf = on->b;
+        b->hc_rn_nw = NW;
+        launch_t(b, K_HC_NORM_RN_T, on->nh, T, args);
+      } else {
+        b->hc_xn_buf = -1;
+        launch_t(b, K_HC_NORM_T, on->nh, T, args);
+      }
     } else {
       static int hcnd = -1;
       if (hcnd < 0) hcnd = getenv("IE_HC_ND_FUSE") ? atoi(getenv("IE_HC_ND_FUSE")) : 1;
@@ -11912,10 +11952,18 @@ static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
       void *SB = HP(o->b, 0), *SQ = b->hc_sq;
       void *sa[] = {&LO, &SB, &SQ, &ln, &ssc, &las, &lbs, &lqs};
       u32 xns = g->bufs[om->a].stride, mxs = g->bufs[om->b].stride, mqs = om->qo >= 0 ? g->bufs[om->qo].stride : 0u, TT = T;
-      void *ua[] = {&QW, &QS, &SQ, &lqs, &XN, &xns, &MX, &mxs, &MQ, &mqs, &n, &msc, &TT};
       tr_span(g, i, 3u);
       launch_t(b, K_HC_SILU, (ln + 255u) / 256u, T, sa);
-      launch_t(b, K_HC_UPMIX_T, n / 32u, (T + 31u) / 32u, ua);
+      if (b->hc_xn_buf == om->a && b->hc_rn_buf >= 0 && b->k[K_HC_UPMIX_RN_T]) {
+        void *RN = HP(b->hc_rn_buf, 0), *NW = b->hc_rn_nw;
+        u32 rns = g->bufs[b->hc_rn_buf].stride;
+        void *ura[] = {&QW, &QS, &SQ, &lqs, &RN, &rns, &NW, &XN, &xns, &MX, &mxs, &MQ, &mqs, &n, &msc, &TT};
+        b->hc_xn_buf = -1;
+        launch_t(b, K_HC_UPMIX_RN_T, n / 32u, (T + 63u) / 64u, ura);
+      } else {
+        void *ua[] = {&QW, &QS, &SQ, &lqs, &XN, &xns, &MX, &mxs, &MQ, &mqs, &n, &msc, &TT};
+        launch_t(b, K_HC_UPMIX_T, n / 32u, (T + 31u) / 32u, ua);
+      }
       return 3u;
     }
     static int hcpx = -1, hcpw = -1;
