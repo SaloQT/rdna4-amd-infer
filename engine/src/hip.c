@@ -298,6 +298,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_HC_INIT, K_GRMSNORM, K_HC_SILU, K_HC_MIX, K_HC_COMBINE, K_SHEXP_GATE, K_PLE_GATE, K_PLE_CONV,
        K_HC_NORM, K_HC_POST, /* Qwen4 HC blocks fused at decode (qwen4_hc_fuse) */
        K_HC_NORM_T,          /* ie_hc_norm for prompt chunks */
+       K_EMBED_Q8_T,         /* the Q8 token embedding of a prompt chunk in one launch */
        K_GEMV_Q8_X, /* one-token Q8 GEMV, grid-stride on few workgroups, for long rows (gemv_x_groups) */
        K_GEMM_X8, /* gfx11: MAT_Q8 prompt-chunk expert GEMM with native WMMA (kernels/ie_gemm_x8.inc) */
        K_GEMM_Q8W, /* gfx11: the same for one MAT_Q8 matrix, in place of ie_gemm_q8r */
@@ -454,7 +455,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_sconv_ring_store", "ie_rel_attn", "ie_rel_attn_pf", "ie_situ", "ie_logit_cap",
                "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
                "ie_hc_init", "ie_grmsnorm", "ie_hc_silu", "ie_hc_mix", "ie_hc_combine", "ie_shexp_gate", "ie_ple_gate", "ie_ple_conv",
-               "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t",
+               "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t", "ie_embed_q8_t",
                "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w",
                "ie_saluki_lora_b", "ie_saluki_iq2xxs_tr8_r4", "ie_saluki_attn_long_mp", "ie_saluki_iq1s_q8_tr8", "ie_saluki_gdn1p",
                "ie_saluki_iq2s_tr8", "ie_saluki_iq1s_tr8", "ie_saluki_iq1s_down_tr8", "ie_saluki_lora_b_t32", "ie_saluki_iq2xxs_tr9",
@@ -3242,6 +3243,10 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_hadq = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
     }
+    if (i == K_EMBED_Q8_T) { /* optional: without it a chunk's tokens are embedded one launch each */
+      if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
+      continue;
+    }
     if (i == K_HC_NORM || i == K_HC_POST || i == K_HC_NORM_T) { /* optional: without them the HC ops launch apart */
       const int ok = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       if (!ok) b->k[i] = NULL;
@@ -3580,6 +3585,14 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       const size_t lc_cb = (size_t)(4u * (lc_tiles ? lc_tiles : 1u)) * 4u;
       HIP(H.Malloc((void **)&b->ink_lc_count, lc_cb));
       HIP(H.Memset(b->ink_lc_count, 0, lc_cb));
+    }
+    if (!b->ink_toks_dev && b->k[K_EMBED_Q8_T] && g->T > 1u) { /* a prompt chunk's token ids for ie_embed_q8_t */
+      b->ink_toks_cap = g->T;
+      b->ink_toks_slot = g->T > 512u ? g->T : 512u;
+      HIP(H.Malloc((void **)&b->ink_toks_dev, (size_t)b->ink_toks_cap * 4u));
+      if (H.HostMalloc((void **)&b->ink_toks_pin, (size_t)16u * b->ink_toks_slot * 4u, 0) != 0) b->ink_toks_pin = NULL;
+      if (b->ink_toks_pin)
+        for (u32 k = 0; k < 16u; k++) HIP(ie_event_create_notiming(&b->ink_toks_ev[k]));
     }
   }
   {
@@ -11832,11 +11845,12 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
     /* Inkling-2 R2 batched prefill/verify Q8 embedding (T launches -> 1 launch).
      * For ARCH_INKLING2 with ext_rows, IMAGE_PAD_ID is a valid vocab row; vision rows bypass
      * token_embd_norm by overwriting OP_RMSNORM(tok_norm)'s output buffer right after it runs. */
+    const int emb_ink = b->k[K_INK_EMBED_Q8_BATCH_R2] && mk_ok_k(K_INK_EMBED_Q8_BATCH_R2);
     if (k == OP_EMBED && T > 1u && (!b->base.ext_rows || b->m->arch == ARCH_INKLING2) &&
-        b->k[K_INK_EMBED_Q8_BATCH_R2] && mk_ok_k(K_INK_EMBED_Q8_BATCH_R2) && !gdump_on()) {
+        (emb_ink || (b->k[K_EMBED_Q8_T] && b->ink_toks_dev && !mk.rec)) && !gdump_on()) {
       const op *oe = &g->ops[i];
       const mat *tm = oe->w ? oe->w : &b->m->tok;
-      if (tm->kind == MAT_Q8 && (oe->escale <= 0.0f || oe->escale == 1.0f) && tm->nb > 0u) {
+      if (tm->kind == MAT_Q8 && (!emb_ink || oe->escale <= 0.0f || oe->escale == 1.0f) && tm->nb > 0u) {
         if (T > b->ink_toks_cap) {
           if (b->ink_toks_dev) H.Free(b->ink_toks_dev);
           HIP(H.Malloc((void **)&b->ink_toks_dev, (size_t)T * 4u));
@@ -11856,8 +11870,14 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
         void *t0 = oe->w ? b->d[i].w0 : b->tok0, *t1 = oe->w ? b->d[i].w1 : b->tok1;
         void *out = b->arena + g->bufs[oe->a].off + oe->aoff;
         u32 nb = tm->nb, os = g->bufs[oe->a].stride, TT = T;
-        void *ea[] = {&t0, &t1, &b->ink_toks_dev, &out, &nb, &os, &TT};
-        launch_t(b, K_INK_EMBED_Q8_BATCH_R2, (nb + 7u) / 8u, T, ea);
+        if (emb_ink) {
+          void *ea[] = {&t0, &t1, &b->ink_toks_dev, &out, &nb, &os, &TT};
+          launch_t(b, K_INK_EMBED_Q8_BATCH_R2, (nb + 7u) / 8u, T, ea);
+        } else {
+          float sc = oe->escale > 0.0f ? oe->escale : 1.0f;
+          void *ea[] = {&out, &t0, &t1, &nb, &b->ink_toks_dev, &os, &sc};
+          launch_t(b, K_EMBED_Q8_T, (nb * 32u + 255u) / 256u, T, ea);
+        }
         if (b->prof && (i < g->n_main || b->prof == 3)) HIP(H.EventRecord(b->pev[i], NULL));
         continue;
       }

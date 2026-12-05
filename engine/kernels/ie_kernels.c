@@ -284,6 +284,15 @@ KERNEL ie_embed_q8(G float *out, const G u32 *qw, const G f16 *qs, u32 nb, u32 t
   }
 }
 
+/* ie_embed_q8 for a prompt chunk: grid (nb * 32 / NT, T), token toks[grid y] into the row out + grid y * os bytes */
+KERNEL ie_embed_q8_t(G float *out, const G u32 *qw, const G f16 *qs, u32 nb, const G u32 *toks, u32 os, float sc) {
+  const u32 e = wgid() * NT + tid();
+  if (e >= nb * 32u) return;
+  const u32 tok = toks[tokid()], b = e >> 5, j = e & 31u;
+  const u32 w = qw[ie_q8_dst_word(tok, b, j >> 2, nb)];
+  TOK(out, os)[e] = (float)qs[ie_q8_dst_scale(tok, b, nb)] * (float)(i8)ie_byte(w, j & 3u) * sc;
+}
+
 /* out = row tok of an f32 matrix. One workgroup. */
 KERNEL ie_embed_f32(G float *out, const G float *f, u32 cols, u32 tok, float sc) {
   for (u32 e = tid(); e < cols; e += NT) out[e] = f[(unsigned long)tok * cols + e] * sc;
