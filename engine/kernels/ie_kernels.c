@@ -6655,26 +6655,104 @@ KERNEL ie_gexp_t(const G u32 *qw, const G u16 *qs, const G u8 *X, G u8 *Y, u32 r
  * + 1]: the list entries of expert e, in pair order (one workgroup: the
  * counts in LDS, then thread 0 places the pairs in order from LDS). */
 #define MS_MAXP 8192u /* pairs per chunk (src/hip.c checks) */
+#define MS_BMW 8192u /* words of per-expert token bitmaps: n_exp ((T + 31) / 32) at most (Qwen4: 256 x 32) */
 static LDS u32 ms_cnt[1024];
-static LDS unsigned short ms_id[MS_MAXP];
+static LDS unsigned short ms_id[MS_MAXP] __attribute__((aligned(16)));
+static LDS u32 ms_bm[MS_BMW];
+static LDS u32 ms_dup, ms_wt[NT / 32u];
+/* a's exclusive prefix over the 32 lanes of a wave (*tot: the wave's sum) */
+static inline u32 ms_wave_pre(u32 a, u32 l, u32 *tot) {
+  u32 pre = 0u, s = 0u;
+#pragma unroll
+  for (u32 q = 0; q < 32u; q++) {
+    const u32 v = (u32)__builtin_amdgcn_readlane((int)a, (int)q);
+    pre += q < l ? v : 0u, s += v;
+  }
+  *tot = s;
+  return pre;
+}
+/* The pairs (token, choice) grouped by expert, each expert's pairs in ascending order (a stable counting sort). Bit
+ * t of expert e's bitmap says token t chose e; a wave per expert counts its bits, a parallel exclusive prefix over
+ * the experts gives the starts, then a wave per expert reads its bitmap in token order (lane: one word; offsets from
+ * a wave prefix of the popcounts). A token chooses an expert at most once (top-K), so token order is pair order. If
+ * a token chose one expert twice, or the bitmaps do not fit, thread 0 counts and places the pairs one by one.
+ * Several workgroups: each builds the bitmaps and counts (cheap), reads out every ngroups-th group of 8 experts,
+ * and workgroup 0 alone writes offs (and does the one-by-one case). */
 KERNEL ie_moe_sort(const G u32 *route, u32 rst, u32 T, u32 K, u32 n_exp, G u32 *offs, G u32 *list) {
-  const u32 t = tid(), np = T * K;
-  for (u32 e = t; e < n_exp; e += NT) ms_cnt[e] = 0u;
+  const u32 t = tid(), l = lane(), w = t >> 5, np = T * K, nw = (T + 31u) >> 5, g = wgid(), ng = ngroups_x();
+  const int bm = n_exp * nw <= MS_BMW;
+  if (bm)
+    for (u32 i = t; i < n_exp * nw; i += NT) ms_bm[i] = 0u;
+  if (t == 0u) ms_dup = 0u;
   barrier();
   for (u32 p = t; p < np; p += NT) {
-    const u32 e = ((const G u32 *)((const G u8 *)route + (unsigned long)(p / K) * rst))[p % K];
+    const u32 tk = p / K, e = ((const G u32 *)((const G u8 *)route + (unsigned long)tk * rst))[p % K];
     ms_id[p] = (unsigned short)e;
-    __atomic_fetch_add(&ms_cnt[e], 1u, __ATOMIC_RELAXED);
+    if (bm) {
+      const u32 m = 1u << (tk & 31u);
+      if (__atomic_fetch_or(&ms_bm[e * nw + (tk >> 5)], m, __ATOMIC_RELAXED) & m) ms_dup = 1u;
+    }
   }
   barrier();
-  if (t == 0u) { /* exclusive prefix sum, then the pairs in order (stable), from LDS */
-    u32 a = 0u;
-    for (u32 e = 0; e < n_exp; e++) {
-      const u32 c = ms_cnt[e];
-      offs[e] = a, ms_cnt[e] = a, a += c;
+  if (!bm || ms_dup) {
+    if (t == 0u && g == 0u) {
+      for (u32 e = 0; e < n_exp; e++) ms_cnt[e] = 0u;
+      for (u32 p = 0; p < np; p++) ms_cnt[ms_id[p]]++;
+      u32 a = 0u;
+      for (u32 e = 0; e < n_exp; e++) {
+        const u32 c = ms_cnt[e];
+        offs[e] = a, ms_cnt[e] = a, a += c;
+      }
+      offs[n_exp] = a;
+      for (u32 p = 0; p < np; p++) list[ms_cnt[ms_id[p]]++] = p;
     }
-    offs[n_exp] = a;
-    for (u32 p = 0; p < np; p++) list[ms_cnt[ms_id[p]]++] = p;
+    return;
+  }
+  for (u32 e = w; e < n_exp; e += NT / 32u) {
+    u32 c = 0u, tot;
+    for (u32 wi = l; wi < nw; wi += 32u) c += (u32)__builtin_popcount(ms_bm[e * nw + wi]);
+    ms_wave_pre(c, l, &tot);
+    if (l == 0u) ms_cnt[e] = tot;
+  }
+  barrier();
+  u32 carry = 0u;
+  for (u32 c0 = 0; c0 < n_exp; c0 += NT) { /* the starts: ms_cnt[e] = counts of experts 0 .. e - 1 */
+    const u32 e = c0 + t, v = e < n_exp ? ms_cnt[e] : 0u;
+    u32 tot;
+    const u32 pre = ms_wave_pre(v, l, &tot);
+    if (l == 0u) ms_wt[w] = tot;
+    barrier();
+    u32 add = carry, all = 0u;
+    for (u32 q = 0; q < NT / 32u; q++) add += q < w ? ms_wt[q] : 0u, all += ms_wt[q];
+    if (e < n_exp) {
+      ms_cnt[e] = add + pre;
+      if (g == 0u) offs[e] = add + pre;
+    }
+    carry += all;
+    barrier();
+  }
+  if (t == 0u && g == 0u) offs[n_exp] = carry;
+  for (u32 e = g * (NT / 32u) + w; e < n_exp; e += ng * (NT / 32u)) {
+    u32 base = ms_cnt[e];
+    for (u32 c = 0; c < nw; c += 32u) {
+      const u32 wi = c + l, wd = wi < nw ? ms_bm[e * nw + wi] : 0u;
+      u32 tot;
+      u32 d = base + ms_wave_pre((u32)__builtin_popcount(wd), l, &tot);
+      for (u32 m = wd; m; m &= m - 1u) {
+        const u32 tk = 32u * wi + (u32)__builtin_ctz(m);
+        u32 k = 0u;
+        if (K == 8u) { /* the token's 8 choices in one read */
+          typedef unsigned short ms_u8v __attribute__((ext_vector_type(8)));
+          const ms_u8v c = *(const LDSP ms_u8v *)&ms_id[8u * tk];
+#pragma unroll
+          for (u32 q = 1; q < 8u; q++) k = c[q] == e ? q : k;
+        } else {
+          while (ms_id[tk * K + k] != e) k++;
+        }
+        list[d++] = tk * K + k;
+      }
+      base += tot;
+    }
   }
 }
 

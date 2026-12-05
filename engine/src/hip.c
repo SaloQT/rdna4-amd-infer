@@ -1064,6 +1064,7 @@ static int gx_wmma(const gpu_backend *b, u32 T, u32 nb, u32 kind) {
          (kind == (u32)MAT_Q4 || kind == (u32)MAT_Q4K || kind == (u32)MAT_Q5K || kind == (u32)MAT_IQ4XS || kind == (u32)MAT_IQ4NL);
 }
 #define IE_MS_MAXP 8192u /* the pairs (token, choice) of a chunk: kernels/ie_kernels.c MS_MAXP */
+#define IE_MS_GROUPS 8u  /* ie_moe_sort workgroups (each reads out its share of the experts): 234 -> 17 us at 8192 pairs */
 #define IE_X8_WR 128u    /* rows per workgroup of ie_gemm_x8 (kernels/ie_gemm_x8.inc X8_WR) */
 /* ie_gemm_x8 for the MAT_Q8 experts of a prompt chunk (gfx11 builds have it): on unless IE_GEMM_X8=0. It sums each
  * (row, pair) in block order, so its values differ from ie_gexp_t's (decode's order) in the last bits. */
@@ -6935,7 +6936,8 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             launch(b, K_INK_MOE_PF_WORKLIST_R7, 1, sa);
           } else {
             void *sa[] = {&B, &ost, &T, &K, &ne, &b->ms_offs, &b->ms_list};
-            launch(b, (b->k[K_INK_MOE_SORT] && mk_ok_k(K_INK_MOE_SORT) && T * K <= (mk.rec ? 512u : 8192u) && ne <= (mk.rec ? 256u : 1024u)) ? K_INK_MOE_SORT : K_MOE_SORT, 1, sa);
+            const int sk = (b->k[K_INK_MOE_SORT] && mk_ok_k(K_INK_MOE_SORT) && T * K <= (mk.rec ? 512u : 8192u) && ne <= (mk.rec ? 256u : 1024u)) ? K_INK_MOE_SORT : K_MOE_SORT;
+            launch(b, sk, sk == K_MOE_SORT && !mk.rec ? IE_MS_GROUPS : 1u, sa);
           }
         }
         break;
@@ -11482,7 +11484,8 @@ static u32 ink_r2_fuse(gpu_backend *b, u32 i, u32 i1, const u32 *toks, u32 T, u3
           launch(b, K_INK_MOE_PF_WORKLIST_R7, 1, sa);
         } else {
           void *sa[] = {&rt, &ost, &TT, &K, &ne, &b->ms_offs, &b->ms_list};
-          launch(b, (b->k[K_INK_MOE_SORT] && mk_ok_k(K_INK_MOE_SORT) && T * K <= 8192u && ne <= 1024u) ? K_INK_MOE_SORT : K_MOE_SORT, 1, sa);
+          const int sk = (b->k[K_INK_MOE_SORT] && mk_ok_k(K_INK_MOE_SORT) && T * K <= 8192u && ne <= 1024u) ? K_INK_MOE_SORT : K_MOE_SORT;
+          launch(b, sk, sk == K_MOE_SORT && !mk.rec ? IE_MS_GROUPS : 1u, sa);
         }
         return 2u;
       }
