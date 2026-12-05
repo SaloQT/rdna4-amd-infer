@@ -298,6 +298,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_HC_INIT, K_GRMSNORM, K_HC_SILU, K_HC_MIX, K_HC_COMBINE, K_SHEXP_GATE, K_PLE_GATE, K_PLE_CONV,
        K_HC_NORM, K_HC_POST, /* Qwen4 HC blocks fused at decode (qwen4_hc_fuse) */
        K_GEMV_Q8_X, /* one-token Q8 GEMV, grid-stride on few workgroups, for long rows (gemv_x_groups) */
+       K_GEMM_X8, /* gfx11: MAT_Q8 prompt-chunk expert GEMM with native WMMA (kernels/ie_gemm_x8.inc) */
        K_SALUKI_LORA_B, K_SALUKI_IQ2XXS_TR8, K_SALUKI_ATTN_LONG_MP, K_SALUKI_IQ1S_Q8_TR8, K_SALUKI_GDN1P,
        K_SALUKI_IQ2S_TR8, K_SALUKI_IQ1S_TR8, K_SALUKI_IQ1S_DOWN_TR8, K_SALUKI_LORA_B_T32, K_SALUKI_IQ2XXS_TR9,
        K_SALUKI_LORA_A_T4, K_SALUKI_LORA_A_T1, K_SALUKI_LORA_A_V4,
@@ -452,7 +453,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
                "ie_hc_init", "ie_grmsnorm", "ie_hc_silu", "ie_hc_mix", "ie_hc_combine", "ie_shexp_gate", "ie_ple_gate", "ie_ple_conv",
                "ie_hc_norm", "ie_hc_post",
-               "ie_gemv_q8q8_x",
+               "ie_gemv_q8q8_x", "ie_gemm_x8",
                "ie_saluki_lora_b", "ie_saluki_iq2xxs_tr8_r4", "ie_saluki_attn_long_mp", "ie_saluki_iq1s_q8_tr8", "ie_saluki_gdn1p",
                "ie_saluki_iq2s_tr8", "ie_saluki_iq1s_tr8", "ie_saluki_iq1s_down_tr8", "ie_saluki_lora_b_t32", "ie_saluki_iq2xxs_tr9",
                "ie_saluki_lora_a_t4", "ie_saluki_lora_a_t1", "ie_saluki_lora_a_v4",
@@ -1060,6 +1061,14 @@ static int gx_wmma(const gpu_backend *b, u32 T, u32 nb, u32 kind) {
          (kind == (u32)MAT_Q4 || kind == (u32)MAT_Q4K || kind == (u32)MAT_Q5K || kind == (u32)MAT_IQ4XS || kind == (u32)MAT_IQ4NL);
 }
 #define IE_MS_MAXP 8192u /* the pairs (token, choice) of a chunk: kernels/ie_kernels.c MS_MAXP */
+#define IE_X8_WR 128u    /* rows per workgroup of ie_gemm_x8 (kernels/ie_gemm_x8.inc X8_WR) */
+/* ie_gemm_x8 for the MAT_Q8 experts of a prompt chunk (gfx11 builds have it): on unless IE_GEMM_X8=0. It sums each
+ * (row, pair) in block order, so its values differ from ie_gexp_t's (decode's order) in the last bits. */
+static int gemm_x8_on(void) {
+  static int on = -1;
+  if (on < 0) on = !(getenv("IE_GEMM_X8") && getenv("IE_GEMM_X8")[0] == '0');
+  return on;
+}
 static int gq_use(const gpu_backend *b, uint32_t pos) { return b->attn_gq && pos + 1u >= b->gq_min; }
 
 static void *upload(gpu_backend *b, const void *host, size_t bytes) {
@@ -3188,7 +3197,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_hc_fuse = i == K_HC_NORM ? ok : b->has_hc_fuse && ok;
       continue;
     }
-    if (i == K_GEMV_Q8_X) { /* optional: without it every one-token Q8 GEMV is ie_gemv_q8q8 */
+    if (i == K_GEMV_Q8_X || i == K_GEMM_X8) { /* optional: without them the Q8 GEMVs and expert GEMMs keep the older kernels */
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -6949,6 +6958,10 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           u32 xs = as ? as : at, xdiv = as ? 1u : K, zero = 0u;
           void *nul = NULL;
           void *ta[] = {&w0, &w1, &A, &B, &rows, &nb, &b->ms_list, &b->ms_offs, &zero, &qwn, &qsn, &xs, &bs, &xdiv, &kind, &nul, &zero};
+          if (kind == (u32)MAT_Q8 && b->k[K_GEMM_X8] && !mk.rec && nb % 8u == 0u && gemm_x8_on()) {
+            launch_t(b, K_GEMM_X8, (rows + IE_X8_WR - 1u) / IE_X8_WR, m->n_exp, ta);
+            break;
+          }
           if (b->ink_iq4_wave && kind == (u32)MAT_IQ4NL) {
             const int kw_pf = b->k[K_INK_GEMM_IQ4NL_WAVE_M64_R17] ? K_INK_GEMM_IQ4NL_WAVE_M64_R17 : K_INK_GEMM_IQ4NL_WAVE_EXPMAJ_R13;
             if (gx_wmma(b, T, nb, kind) && !getenv("IE_GEMM_KX_NOE") && !mk.rec &&

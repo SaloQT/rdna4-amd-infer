@@ -6502,6 +6502,8 @@ KERNEL ie_gexp_t(const G u32 *qw, const G u16 *qs, const G u8 *X, G u8 *Y, u32 r
   }
 }
 
+#include "ie_gemm_x8.inc" /* gfx11: MAT_Q8 prompt-chunk GEMM by groups with native WMMA */
+
 /* The pairs of a prompt chunk by expert: pair p = t K + k (token t, choice
  * k) with expert route_t[k] (route_t = route + t rst bytes). offs[e] .. offs[e
  * + 1]: the list entries of expert e, in pair order (one workgroup: the

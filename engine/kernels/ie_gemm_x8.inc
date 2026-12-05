@@ -1,0 +1,167 @@
+/* ie_gemm_x8.inc -- prompt-chunk GEMM of MAT_Q8 weights (Q8_0) on gfx11 with the native 16x16x16 int8 WMMA
+ * (no gfx12 layout swaps), by groups like ie_gexp_t, with its signature: group e = grid y (the pairs
+ * list[offs[e] .. offs[e + 1]), or 0 .. np - 1 without a list), workgroup (grid x) = X8_WR rows. Pair p reads the Q8
+ * row X + (p / xdiv) xs (40 nb bytes: quants, then nb f32 scales) and writes the floats Y + p ys, plus the row
+ * res + p rs when res. nb % X8_KB == 0 (src/hip.c checks).
+ *
+ * The pairs are the M side of each WMMA and the weight rows the N side: lane l holds weight row l & 15 of the tile
+ * (its scale is one value per block) and in element e the pair 2e + (l >> 4) (gfx11 C layout), whose scales come
+ * from LDS. A pass takes X8_TP pairs; their quants go through two LDS buffers X8_KB blocks at a time (the next
+ * stage's loads in flight during this stage's math), and each wave's weights stream from memory once per pass, one
+ * block ahead of the math. Per (row, pair) the sum runs over the blocks in order, each block adding (dw da) isum
+ * exactly as decode computes that term: the values differ from ie_gexp_t (decode's lane tree) only in the order of
+ * the float sums. */
+#if defined(__GFX11__)
+typedef int x8_v4i __attribute__((ext_vector_type(4)));
+#ifndef X8_RT
+#define X8_RT 1u /* weight-row tiles (16 rows each) per wave */
+#endif
+#ifndef X8_TT
+#define X8_TT 2u /* pair tiles (16 pairs each) per pass */
+#endif
+#ifndef X8_PF
+#define X8_PF 3u /* blocks of weights in flight ahead of the math: 1, 3 or 7 (X8_PF + 1 divides X8_KB) */
+#endif
+#ifndef X8_DIAG
+#define X8_DIAG 0 /* experiments only (wrong output): 1 the loads without the math, 2 the math without weight loads */
+#endif
+#define X8_KB 8u                  /* Q8 blocks per LDS stage */
+#define X8_WR (8u * 16u * X8_RT)  /* rows per workgroup (src/hip.c: IE_X8_WR) */
+#define X8_TP (16u * X8_TT)       /* pairs per pass */
+#define X8_QS (X8_KB * 32u + 16u) /* LDS bytes per pair: padded so the 16 rows of a tile fall in different banks */
+#define X8_NQ (X8_TP * X8_KB * 2u / NT) /* 16-byte quant pieces per thread and stage */
+static LDS u8 x8_q[2][X8_TP * X8_QS] __attribute__((aligned(16)));
+static LDS float x8_d[2][X8_KB * X8_TP] __attribute__((aligned(16))); /* [block][tile][half][e]: pair 16 j + 2 e + h */
+KERNEL ie_gemm_x8(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb, const G u32 *list,
+                  const G u32 *offs, u32 np, u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind, const G u8 *res, u32 rs) {
+  (void)kind;
+  const u32 e = list ? tokid() : 0u;
+  const u32 p0 = list ? offs[e] : 0u, p1 = list ? offs[e + 1u] : np;
+  if (p0 >= p1 || wgid() * X8_WR >= rows) return; /* the whole workgroup */
+  const u32 t0 = tid(), w = t0 >> 5, l = lane(), h = l >> 4, c = l & 15u;
+  const u32 rw = wgid() * X8_WR + w * 16u * X8_RT; /* the wave's first row */
+  const G u8 *qw = (const G u8 *)(qw0 + (unsigned long)e * qwn);
+  const G f16 *qs = (const G f16 *)(qs0 + (unsigned long)e * qsn);
+  const G u8 *wrow[X8_RT];
+  const G f16 *srow[X8_RT];
+#pragma unroll
+  for (u32 i = 0; i < X8_RT; i++) {
+    const u32 r = rw + 16u * i + c, rr = r < rows ? r : rows - 1u; /* rows past the end: computed, not stored */
+    wrow[i] = qw + (unsigned long)rr * nb * 32u;
+    srow[i] = qs + (unsigned long)rr * nb;
+  }
+  for (u32 pb = p0; pb < p1; pb += X8_TP) {
+    const u32 npp = p1 - pb < X8_TP ? p1 - pb : X8_TP;
+    /* this thread's pieces of every stage: X8_NQ quant pieces and one scale, their source rows fixed for the pass */
+    const G u8 *xq[X8_NQ];
+    u32 lq[X8_NQ], vq[X8_NQ];
+#pragma unroll
+    for (u32 s = 0; s < X8_NQ; s++) {
+      const u32 i = t0 + NT * s, pj = i >> 4, o = i & 15u;
+      vq[s] = pj < npp;
+      const u32 pid = list ? list[pb + (vq[s] ? pj : 0u)] : pb + pj;
+      xq[s] = X + (unsigned long)(pid / xdiv) * xs + o * 16u;
+      lq[s] = pj * X8_QS + o * 16u;
+    }
+    const u32 dk = t0 / X8_TP, dj = t0 % X8_TP, vd = t0 < X8_TP * X8_KB && dj < npp, dm = dj & 15u;
+    const u32 ld = dk * X8_TP + (dj & ~15u) + (dm & 1u) * 8u + (dm >> 1);
+    const G float *xd;
+    {
+      const u32 pid = list ? list[pb + (vd ? dj : 0u)] : pb + dj;
+      xd = (const G float *)(X + (unsigned long)(pid / xdiv) * xs + 32u * nb) + dk;
+    }
+    u32x4 rq[X8_NQ];
+    float rd;
+#define X8_FETCH(kb0_)                                                                       \
+  do {                                                                                       \
+    _Pragma("unroll") for (u32 s = 0; s < X8_NQ; s++) rq[s] = vq[s] ? *(const G u32x4 *)(xq[s] + ((kb0_) << 5)) : (u32x4)(0u); \
+    rd = vd ? xd[(kb0_)] : 0.0f;                                                             \
+  } while (0)
+#define X8_STORE(bf_)                                                                        \
+  do {                                                                                       \
+    _Pragma("unroll") for (u32 s = 0; s < X8_NQ; s++) *(LDSP u32x4 *)(x8_q[bf_] + lq[s]) = rq[s]; \
+    if (t0 < X8_TP * X8_KB) x8_d[bf_][ld] = rd;                                              \
+  } while (0)
+    f8 acc[X8_RT][X8_TT];
+#pragma unroll
+    for (u32 i = 0; i < X8_RT; i++)
+#pragma unroll
+      for (u32 j = 0; j < X8_TT; j++) acc[i][j] = (f8)(0.0f);
+    X8_FETCH(0u);
+    X8_STORE(0u);
+    lbarrier();
+    /* the weights of block g in ring slot g % (X8_PF + 1), loaded X8_PF blocks ahead of their math */
+    x8_v4i w0[X8_PF + 1u][X8_RT], w1[X8_PF + 1u][X8_RT];
+    float wd[X8_PF + 1u][X8_RT];
+#pragma unroll
+    for (u32 q = 0; q < X8_PF; q++)
+#pragma unroll
+      for (u32 i = 0; i < X8_RT; i++) {
+        const u32 g = q < nb ? q : nb - 1u;
+        const G u32x4 *p = (const G u32x4 *)(wrow[i] + (g << 5));
+        w0[q][i] = __builtin_bit_cast(x8_v4i, p[0]), w1[q][i] = __builtin_bit_cast(x8_v4i, p[1]);
+        wd[q][i] = (float)srow[i][g];
+      }
+    u32 bf = 0;
+    for (u32 kb0 = 0; kb0 < nb; kb0 += X8_KB) {
+      const int more = kb0 + X8_KB < nb;
+      if (more) X8_FETCH(kb0 + X8_KB); /* in flight during the math below */
+#pragma unroll
+      for (u32 k = 0; k < X8_KB; k++) {
+        const u32 sc = k % (X8_PF + 1u), sn = (k + X8_PF) % (X8_PF + 1u); /* ring slots: X8_PF + 1 divides X8_KB */
+        const u32 gn = kb0 + k + X8_PF < nb ? kb0 + k + X8_PF : nb - 1u;
+#pragma unroll
+        for (u32 i = 0; i < X8_RT; i++) {
+#if X8_DIAG == 2 /* experiment (wrong output): the math without the weight loads */
+          w0[sn][i] = (x8_v4i)((int)gn), w1[sn][i] = (x8_v4i)((int)gn + 1), wd[sn][i] = 1.0f;
+#else
+          const G u32x4 *p = (const G u32x4 *)(wrow[i] + (gn << 5));
+          w0[sn][i] = __builtin_bit_cast(x8_v4i, p[0]), w1[sn][i] = __builtin_bit_cast(x8_v4i, p[1]);
+          wd[sn][i] = (float)srow[i][gn];
+#endif
+        }
+#pragma unroll
+        for (u32 j = 0; j < X8_TT; j++) {
+          if (16u * j >= npp) break; /* no pairs in this tile (the whole wave) */
+          const LDSP u8 *ap = x8_q[bf] + (16u * j + c) * X8_QS + (k << 5);
+          const x8_v4i a0 = *(const LDSP x8_v4i *)ap, a1 = *(const LDSP x8_v4i *)(ap + 16u);
+          const LDSP f32x4 *dp = (const LDSP f32x4 *)(x8_d[bf] + k * X8_TP + 16u * j + 8u * h);
+          const f32x4 d0 = dp[0], d1 = dp[1];
+          const float dx[8] = {d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w};
+#pragma unroll
+          for (u32 i = 0; i < X8_RT; i++) {
+#if X8_DIAG == 1 /* experiment (wrong output): the loads without the math */
+            acc[i][j][0] += (float)(w0[sc][i].x ^ w1[sc][i].y ^ a0.x ^ a1.y) * (wd[sc][i] * dx[0]);
+#else
+            v8i cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, w0[sc][i], (v8i)(0), false);
+            cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, w1[sc][i], cc, false);
+#pragma unroll
+            for (u32 v = 0; v < 8u; v++) acc[i][j][v] += (wd[sc][i] * dx[v]) * (float)cc[v];
+#endif
+          }
+        }
+      }
+      if (more) X8_STORE(bf ^ 1u); /* nobody reads that buffer in this stage */
+      lbarrier();
+      bf ^= 1u;
+    }
+#undef X8_FETCH
+#undef X8_STORE
+#pragma unroll
+    for (u32 j = 0; j < X8_TT; j++)
+#pragma unroll
+      for (u32 v = 0; v < 8u; v++) {
+        const u32 pj = 16u * j + 2u * v + h;
+        if (pj >= npp) continue;
+        const u32 pid = list ? list[pb + pj] : pb + pj;
+        G float *yr = (G float *)(Y + (unsigned long)pid * ys);
+        const G float *rr = res ? (const G float *)(res + (unsigned long)pid * rs) : 0;
+#pragma unroll
+        for (u32 i = 0; i < X8_RT; i++) {
+          const u32 r = rw + 16u * i + c;
+          if (r < rows) yr[r] = epilogue(acc[i][j][v], r, 0, rr);
+        }
+      }
+  }
+}
+#endif
