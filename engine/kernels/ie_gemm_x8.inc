@@ -44,12 +44,15 @@ typedef int x8_v4i __attribute__((ext_vector_type(4)));
 #define X8_ND ((X8_TP * X8_KB + NT - 1u) / NT) /* activation scales per thread and stage */
 static LDS u8 x8_q[2][X8_TP * X8_QS] __attribute__((aligned(16)));
 static LDS float x8_d[2][X8_KB * X8_TP] __attribute__((aligned(16))); /* [block][tile][half][e]: pair 16 j + 2 e + h */
+static LDS float x8_y[X8_TP][8u * 16u]; /* ie_hc_upmix_t: the workgroup's results, [pair][16 wave + row] */
 static inline __attribute__((always_inline)) void x8_gemm(const G u8 *qw, const G f16 *qs, const G u8 *X, G u8 *Y,
                                                           u32 rows, u32 nb, const G u32 *list, u32 p0, u32 p1, u32 ps, u32 rb,
                                                           u32 xs, u32 ys, u32 xdiv, const G float *bias, const G u8 *res,
-                                                          u32 rs, u32 tiled) {
+                                                          u32 rs, u32 tiled, u32 sstr) {
+  /* sstr > 0 (ie_hc_upmix_t, X8_RT = 1): wave w takes rows (w / 2) sstr + rb + 16 (w % 2) .., and the results go to
+   * x8_y instead of Y */
   const u32 t0 = tid(), w = t0 >> 5, l = lane(), h = l >> 4, c = l & 15u;
-  const u32 rw = rb + w * 16u * X8_RT; /* the wave's first row */
+  const u32 rw = sstr ? (w >> 1) * sstr + rb + (w & 1u) * 16u : rb + w * 16u * X8_RT; /* the wave's first row */
   /* a row's blocks: 32 bytes and one scale apart, or in the tiled layout (ie_q8t_blk) 16 times that */
   const u32 wst = tiled ? 512u : 32u, sst = tiled ? 16u : 1u;
   const G u8 *wrow[X8_RT];
@@ -174,6 +177,10 @@ static inline __attribute__((always_inline)) void x8_gemm(const G u8 *qw, const 
         const u32 pj = 16u * j + 2u * v + h;
         if (pj >= npp) continue;
         const u32 pid = list ? list[pb + pj] : pb + pj;
+        if (sstr) {
+          x8_y[pj][16u * w + c] = epilogue(acc[0][j][v], rw + c, bias, 0);
+          continue;
+        }
         G float *yr = (G float *)(Y + (unsigned long)pid * ys);
         const G float *rr = res ? (const G float *)(res + (unsigned long)pid * rs) : 0;
 #pragma unroll
@@ -193,13 +200,48 @@ KERNEL ie_gemm_x8(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u3
   const u32 p0 = (list ? offs[e] : 0u) + q * X8_TP, p1 = list ? offs[e + 1u] : np;
   if (p0 >= p1 || wgid() * X8_WR >= rows) return; /* the whole workgroup */
   x8_gemm((const G u8 *)(qw0 + (unsigned long)e * qwn), (const G f16 *)(qs0 + (unsigned long)e * qsn), X, Y, rows, nb,
-          list, p0, p1, ns, wgid() * X8_WR, xs, ys, xdiv, 0, res, rs, kind == IE_KIND_Q8T);
+          list, p0, p1, ns, wgid() * X8_WR, xs, ys, xdiv, 0, res, rs, kind == IE_KIND_Q8T, 0u);
 }
 KERNEL ie_gemm_q8w(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb, const G float *bias,
                    const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
   const u32 p0 = wgid() * (X8_TP * X8_NP), rb = tokid() * X8_WR;
   if (p0 >= T || rb >= rows) return; /* the whole workgroup */
   const u32 p1 = T - p0 < X8_TP * X8_NP ? T : p0 + X8_TP * X8_NP;
-  x8_gemm((const G u8 *)qw, qs, xq, (G u8 *)y, rows, nb, 0, p0, p1, 1u, rb, xs, 4u * ys, 1u, bias, (const G u8 *)res, 4u * rs, 0u);
+  x8_gemm((const G u8 *)qw, qs, xq, (G u8 *)y, rows, nb, 0, p0, p1, 1u, rb, xs, 4u * ys, 1u, bias, (const G u8 *)res, 4u * rs, 0u, 0u);
 }
+#if X8_RT == 1
+/* Qwen4's HC block after the w_down GEMM, for a prompt chunk: the w_up GEMM (rows s n + d of the 4 streams, K = 256,
+ * Q8 input xq: ie_hc_silu's) and ie_hc_mix in one launch, so the GEMM's 4 n floats per token never go to memory.
+ * Grid x = n / 32 blocks of dims d0 .., grid y = windows of X8_TP tokens. Wave w computes stream w / 2's rows
+ * d0 + 16 (w % 2) .. + 15 for the window as ie_gemm_q8w does, into x8_y; then wave w mixes the tokens w, w + 8, ..
+ * (lane: dim d0 + lane) and quantizes their 32 dims (one Q8 block) as ie_hc_mix does, so the results are bitwise
+ * those of ie_gemm_q8w + ie_hc_mix. */
+KERNEL ie_hc_upmix_t(const G u32 *qw, const G f16 *qs, const G u8 *xq, u32 xs, const G float *xn, u32 as, G float *out,
+                     u32 bs, G u8 *qo, u32 qstr, u32 n, float escale, u32 T) {
+  const u32 d0 = wgid() * 32u, p0 = tokid() * X8_TP; /* grid x: the dim blocks of a window side by side */
+  if (p0 >= T) return; /* the whole workgroup */
+  const u32 p1 = T - p0 < X8_TP ? T : p0 + X8_TP, np = p1 - p0, w = tid() >> 5, l = lane();
+  float av[X8_TP / 8u][4]; /* the mix's xn values, loaded before the GEMM so their latency hides behind it */
+#pragma unroll
+  for (u32 i = 0; i < X8_TP / 8u; i++) {
+    const u32 pj = w + 8u * i;
+    const G float *a = (const G float *)((const G u8 *)xn + (unsigned long)(p0 + (pj < np ? pj : 0u)) * as) + d0 + l;
+#pragma unroll
+    for (u32 s = 0; s < 4u; s++) av[i][s] = a[s * n];
+  }
+  x8_gemm((const G u8 *)qw, qs, xq, 0, 4u * n, 8u, 0, p0, p1, 1u, d0, xs, 0u, 1u, 0, 0, 0u, 0u, n);
+  lbarrier();
+#pragma unroll
+  for (u32 i = 0; i < X8_TP / 8u; i++) {
+    const u32 pj = w + 8u * i, t = p0 + pj;
+    if (pj >= np) break; /* the whole wave */
+    float acc = 0.0f;
+#pragma unroll
+    for (u32 s = 0; s < 4u; s++) acc += av[i][s] * sigmoidf(x8_y[pj][32u * s + l]);
+    const float y = acc * escale;
+    ((G float *)((G u8 *)out + (unsigned long)t * bs))[d0 + l] = y;
+    if (qo) quant_wave(y, (d0 + l) >> 5, qo + (unsigned long)t * qstr, n >> 5);
+  }
+}
+#endif
 #endif

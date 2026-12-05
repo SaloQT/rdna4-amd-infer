@@ -299,6 +299,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_HC_NORM, K_HC_POST, /* Qwen4 HC blocks fused at decode (qwen4_hc_fuse) */
        K_HC_NORM_T,          /* ie_hc_norm for prompt chunks */
        K_EMBED_Q8_T,         /* the Q8 token embedding of a prompt chunk in one launch */
+       K_HC_UPMIX_T,         /* gfx11: Qwen4 HC w_up GEMM + ie_hc_mix for prompt chunks */
        K_GEMV_Q8_X, /* one-token Q8 GEMV, grid-stride on few workgroups, for long rows (gemv_x_groups) */
        K_GEMM_X8, /* gfx11: MAT_Q8 prompt-chunk expert GEMM with native WMMA (kernels/ie_gemm_x8.inc) */
        K_GEMM_Q8W, /* gfx11: the same for one MAT_Q8 matrix, in place of ie_gemm_q8r */
@@ -455,7 +456,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_sconv_ring_store", "ie_rel_attn", "ie_rel_attn_pf", "ie_situ", "ie_logit_cap",
                "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
                "ie_hc_init", "ie_grmsnorm", "ie_hc_silu", "ie_hc_mix", "ie_hc_combine", "ie_shexp_gate", "ie_ple_gate", "ie_ple_conv",
-               "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t", "ie_embed_q8_t",
+               "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t", "ie_embed_q8_t", "ie_hc_upmix_t",
                "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w",
                "ie_saluki_lora_b", "ie_saluki_iq2xxs_tr8_r4", "ie_saluki_attn_long_mp", "ie_saluki_iq1s_q8_tr8", "ie_saluki_gdn1p",
                "ie_saluki_iq2s_tr8", "ie_saluki_iq1s_tr8", "ie_saluki_iq1s_down_tr8", "ie_saluki_lora_b_t32", "ie_saluki_iq2xxs_tr9",
@@ -800,6 +801,9 @@ typedef struct {
   int gq_ch_fixed;         /* IE_ATTN_GQ_CH set: that chunk always */
   int flint;               /* the model is flint (its megakernel builds) */
   u32 *ms_offs, *ms_list, *ms_packs, *ms_npacks; /* flint/inkling MoE sort + R6 compact packs */
+  void *hc_sq; /* ie_hc_upmix_t's input: ie_hc_silu's Q8 rows of a prompt chunk (the graph may reuse its own buffer
+                * for the mix output, which the fused kernel writes while other workgroups still read the Q8 rows) */
+  size_t hc_sq_bytes;
   u32 *ms_packs1, *ms_npacks1, *ms_packsM, *ms_npacksM; /* R8 adaptive nj==1 vs nj==2..4 packs */
   int ink_moe_all_slot;                          /* 1 if every OP_GEMV_EXP supports R6 slot kernels */
   int ink_iq3_flute;                             /* R42 (H34+H01): 1 iff all 24 physical IQ3_XXS egu buffers are FLUTE SoA */
@@ -3245,7 +3249,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_hadq = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
     }
-    if (i == K_EMBED_Q8_T) { /* optional: without it a chunk's tokens are embedded one launch each */
+    if (i == K_EMBED_Q8_T || i == K_HC_UPMIX_T) { /* optional: without them, one launch per token / the GEMM and mix apart */
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -11747,7 +11751,7 @@ static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
     return 2u;
   }
   if (o->kind == OP_HC_SILU) {
-    if (i + 3u > i1 || T > 1u) return 0;
+    if (i + 3u > i1 || (T > 1u && !b->k[K_HC_UPMIX_T])) return 0;
     const op *og = &g->ops[i + 1u], *om = &g->ops[i + 2u];
     if (og->kind != OP_GEMV_Q8 || om->kind != OP_HC_MIX || o->qo < 0 || og->a != o->qo || om->c != og->b) return 0;
     const mat *w = og->w;
@@ -11759,6 +11763,24 @@ static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
     void *LO = HP(o->a, 0), *QW = b->d[i + 1u].w0, *QS = b->d[i + 1u].w1, *XN = HP(om->a, 0), *MX = HP(om->b, 0);
     void *MQ = HP(om->qo, 0);
     float ssc = o->escale, msc = om->escale;
+    if (T > 1u) { /* ie_hc_silu as its own launch, then the GEMM and the mix (ie_hc_upmix_t) */
+      const int min_[1] = {om->a}, mout[2] = {om->b, om->qo};
+      if (w->kind != MAT_Q8 || w->nb % 8u || !hc_disjoint(g, min_, 1, mout, om->qo >= 0 ? 2 : 1)) return 0;
+      u32 ln = o->n, las = g->bufs[o->a].stride, lbs = g->bufs[o->b].stride, lqs = g->bufs[o->qo].stride;
+      if (b->hc_sq_bytes < (size_t)g->T * lqs) {
+        if (b->hc_sq) HIP(H.Free(b->hc_sq));
+        b->hc_sq_bytes = (size_t)g->T * lqs;
+        HIP(H.Malloc(&b->hc_sq, b->hc_sq_bytes));
+      }
+      void *SB = HP(o->b, 0), *SQ = b->hc_sq;
+      void *sa[] = {&LO, &SB, &SQ, &ln, &ssc, &las, &lbs, &lqs};
+      u32 xns = g->bufs[om->a].stride, mxs = g->bufs[om->b].stride, mqs = om->qo >= 0 ? g->bufs[om->qo].stride : 0u, TT = T;
+      void *ua[] = {&QW, &QS, &SQ, &lqs, &XN, &xns, &MX, &mxs, &MQ, &mqs, &n, &msc, &TT};
+      tr_span(g, i, 3u);
+      launch_t(b, K_HC_SILU, (ln + 255u) / 256u, T, sa);
+      launch_t(b, K_HC_UPMIX_T, n / 32u, (T + 31u) / 32u, ua);
+      return 3u;
+    }
     void *args[] = {&LO, &ssc, &QW, &QS, &XN, &MX, &MQ, &msc, &n};
     tr_span(g, i, 3u);
     launch(b, K_HC_POST, n / 32u, args);
@@ -11898,7 +11920,8 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
       }
     }
     /* Qwen4 HC blocks: combine + norm in one launch, at decode silu + w_up + mix in another (qwen4_hc_fuse) */
-    if (b->m->arch == ARCH_QWEN4 && (T == 1u ? b->has_hc_fuse : b->k[K_HC_NORM_T] && k == OP_HC_COMBINE) &&
+    if (b->m->arch == ARCH_QWEN4 &&
+        (T == 1u ? b->has_hc_fuse : (b->k[K_HC_NORM_T] && k == OP_HC_COMBINE) || (b->k[K_HC_UPMIX_T] && k == OP_HC_SILU)) &&
         hc_fuse_on() && !nobatch && !mk.rec && !gdump_on() && (k == OP_HC_COMBINE || k == OP_HC_SILU)) {
       const u32 nf = qwen4_hc_fuse(b, i, i1, T);
       if (nf) {
