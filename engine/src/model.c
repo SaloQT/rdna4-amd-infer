@@ -3852,6 +3852,8 @@ static int qwen4_moe_block(gb *B, const model *m, const layer *L, int hn, int hq
   const uint32_t K = m->n_used, eff = m->eff, dim = m->dim;
   op *o;
   int rl = matvec(B, &L->wr, hn, hq, "router", NULL, -1);
+  int rt = new_buf(g, "route", 2u * K * 4u);
+  o = emit(B, OP_MOE_ROUTE, rl, rt, -1), o->n = m->n_exp, o->nh = K, o->v = NULL;
   int gu = -1, gq = -1, sh_gated = -1;
   if (m->sff) {
     if (L->wgu.rows) {
@@ -3861,18 +3863,17 @@ static int qwen4_moe_block(gb *B, const model *m, const layer *L, int hn, int hq
       matvec_into(B, &L->wgate, hn, hq, gu, 0, "sh_gate", NULL, -1);
       matvec_into(B, &L->wup, hn, hq, gu, m->sff * 4u, "sh_up", NULL, -1);
     }
-    use_last(B, hn), use_last(B, rl);
+    use_last(B, hn);
     o = emit(B, OP_SWIGLU, gu, gu, -1), o->n = m->sff, o->boff = m->sff * 4u;
     gq = reads_q8(&L->wdown) ? fuse_quant(B, m->sff, "sh_mid_q8") : -1;
     use_last(B, hq);
   }
-  int rt = new_buf(g, "route", 2u * K * 4u);
-  o = emit(B, OP_MOE_ROUTE, rl, rt, -1), o->n = m->n_exp, o->nh = K, o->v = NULL;
   if (m->sff) {
     int sh_raw = matvec(B, &L->wdown, gu, gq, "sh_raw", NULL, -1);
     sh_gated = new_buf(g, "sh_gated", dim * 4u);
     o = emit(B, OP_SHEXP_GATE, sh_raw, sh_gated, hn);
     o->n = dim, o->v = &L->shexp_gate;
+    use_last(B, gu); /* hip.c ie_q4_shexp_down: reads gu while writing sh_gated */
   }
   const uint32_t gstr = 2u * eff * 4u;
   int ye = new_buf(g, "exp_gu", K * gstr);

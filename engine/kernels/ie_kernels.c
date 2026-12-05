@@ -4476,6 +4476,68 @@ static LDS float gd1_v[128], gd1_p[2][128];
   }
 /* Inside the token loop the threads share only LDS, so its barriers are LDS barriers (lbarrier: no wait for the
  * global stores of the records and outputs). */
+/* Specialized T=1 decode ie_gdn1 with nontemporal state S loads/stores (avoids MALL eviction
+ * of ie_pf_run's prefetched weights; bitwise identical to ie_gdn1 for T=1, rec=NULL). */
+KERNEL ie_gdn1_t1(const G float *in, G float *out, G u8 *oq, G float *ring, G float *S, const G float *cw, const G float *dtb,
+                  const G float *sa, const G float *nw, u32 pos, u32 cd, u32 nk, u32 nv, float eps, u32 is, u32 os,
+                  u32 qs, u32 c, u32 rw) {
+  const u32 h = wgid(), t0 = tid(), j = t0 & 127u, half = t0 >> 7, kh = h % nk, w = t0 >> 5, inner = nv * 128u;
+  const unsigned long slot = (unsigned long)nv * 16384u, own = (unsigned long)h * 16384u + half * 64u * 128u + j;
+  const u32 ca = half ? nk * 128u + kh * 128u + j : kh * 128u + j, cv = 2u * nk * 128u + h * 128u + j;
+  G float *Sp = S + c * slot + own;
+  float st[64];
+  if (pos) {
+    for (u32 ii = 0; ii < 64u; ii++) st[ii] = __builtin_nontemporal_load(&Sp[ii * 128u]);
+  } else {
+    for (u32 ii = 0; ii < 64u; ii++) st[ii] = 0.0f;
+  }
+  const float dth = dtb[h], sah = sa[h], nwj = nw[j];
+  const int sig_z = eps < 0.0f;
+  const float aeps = sig_z ? -eps : eps;
+  const float a = conv_ch(in, is, ring, cw, ca, 0u, pos, cd, rw && h == kh);
+  const float vv = half ? 0.0f : conv_ch(in, is, ring, cw, cv, 0u, pos, cd, rw);
+  const float ss = wave_sum_all(a * a);
+  if (lane() == 0u) gd_r[w] = ss;
+  lbarrier();
+  const float n2 = half ? gd_r[4] + gd_r[5] + gd_r[6] + gd_r[7] : gd_r[0] + gd_r[1] + gd_r[2] + gd_r[3];
+  const float an = a * (1.0f / __builtin_sqrtf(n2 + aeps));
+  if (half) gd_k[j] = an;
+  else gd_q[j] = an, gd1_v[j] = vv;
+  const float beta = sigmoidf(in[cd + inner + h]);
+  const float al = in[cd + inner + nv + h] + dth;
+  const float sp = al > 20.0f ? al : __builtin_logf(1.0f + __builtin_expf(al));
+  const float decay = __builtin_expf(sp * sah);
+  lbarrier();
+  float pk = 0.0f;
+  for (u32 ii = 0; ii < 64u; ii++) {
+    st[ii] = st[ii] * decay;
+    pk += st[ii] * gd_k[half * 64u + ii];
+  }
+  gd1_p[half][j] = pk;
+  lbarrier();
+  const float delta = (gd1_v[j] - (gd1_p[0][j] + gd1_p[1][j])) * beta;
+  lbarrier();
+  float po = 0.0f;
+  for (u32 ii = 0; ii < 64u; ii++) {
+    st[ii] += gd_k[half * 64u + ii] * delta;
+    __builtin_nontemporal_store(st[ii], &Sp[ii * 128u]);
+    po += st[ii] * gd_q[half * 64u + ii];
+  }
+  gd1_p[half][j] = po;
+  lbarrier();
+  const float o = (gd1_p[0][j] + gd1_p[1][j]) * (1.0f / __builtin_sqrtf(128.0f));
+  const float s2 = wave_sum_all(o * o);
+  if (lane() == 0u) gd_r[w] = s2;
+  lbarrier();
+  if (!half) {
+    const float n3 = gd_r[0] + gd_r[1] + gd_r[2] + gd_r[3];
+    const float z = in[cd + h * 128u + j];
+    const float zg = sig_z ? (1.0f / (1.0f + __builtin_expf(-z))) : (z / (1.0f + __builtin_expf(-z)));
+    const float y = o * (1.0f / __builtin_sqrtf(n3 / 128.0f + aeps)) * nwj * zg;
+    if (out) out[h * 128u + j] = y;
+    if (oq) quant_wave(y, (h * 128u + j) >> 5, oq, inner >> 5);
+  }
+}
 KERNEL ie_gdn1(const G float *in, G float *out, G u8 *oq, G float *ring, G float *S, const G float *cw, const G float *dtb,
                const G float *sa, const G float *nw, u32 pos, u32 cd, u32 nk, u32 nv, float eps, u32 T, u32 is, u32 os,
                u32 qs, u32 c, u32 wfrom, u32 rw, u32 ns, G float *rec) {
@@ -7000,6 +7062,38 @@ static inline void moe_route8(const G float *lg, u32 n, u32 K, const G float *bi
   }
   const float inv = 1.0f / (sum + 1e-20f);
   if (l < K) out[l] = myid, ((G float *)out)[K + l] = myw * inv * ascale;
+}
+/* Qwen4 decode fused router GEMV (f32) + MoE top-K routing (bitwise ie_gemv_f32 + ie_moe_route).
+ * Grid-stride over rows (tunable IE_RT_WG), x preloaded in registers for cols == 2048,
+ * nontemporal weight loads (keeps MALL warm for ie_pf_run), last arriving WG runs moe_route8. */
+KERNEL ie_q4_router_route(const G float *w, const G float *x, G float *y, u32 rows, u32 cols,
+                          const G float *bias, const G float *res, u32 K, const G float *rbias,
+                          float scale, G u32 *route, G u32 *cnt, G unsigned long *pfc) {
+  if (pfc && wgid() == 0u && tid() == 0u) __atomic_store_n(pfc, (unsigned long)w, __ATOMIC_RELAXED);
+  const u32 t0 = tid(), gstep = ngroups_x();
+  if (cols == 2048u) {
+    float xv[8];
+#pragma unroll
+    for (u32 k = 0; k < 8u; k++) xv[k] = x[t0 + k * NT];
+    for (u32 r = wgid(); r < rows; r += gstep) {
+      const G float *row = w + (unsigned long)r * 2048u;
+      float wv[8];
+#pragma unroll
+      for (u32 k = 0; k < 8u; k++) wv[k] = __builtin_nontemporal_load(&row[t0 + k * NT]);
+      float acc = 0.0f;
+#pragma unroll
+      for (u32 k = 0; k < 8u; k++) acc += wv[k] * xv[k];
+      acc = wg_sum(acc);
+      if (t0 == 0u) y[r] = epilogue(acc, r, bias, res);
+    }
+  } else {
+    for (u32 r = wgid(); r < rows; r += gstep) {
+      const float acc = gemv_f32_row(w + (unsigned long)r * cols, x, cols);
+      if (t0 == 0u) y[r] = epilogue(acc, r, bias, res);
+    }
+  }
+  if (!moe_arrive(cnt, gstep)) return;
+  if (t0 < 32u) moe_route8(y, rows, K, rbias, scale, route);
 }
 KERNEL ie_moe_route(const G float *lg, u32 n, u32 K, const G float *bias, float scale, G u32 *out, u32 ls, u32 ost) {
   if (tid() >= 32u) return;
@@ -9582,6 +9676,81 @@ KERNEL ie_hc_combine(const G float *a, const G float *c, const G float *inj, G f
   b[i] = a[i] + c[d] * ws;
 }
 
+/* Qwen4 decode fused shared-expert SwiGLU + wdown Q8 GEMV (nb=16, sff=512) + scalar gate.
+ * Bitwise identical to ie_swiglu + ie_gemv_q8q8 + ie_shexp_gate. */
+static LDS u32 sh_xq[128];
+static LDS float sh_xd[16];
+static LDS float sh_red[8];
+KERNEL ie_q4_shexp_down(const G float *gu, const G u32 *qw, const G f16 *qs, const G float *hn,
+                        const G float *vg, G float *out, u32 rows, u32 sff, G unsigned long *pfc) {
+  if (pfc && wgid() == 0u && tid() == 0u) __atomic_store_n(pfc, (unsigned long)qw, __ATOMIC_RELAXED);
+  const u32 t0 = tid(), wid = t0 >> 5, l = lane();
+  for (u32 base = 0u; base < sff; base += NT) {
+    const u32 i = base + t0;
+    const float g = gu[i], u = gu[sff + i];
+    const float v = g / (1.0f + __builtin_expf(-g)) * u;
+    const float amax = wave_max_pos(__builtin_fabsf(v));
+    const float d = amax / 127.0f;
+    const int qi = d != 0.0f ? (int)__builtin_roundf(v / d) : 0;
+    const u32 blk = i >> 5;
+    ((LDSP i8 *)sh_xq)[blk * 32u + l] = (i8)qi;
+    if (l == 0u) sh_xd[blk] = d;
+  }
+  float dacc = 0.0f;
+  for (u32 j = t0; j < rows; j += NT) dacc += hn[j] * vg[j];
+  dacc = wave_sum_all(dacc);
+  if (l == 0u) sh_red[wid] = dacc;
+  lbarrier();
+  float dot = 0.0f;
+#pragma unroll
+  for (u32 k = 0; k < 8u; k++) dot += sh_red[k];
+  const float sg = sigmoidf(dot);
+  {
+#pragma clang fp contract(off)
+    const u32 jb = l & 15u, hr = l >> 4, nb = 16u;
+    const LDSP u32 *ap = sh_xq + jb * 8u;
+    const u32 av[8] = {ap[0], ap[1], ap[2], ap[3], ap[4], ap[5], ap[6], ap[7]};
+    const float da = sh_xd[jb];
+    const Mem am = {av};
+    const u32 wstep = ngroups_x() * 8u;
+    const u32 w0_id = wgid() * 8u + wid;
+    for (u32 wv = w0_id; wv * 2u < rows; wv += 2u * wstep) {
+      const u32 r0 = wv * 2u + hr;
+      const u32 r1 = (wv + wstep) * 2u + hr;
+      const u32 rr0 = r0 < rows ? r0 : rows - 1u;
+      const u32 rr1 = r1 < rows ? r1 : rows - 1u;
+      const G u32 *wp0 = qw + ie_q8_dst_word(rr0, jb, 0u, nb);
+      const G u32 *wp1 = qw + ie_q8_dst_word(rr1, jb, 0u, nb);
+      const u32x4 a0 = GX_WLD(wp0), a1 = GX_WLD(wp0 + 4u);
+      const float s0 = (float)qs[ie_q8_dst_scale(rr0, jb, nb)] * da;
+      const u32x4 b0 = GX_WLD(wp1), b1 = GX_WLD(wp1 + 4u);
+      const float s1 = (float)qs[ie_q8_dst_scale(rr1, jb, nb)] * da;
+      {
+        const u32 wq[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+        const Mem qm = {wq};
+        const int dp = (int)ie_q8q8_block(qm, 0u, am, 0u);
+        float v = 0.0f + s0 * (float)dp;
+        v += gx_xor(v, 8u);
+        v += gx_xor(v, 4u);
+        v += gx_xor(v, 2u);
+        v += gx_xor(v, 1u);
+        if (jb == 0u && r0 < rows) out[r0] = v * sg;
+      }
+      if ((wv + wstep) * 2u < rows) {
+        const u32 wq[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+        const Mem qm = {wq};
+        const int dp = (int)ie_q8q8_block(qm, 0u, am, 0u);
+        float v = 0.0f + s1 * (float)dp;
+        v += gx_xor(v, 8u);
+        v += gx_xor(v, 4u);
+        v += gx_xor(v, 2u);
+        v += gx_xor(v, 1u);
+        if (jb == 0u && r1 < rows) out[r1] = v * sg;
+      }
+    }
+  }
+}
+
 /* Shared expert scalar gate: grid (1, T), block 256. */
 KERNEL ie_shexp_gate(const G float *a, const G float *c, const G float *v, G float *b, u32 n, u32 as, u32 cs, u32 bs) {
   const u32 t0 = tid(), wid = t0 >> 5, l = lane();
@@ -9651,6 +9820,74 @@ static inline __attribute__((always_inline)) void hc_norm_body(const G float *a,
     quant_wave(y, j >> 5, xq, nbt);
   }
 }
+/* Fused Qwen4 decode ie_hc_norm + w_down ie_gemv_q8q8_x (grid = 20 WGs <= 1/CU, bitwise exact).
+ * WGs 0..3 compute hc_norm_body for the 4 streams, release-fence + atomic-add cnt[0]; all WGs
+ * acquire-wait for cnt[0] == 4, run exact ie_gemv_q8q8_x over w_down, and last WG resets cnt[0]. */
+KERNEL ie_hc_norm_down(const G float *a, const G float *c, const G float *inj, float escale, G float *res_next,
+                       const G float *nw, G float *xn, G u8 *xq, float eps,
+                       const G u32 *qw, const G f16 *qs, G float *y, u32 rows, u32 nb,
+                       G u32 *cnt, G unsigned long *pfc) {
+  if (pfc && wgid() == 0u && tid() == 0u) __atomic_store_n(pfc, (unsigned long)qw, __ATOMIC_RELAXED);
+  if (wgid() < HC_NH) {
+    hc_norm_body(a, c, inj, escale, res_next, nw, xn, xq, eps);
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    barrier();
+    if (tid() == 0u) __scoped_atomic_fetch_add(&cnt[0], 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+  }
+  if (tid() == 0u) {
+    while (__scoped_atomic_load_n(&cnt[0], __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) < HC_NH)
+      __builtin_amdgcn_s_sleep(1);
+  }
+  barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+  {
+#pragma clang fp contract(off)
+    const u32 lpr = 32u / GX_R, l = lane(), p = l % lpr;
+    const G u32 *aw = (const G u32 *)xq;
+    const G float *da = (const G float *)(xq + 32u * nb);
+    const u32 nt = (nb + 31u) >> 5;
+    const u32 wstep = ngroups_x() * 8u;
+    for (u32 wv = wgid() * 8u + (tid() >> 5); wv * GX_R < rows; wv += wstep) {
+      const u32 r = wv * GX_R + l / lpr, rr = r < rows ? r : rows - 1u;
+      float acc[GX_R];
+#pragma unroll
+      for (u32 j = 0; j < GX_R; j++) acc[j] = 0.0f;
+      for (u32 t0 = 0; t0 < nt; t0 += GX_U / GX_R) {
+        u32x4 w0[GX_U], w1[GX_U], a0[GX_U], a1[GX_U];
+        float sc[GX_U];
+        int ok[GX_U];
+#pragma unroll
+        for (u32 k = 0; k < GX_U; k++) {
+          const u32 b = p + lpr * (k % GX_R) + 32u * (t0 + k / GX_R);
+          ok[k] = b < nb;
+          const u32 bb = ok[k] ? b : p;
+          const G u32 *wp = qw + ie_q8_dst_word(rr, bb, 0u, nb);
+          w0[k] = GX_WLD(wp);
+          w1[k] = GX_WLD(wp + 4u);
+          a0[k] = *(const G u32x4 *)(aw + bb * 8u);
+          a1[k] = *(const G u32x4 *)(aw + bb * 8u + 4u);
+          sc[k] = (float)qs[ie_q8_dst_scale(rr, bb, nb)] * da[bb];
+        }
+#pragma unroll
+        for (u32 k = 0; k < GX_U; k++) {
+          const u32 wq[8] = {w0[k].x, w0[k].y, w0[k].z, w0[k].w, w1[k].x, w1[k].y, w1[k].z, w1[k].w};
+          const u32 av[8] = {a0[k].x, a0[k].y, a0[k].z, a0[k].w, a1[k].x, a1[k].y, a1[k].z, a1[k].w};
+          const Mem qm = {wq}, am = {av};
+          const int dot = (int)ie_q8q8_block(qm, 0u, am, 0u);
+          if (ok[k]) acc[k % GX_R] = acc[k % GX_R] + sc[k] * (float)dot;
+        }
+      }
+      float v;
+      if (GX_R == 1u) v = wave_tree_f(acc[0]);
+      else {
+        v = GX_R == 2u ? acc[0] + acc[GX_R - 1u] : (acc[0] + acc[GX_R / 2u]) + (acc[1] + acc[GX_R - 1u]);
+        for (u32 m = lpr >> 1; m >= 1u; m >>= 1) v += gx_xor(v, m);
+      }
+      if (p == 0u && r < rows) y[r] = v;
+    }
+  }
+  if (moe_arrive(&cnt[1], ngroups_x()) && tid() == 0u) cnt[0] = 0u;
+}
 KERNEL ie_hc_norm(const G float *a, const G float *c, const G float *inj, float escale, G float *res_next,
                   const G float *nw, G float *xn, G u8 *xq, float eps) {
   hc_norm_body(a, c, inj, escale, res_next, nw, xn, xq, eps);
@@ -9714,6 +9951,68 @@ KERNEL ie_hc_post(const G float *lo, float sescale, const G u32 *qw, const G f16
     const float v = hc_mx[l];
     mixed[wgid() * 32u + l] = v;
     if (mq) quant_wave(v, wgid(), mq, n >> 5);
+  }
+}
+
+/* Grid-stride nontemporal ie_hc_post (default 20 WGs = 1/WGP, bitwise identical to ie_hc_post). */
+static LDS float hc_mx_db[2][32];
+KERNEL ie_hc_post_x(const G float *lo, float sescale, const G u32 *qw, const G f16 *qs, const G float *xn,
+                    G float *mixed, G u8 *mq, float mescale, u32 n, G unsigned long *pfc) {
+  if (pfc && wgid() == 0u && tid() == 0u) __atomic_store_n(pfc, (unsigned long)qw, __ATOMIC_RELAXED);
+  const u32 t0 = tid(), wid = t0 >> 5, l = lane();
+  const u32 s = l >> 3, jb = l & 7u, nb = 8u;
+  {
+    const float v = lo[t0] * sescale;
+    const float yv = v / (1.0f + __builtin_expf(-v));
+    hc_quant_lds(yv, t0 >> 5);
+  }
+  lbarrier();
+  const LDSP u32 *ap = hc_xq + jb * 8u;
+  const u32 av[8] = {ap[0], ap[1], ap[2], ap[3], ap[4], ap[5], ap[6], ap[7]};
+  const float da = hc_xd[jb];
+  const Mem am = {av};
+  const u32 ntiles = n >> 5, gstep = ngroups_x();
+  u32 buf = 0u;
+  for (u32 g = wgid(); g < ntiles; g += gstep) {
+    const u32 d0 = g * 32u + wid * 4u;
+    u32x4 w0[4], w1[4];
+    float sw[4], xv[4];
+#pragma unroll
+    for (u32 k = 0; k < 4u; k++) {
+      const u32 r = s * n + d0 + k;
+      const G u32 *wp = qw + ie_q8_dst_word(r, jb, 0u, nb);
+      w0[k] = GX_WLD(wp);
+      w1[k] = GX_WLD(wp + 4u);
+      sw[k] = (float)qs[ie_q8_dst_scale(r, jb, nb)];
+      xv[k] = xn[r];
+    }
+#pragma unroll
+    for (u32 k = 0; k < 4u; k++) {
+      const u32 wq[8] = {w0[k].x, w0[k].y, w0[k].z, w0[k].w, w1[k].x, w1[k].y, w1[k].z, w1[k].w};
+      const Mem qm = {wq};
+      const int dot = (int)ie_q8q8_block(qm, 0u, am, 0u);
+      const float sc = sw[k] * da;
+      float gv = 0.0f;
+      gv += sc * (float)dot;
+      gv += shfl_xor_f(gv, 4u);
+      gv += shfl_xor_f(gv, 2u);
+      gv += shfl_xor_f(gv, 1u);
+      float acc = 0.0f;
+#pragma unroll
+      for (u32 st = 0; st < 4u; st++) {
+        const float gs = I2F(__builtin_amdgcn_readlane(F2I(gv), (int)(8u * st)));
+        const float xs = I2F(__builtin_amdgcn_readlane(F2I(xv[k]), (int)(8u * st)));
+        acc += xs * sigmoidf(gs);
+      }
+      if (l == k) hc_mx_db[buf][wid * 4u + k] = acc * mescale;
+    }
+    lbarrier();
+    if (wid == 0u) {
+      const float v = hc_mx_db[buf][l];
+      mixed[g * 32u + l] = v;
+      if (mq) quant_wave(v, g, mq, ntiles);
+    }
+    buf ^= 1u;
   }
 }
 
