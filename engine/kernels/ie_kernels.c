@@ -1266,6 +1266,194 @@ KERNEL ie_gemv_q8q8_xt8(const G u32 *qw, const G f16 *qs, const G u8 *xq, G floa
   gemv_q8_xt_body(qw, qs, xq, y, rows, nb, bias, res, T, xs, ys, rs, 8u);
 }
 
+
+/* decode-mk: LDS-staged bank-free 2-row-pipelined Q8 GEMV for T=2..8 verify & draft.
+ * Zero branches around GX_WLD loads or LDS reads; split into nb <= 64 (0 barriers in row loop)
+ * and nb > 64 (chunked 64-block LDS + 2-stage b0 prefetch). 0-ULP bitwise identical to xt8. */
+static LDS u32x4 xt8_a0[8][64]; /* 8,192 B: [t][b], 0 bank conflicts on ds_load_b128 */
+static LDS u32x4 xt8_a1[8][64]; /* 8,192 B: [t][b] */
+static LDS float xt8_da[8][64]; /* 2,048 B: [t][b] -> 18,432 B total (3 WGs/WGP) */
+
+KERNEL ie_gemv_q8q8_xt8_64(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+                           const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
+#pragma clang fp contract(off)
+  const u32 wv = tid() >> 5, l = lane(), wstep = ngroups_x() * 8u;
+  if (wv < T) {
+    const G u8 *xt = xq + (unsigned long)wv * xs;
+    const G u32 *aw = (const G u32 *)xt;
+    const G float *da = (const G float *)(xt + 32u * nb);
+    if (l < nb) {
+      xt8_a0[wv][l] = *(const G u32x4 *)(aw + l * 8u);
+      xt8_a1[wv][l] = *(const G u32x4 *)(aw + l * 8u + 4u);
+      xt8_da[wv][l] = da[l];
+    }
+    if (l + 32u < nb) {
+      xt8_a0[wv][l + 32u] = *(const G u32x4 *)(aw + (l + 32u) * 8u);
+      xt8_a1[wv][l + 32u] = *(const G u32x4 *)(aw + (l + 32u) * 8u + 4u);
+      xt8_da[wv][l + 32u] = da[l + 32u];
+    }
+  }
+  lbarrier();
+  const u32 r0 = (u32)__builtin_amdgcn_readfirstlane((int)(wgid() * 8u + wv));
+  if (r0 >= rows) return;
+  const int ok0 = l < nb, ok1 = l + 32u < nb;
+  const u32 bb0 = ok0 ? l : 0u, bb1 = ok1 ? l + 32u : 0u;
+  const unsigned long rstr_w = (unsigned long)wstep * (unsigned long)nb * 8ul;
+  const unsigned long rstr_s = (unsigned long)wstep * (unsigned long)nb;
+  const G u32 *wp0 = qw + (unsigned long)r0 * (unsigned long)nb * 8ul + (unsigned long)bb0 * 8ul;
+  const G u32 *wp1 = qw + (unsigned long)r0 * (unsigned long)nb * 8ul + (unsigned long)bb1 * 8ul;
+  const G f16 *sp0 = qs + (unsigned long)r0 * (unsigned long)nb + bb0;
+  const G f16 *sp1 = qs + (unsigned long)r0 * (unsigned long)nb + bb1;
+  /* Branchless back-to-back GX_WLD burst (safe: bb0, bb1 < nb and r0 < rows) */
+  u32x4 w00 = GX_WLD(wp0), w01 = GX_WLD(wp0 + 4u);
+  u32x4 w10 = GX_WLD(wp1), w11 = GX_WLD(wp1 + 4u);
+  f16 s0h = *sp0, s1h = *sp1;
+  for (u32 r = r0; r < rows; r += wstep) {
+    const u32 rn = r + wstep;
+    u32x4 nw00 = (u32x4)(0u), nw01 = (u32x4)(0u), nw10 = (u32x4)(0u), nw11 = (u32x4)(0u);
+    f16 ns0h = (f16)0.0f, ns1h = (f16)0.0f;
+    if (rn < rows) {
+      wp0 += rstr_w; wp1 += rstr_w; sp0 += rstr_s; sp1 += rstr_s;
+      nw00 = GX_WLD(wp0); nw01 = GX_WLD(wp0 + 4u); ns0h = *sp0;
+      nw10 = GX_WLD(wp1); nw11 = GX_WLD(wp1 + 4u); ns1h = *sp1;
+    }
+    const float sw0 = (float)s0h, sw1 = (float)s1h;
+    float acc[8];
+#pragma unroll
+    for (u32 t = 0u; t < 8u; t++) {
+      if (t >= T) break;
+      const u32x4 a0 = xt8_a0[t][bb0], a1 = xt8_a1[t][bb0];
+      const u32x4 b0 = xt8_a0[t][bb1], b1 = xt8_a1[t][bb1];
+      u32 d0 = ie_dot4_ss(0u, w00.x, a0.x);
+      d0 = ie_dot4_ss(d0, w00.y, a0.y);
+      d0 = ie_dot4_ss(d0, w00.z, a0.z);
+      d0 = ie_dot4_ss(d0, w00.w, a0.w);
+      d0 = ie_dot4_ss(d0, w01.x, a1.x);
+      d0 = ie_dot4_ss(d0, w01.y, a1.y);
+      d0 = ie_dot4_ss(d0, w01.z, a1.z);
+      d0 = ie_dot4_ss(d0, w01.w, a1.w);
+      float v = ok0 ? (0.0f + (sw0 * xt8_da[t][bb0]) * (float)(int)d0) : 0.0f;
+      u32 d1 = ie_dot4_ss(0u, w10.x, b0.x);
+      d1 = ie_dot4_ss(d1, w10.y, b0.y);
+      d1 = ie_dot4_ss(d1, w10.z, b0.z);
+      d1 = ie_dot4_ss(d1, w10.w, b0.w);
+      d1 = ie_dot4_ss(d1, w11.x, b1.x);
+      d1 = ie_dot4_ss(d1, w11.y, b1.y);
+      d1 = ie_dot4_ss(d1, w11.z, b1.z);
+      d1 = ie_dot4_ss(d1, w11.w, b1.w);
+      acc[t] = ok1 ? (v + (sw1 * xt8_da[t][bb1]) * (float)(int)d1) : v;
+      if (t & 1u) __builtin_amdgcn_sched_barrier(0);
+    }
+    const float bv = bias ? bias[r] : 0.0f;
+#pragma unroll
+    for (u32 t = 0u; t < 8u; t++) {
+      if (t >= T) break;
+      const float vt = wave_tree_f(acc[t]);
+      if (l == 0u) {
+        float v = bias ? vt + bv : vt;
+        if (res) v += res[(unsigned long)t * rs + r];
+        y[(unsigned long)t * ys + r] = v;
+      }
+    }
+    w00 = nw00; w01 = nw01; w10 = nw10; w11 = nw11; s0h = ns0h; s1h = ns1h;
+  }
+}
+
+/* Large-K path (nb > 64: wo nb=128, wdown nb=192, hc_adown/fdown nb=256). */
+KERNEL ie_gemv_q8q8_xt8_k(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+                          const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
+#pragma clang fp contract(off)
+  const u32 wv = tid() >> 5, l = lane(), wstep = ngroups_x() * 8u;
+  for (u32 rbase = wgid() * 8u; rbase < rows; rbase += wstep) {
+    const u32 r = (u32)__builtin_amdgcn_readfirstlane((int)(rbase + wv));
+    const int has_r = r < rows;
+    float acc[8];
+#pragma unroll
+    for (u32 t = 0u; t < 8u; t++) acc[t] = 0.0f;
+    const G u32 *row_w = qw + (unsigned long)(has_r ? r : 0u) * (unsigned long)nb * 8ul;
+    const G f16 *row_s = qs + (unsigned long)(has_r ? r : 0u) * (unsigned long)nb;
+    u32x4 w00 = (u32x4)(0u), w01 = (u32x4)(0u), w10 = (u32x4)(0u), w11 = (u32x4)(0u);
+    f16 s0h = (f16)0.0f, s1h = (f16)0.0f;
+    if (has_r) {
+      w00 = GX_WLD(row_w + l * 8u); w01 = GX_WLD(row_w + l * 8u + 4u); s0h = row_s[l];
+      w10 = GX_WLD(row_w + (l + 32u) * 8u); w11 = GX_WLD(row_w + (l + 32u) * 8u + 4u); s1h = row_s[l + 32u];
+    }
+    for (u32 b0 = 0u; b0 < nb; b0 += 64u) {
+      if (b0 > 0u) lbarrier();
+      if (wv < T) {
+        const G u8 *xt = xq + (unsigned long)wv * xs;
+        const G u32 *aw = (const G u32 *)xt;
+        const G float *da = (const G float *)(xt + 32u * nb);
+        const u32 i0 = b0 + l, i1 = b0 + 32u + l;
+        if (i0 < nb) {
+          xt8_a0[wv][l] = *(const G u32x4 *)(aw + i0 * 8u);
+          xt8_a1[wv][l] = *(const G u32x4 *)(aw + i0 * 8u + 4u);
+          xt8_da[wv][l] = da[i0];
+        }
+        if (i1 < nb) {
+          xt8_a0[wv][l + 32u] = *(const G u32x4 *)(aw + i1 * 8u);
+          xt8_a1[wv][l + 32u] = *(const G u32x4 *)(aw + i1 * 8u + 4u);
+          xt8_da[wv][l + 32u] = da[i1];
+        }
+      }
+      lbarrier();
+      if (has_r) {
+        const int ok0 = b0 + l < nb, ok1 = b0 + 32u + l < nb;
+        const u32 nb0 = b0 + 64u;
+        u32x4 nw00 = (u32x4)(0u), nw01 = (u32x4)(0u), nw10 = (u32x4)(0u), nw11 = (u32x4)(0u);
+        f16 ns0h = (f16)0.0f, ns1h = (f16)0.0f;
+        if (nb0 < nb) {
+          const u32 nb_0 = nb0 + l < nb ? nb0 + l : 0u;
+          const u32 nb_1 = nb0 + 32u + l < nb ? nb0 + 32u + l : 0u;
+          nw00 = GX_WLD(row_w + nb_0 * 8u); nw01 = GX_WLD(row_w + nb_0 * 8u + 4u); ns0h = row_s[nb_0];
+          nw10 = GX_WLD(row_w + nb_1 * 8u); nw11 = GX_WLD(row_w + nb_1 * 8u + 4u); ns1h = row_s[nb_1];
+        }
+        const float sw0 = (float)s0h, sw1 = (float)s1h;
+#pragma unroll
+        for (u32 t = 0u; t < 8u; t++) {
+          if (t >= T) break;
+          const u32x4 a0 = xt8_a0[t][l], a1 = xt8_a1[t][l];
+          const u32x4 b0v = xt8_a0[t][l + 32u], b1v = xt8_a1[t][l + 32u];
+          u32 d0 = ie_dot4_ss(0u, w00.x, a0.x);
+          d0 = ie_dot4_ss(d0, w00.y, a0.y);
+          d0 = ie_dot4_ss(d0, w00.z, a0.z);
+          d0 = ie_dot4_ss(d0, w00.w, a0.w);
+          d0 = ie_dot4_ss(d0, w01.x, a1.x);
+          d0 = ie_dot4_ss(d0, w01.y, a1.y);
+          d0 = ie_dot4_ss(d0, w01.z, a1.z);
+          d0 = ie_dot4_ss(d0, w01.w, a1.w);
+          float at = ok0 ? (acc[t] + (sw0 * xt8_da[t][l]) * (float)(int)d0) : acc[t];
+          u32 d1 = ie_dot4_ss(0u, w10.x, b0v.x);
+          d1 = ie_dot4_ss(d1, w10.y, b0v.y);
+          d1 = ie_dot4_ss(d1, w10.z, b0v.z);
+          d1 = ie_dot4_ss(d1, w10.w, b0v.w);
+          d1 = ie_dot4_ss(d1, w11.x, b1v.x);
+          d1 = ie_dot4_ss(d1, w11.y, b1v.y);
+          d1 = ie_dot4_ss(d1, w11.z, b1v.z);
+          d1 = ie_dot4_ss(d1, w11.w, b1v.w);
+          acc[t] = ok1 ? (at + (sw1 * xt8_da[t][l + 32u]) * (float)(int)d1) : at;
+          if (t & 1u) __builtin_amdgcn_sched_barrier(0);
+        }
+        w00 = nw00; w01 = nw01; w10 = nw10; w11 = nw11; s0h = ns0h; s1h = ns1h;
+      }
+    }
+    if (has_r) {
+      const float bv = bias ? bias[r] : 0.0f;
+#pragma unroll
+      for (u32 t = 0u; t < 8u; t++) {
+        if (t >= T) break;
+        const float vt = wave_tree_f(acc[t]);
+        if (l == 0u) {
+          float v = bias ? vt + bv : vt;
+          if (res) v += res[(unsigned long)t * rs + r];
+          y[(unsigned long)t * ys + r] = v;
+        }
+      }
+    }
+    if (rbase + wstep < rows) lbarrier();
+  }
+}
+
 KERNEL ie_gemv_q8q8_xt16(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
                          const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
   gemv_q8_xt_body(qw, qs, xq, y, rows, nb, bias, res, T, xs, ys, rs, 16u);
@@ -8713,6 +8901,228 @@ KERNEL ie_gexp_vt(const G u32 *qw, const G u16 *qs, const G u8 *X, G u8 *Y, u32 
   }
 }
 
+
+/* decode-mk: High-MLP 8-token 1-pass fused expert gate/up + SwiGLU + Q8 quant (ie_gexp_vt_gul / _t).
+ * Grid: (eff / 32, n_exp). Waves 0..3 = 32 gate rows, waves 4..7 = 32 up rows (ZERO 1.1 MB half-wave split!).
+ * Each wave issues 8 x GX_WLD (global_load_b128) + 1 aligned f16x4 scale load per 4-row burst
+ * (4 consecutive Q8T rows = 100% FULL 128-byte cache line per lane!). Handles ALL nj <= 8 tokens in ONE pass,
+ * then parallel nj-wave SwiGLU + Q8 quant epilogue. 0-ULP BITWISE IDENTICAL to ie_gexp_vt + ie_swiglu! */
+typedef _Float16 vt_f16x4 __attribute__((ext_vector_type(4)));
+static LDS u32x4 vtg_a0[8][64];   /* 8,192 B */
+static LDS u32x4 vtg_a1[8][64];   /* 8,192 B */
+static LDS float vtg_da[8][64];   /* 2,048 B */
+static LDS float vtg_gu[2][8][32]; /* 2,048 B -> 20,480 B total (3 WGs/WGP!) */
+
+static inline __attribute__((always_inline)) void gexp_vt_gul_body(
+    const G u32 *qw, const G u16 *qs, const G u8 *X, G u8 *Y, G u8 *MQ, u32 eff, u32 nb,
+    const G u32 *list, const G u32 *offs, u32 qwn, u32 qsn, u32 xs, u32 gstr, u32 qstr, u32 xdiv, const int nt) {
+#pragma clang fp contract(off)
+  const u32 e = tokid(), j = wgid(), wv = tid() >> 5, l = lane();
+  const u32 p0 = offs[e], p1 = offs[e + 1u];
+  if (p0 >= p1) return;
+  const u32 nblk = eff >> 5;
+  const u32 gu = wv >> 2, wloc = wv & 3u;
+  const u32 base_r = (gu ? eff : 0u) + 32u * j + wloc * 8u;
+  const G u32 *w = qw + (unsigned long)e * qwn;
+  const G f16 *q = (const G f16 *)(qs + (unsigned long)e * qsn);
+
+  for (u32 pb = p0; pb < p1; pb += 8u) {
+    const u32 nj = p1 - pb < 8u ? p1 - pb : 8u;
+    if (pb > p0) lbarrier();
+    if (wv < nj) {
+      const u32 pj = list[pb + wv];
+      const G u8 *xt = X + (unsigned long)(pj / xdiv) * xs;
+      const G u32 *aw = (const G u32 *)xt;
+      const G float *da = (const G float *)(xt + 32u * nb);
+      if (l < nb) {
+        vtg_a0[wv][l] = *(const G u32x4 *)(aw + l * 8u);
+        vtg_a1[wv][l] = *(const G u32x4 *)(aw + l * 8u + 4u);
+        vtg_da[wv][l] = da[l];
+      }
+      if (l + 32u < nb) {
+        vtg_a0[wv][l + 32u] = *(const G u32x4 *)(aw + (l + 32u) * 8u);
+        vtg_a1[wv][l + 32u] = *(const G u32x4 *)(aw + (l + 32u) * 8u + 4u);
+        vtg_da[wv][l + 32u] = da[l + 32u];
+      }
+    }
+    lbarrier();
+    /* 2 passes x 4 consecutive Q8T rows = 8 rows/wave (128 B contiguous cache line per lane!) */
+    for (u32 it = 0u; it < 2u; it++) {
+      const u32 r0 = base_r + it * 4u;
+      float acc[4][8];
+#pragma unroll
+      for (u32 k = 0u; k < 4u; k++)
+#pragma unroll
+        for (u32 m = 0u; m < 8u; m++) acc[k][m] = 0.0f;
+      for (u32 b = l; b < nb; b += 32u) {
+        const u32 bi0 = ie_q8t_blk(r0, b, nb);
+        const G u32 *wp = w + (unsigned long)bi0 * 8ul;
+        /* 8 x b128 back-to-back burst + 1 aligned f16x4 scale load */
+        const vt_f16x4 s4 = *(const G vt_f16x4 *)(q + bi0);
+        const u32x4 w00 = nt ? GX_WLD(wp)        : *(const G u32x4 *)(wp);
+        const u32x4 w01 = nt ? GX_WLD(wp + 4u)   : *(const G u32x4 *)(wp + 4u);
+        const u32x4 w10 = nt ? GX_WLD(wp + 8u)   : *(const G u32x4 *)(wp + 8u);
+        const u32x4 w11 = nt ? GX_WLD(wp + 12u)  : *(const G u32x4 *)(wp + 12u);
+        const u32x4 w20 = nt ? GX_WLD(wp + 16u)  : *(const G u32x4 *)(wp + 16u);
+        const u32x4 w21 = nt ? GX_WLD(wp + 20u)  : *(const G u32x4 *)(wp + 20u);
+        const u32x4 w30 = nt ? GX_WLD(wp + 24u)  : *(const G u32x4 *)(wp + 24u);
+        const u32x4 w31 = nt ? GX_WLD(wp + 28u)  : *(const G u32x4 *)(wp + 28u);
+        const float sw0 = (float)s4.x, sw1 = (float)s4.y, sw2 = (float)s4.z, sw3 = (float)s4.w;
+#pragma unroll
+        for (u32 m = 0u; m < 8u; m++) {
+          if (m >= nj) break;
+          const u32x4 a0 = vtg_a0[m][b], a1 = vtg_a1[m][b];
+          const float da = vtg_da[m][b];
+          u32 d0 = ie_dot4_ss(0u, w00.x, a0.x), d1 = ie_dot4_ss(0u, w10.x, a0.x);
+          u32 d2 = ie_dot4_ss(0u, w20.x, a0.x), d3 = ie_dot4_ss(0u, w30.x, a0.x);
+          d0 = ie_dot4_ss(d0, w00.y, a0.y); d1 = ie_dot4_ss(d1, w10.y, a0.y);
+          d2 = ie_dot4_ss(d2, w20.y, a0.y); d3 = ie_dot4_ss(d3, w30.y, a0.y);
+          d0 = ie_dot4_ss(d0, w00.z, a0.z); d1 = ie_dot4_ss(d1, w10.z, a0.z);
+          d2 = ie_dot4_ss(d2, w20.z, a0.z); d3 = ie_dot4_ss(d3, w30.z, a0.z);
+          d0 = ie_dot4_ss(d0, w00.w, a0.w); d1 = ie_dot4_ss(d1, w10.w, a0.w);
+          d2 = ie_dot4_ss(d2, w20.w, a0.w); d3 = ie_dot4_ss(d3, w30.w, a0.w);
+          d0 = ie_dot4_ss(d0, w01.x, a1.x); d1 = ie_dot4_ss(d1, w11.x, a1.x);
+          d2 = ie_dot4_ss(d2, w21.x, a1.x); d3 = ie_dot4_ss(d3, w31.x, a1.x);
+          d0 = ie_dot4_ss(d0, w01.y, a1.y); d1 = ie_dot4_ss(d1, w11.y, a1.y);
+          d2 = ie_dot4_ss(d2, w21.y, a1.y); d3 = ie_dot4_ss(d3, w31.y, a1.y);
+          d0 = ie_dot4_ss(d0, w01.z, a1.z); d1 = ie_dot4_ss(d1, w11.z, a1.z);
+          d2 = ie_dot4_ss(d2, w21.z, a1.z); d3 = ie_dot4_ss(d3, w31.z, a1.z);
+          d0 = ie_dot4_ss(d0, w01.w, a1.w); d1 = ie_dot4_ss(d1, w11.w, a1.w);
+          d2 = ie_dot4_ss(d2, w21.w, a1.w); d3 = ie_dot4_ss(d3, w31.w, a1.w);
+          acc[0][m] = acc[0][m] + (sw0 * da) * (float)(int)d0;
+          acc[1][m] = acc[1][m] + (sw1 * da) * (float)(int)d1;
+          acc[2][m] = acc[2][m] + (sw2 * da) * (float)(int)d2;
+          acc[3][m] = acc[3][m] + (sw3 * da) * (float)(int)d3;
+          if (m & 1u) __builtin_amdgcn_sched_barrier(0);
+        }
+      }
+      const u32 c0 = wloc * 8u + it * 4u;
+#pragma unroll
+      for (u32 m = 0u; m < 8u; m++) {
+        if (m >= nj) break;
+        const float s0 = wave_tree_f(acc[0][m]);
+        const float s1 = wave_tree_f(acc[1][m]);
+        const float s2 = wave_tree_f(acc[2][m]);
+        const float s3 = wave_tree_f(acc[3][m]);
+        if (l == 0u) {
+          vtg_gu[gu][m][c0 + 0u] = s0;
+          vtg_gu[gu][m][c0 + 1u] = s1;
+          vtg_gu[gu][m][c0 + 2u] = s2;
+          vtg_gu[gu][m][c0 + 3u] = s3;
+        }
+      }
+    }
+    lbarrier();
+    /* Parallel nj-wave SwiGLU + Q8 quant (1 wave per token, 0 bank conflicts!) */
+    if (wv < nj) {
+      const float v = moe_swiglu_v(vtg_gu[0][wv][l], vtg_gu[1][wv][l]);
+      const u32 pj = list[pb + wv];
+      if (Y) ((G float *)(Y + (unsigned long)pj * gstr))[32u * j + l] = v;
+      quant_wave(v, j, MQ + (unsigned long)pj * qstr, nblk);
+    }
+  }
+}
+
+KERNEL ie_gexp_vt_gul(const G u32 *qw, const G u16 *qs, const G u8 *X, G u8 *Y, G u8 *MQ, u32 eff, u32 nb,
+                      const G u32 *list, const G u32 *offs, u32 qwn, u32 qsn, u32 xs, u32 gstr, u32 qstr, u32 xdiv) {
+  gexp_vt_gul_body(qw, qs, X, Y, MQ, eff, nb, list, offs, qwn, qsn, xs, gstr, qstr, xdiv, 1);
+}
+KERNEL ie_gexp_vt_gul_t(const G u32 *qw, const G u16 *qs, const G u8 *X, G u8 *Y, G u8 *MQ, u32 eff, u32 nb,
+                        const G u32 *list, const G u32 *offs, u32 qwn, u32 qsn, u32 xs, u32 gstr, u32 qstr, u32 xdiv) {
+  gexp_vt_gul_body(qw, qs, X, Y, MQ, eff, nb, list, offs, qwn, qsn, xs, gstr, qstr, xdiv, 0);
+}
+
+/* decode-mk: High-MLP 8-token 1-pass expert down GEMV for nb <= 16 (ie_gexp_vt_dn / _t).
+ * Grid: ((rows + 63) / 64, n_exp). 2 half-waves x 4 consecutive Q8T rows = 8 rows/wave = 64 rows/WG.
+ * ONE 8 x GX_WLD burst + 1 aligned f16x4 scale load (128 B full cache line per lane!), ALL nj <= 8 tokens
+ * in ONE weight pass, 4,608 B LDS, DPP register-only half_tree_f. 0-ULP BITWISE IDENTICAL to ie_gexp_vt! */
+static LDS u32x4 vtd_a0[8][16]; /* 2,048 B */
+static LDS u32x4 vtd_a1[8][16]; /* 2,048 B */
+static LDS float vtd_da[8][16]; /*   512 B -> 4,608 B total */
+
+static inline __attribute__((always_inline)) void gexp_vt_dn_body(
+    const G u32 *qw, const G u16 *qs, const G u8 *X, G u8 *Y, u32 rows, u32 nb,
+    const G u32 *list, const G u32 *offs, u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, const int nt) {
+#pragma clang fp contract(off)
+  const u32 e = tokid(), wv = tid() >> 5, l = lane(), rb = wgid() * 64u;
+  const u32 p0 = offs[e], p1 = offs[e + 1u];
+  if (p0 >= p1 || rb >= rows) return;
+  const u32 b = l & 15u, hw = l >> 4;
+  const u32 r0 = rb + wv * 8u + hw * 4u;
+  const G u32 *w = qw + (unsigned long)e * qwn;
+  const G f16 *q = (const G f16 *)(qs + (unsigned long)e * qsn);
+
+  for (u32 pb = p0; pb < p1; pb += 8u) {
+    const u32 nj = p1 - pb < 8u ? p1 - pb : 8u;
+    if (pb > p0) lbarrier();
+    if (wv < nj && l < nb) {
+      const u32 pj = list[pb + wv];
+      const G u8 *xt = X + (unsigned long)(pj / xdiv) * xs;
+      const G u32 *aw = (const G u32 *)xt;
+      const G float *da = (const G float *)(xt + 32u * nb);
+      vtd_a0[wv][l] = *(const G u32x4 *)(aw + l * 8u);
+      vtd_a1[wv][l] = *(const G u32x4 *)(aw + l * 8u + 4u);
+      vtd_da[wv][l] = da[l];
+    }
+    lbarrier();
+    if (r0 < rows) {
+      const int okb = b < nb;
+      const u32 bb = okb ? b : 0u;
+      const u32 bi0 = ie_q8t_blk(r0, bb, nb);
+      const G u32 *wp = w + (unsigned long)bi0 * 8ul;
+      const vt_f16x4 s4 = *(const G vt_f16x4 *)(q + bi0);
+      const u32x4 w00 = nt ? GX_WLD(wp)        : *(const G u32x4 *)(wp);
+      const u32x4 w01 = nt ? GX_WLD(wp + 4u)   : *(const G u32x4 *)(wp + 4u);
+      const u32x4 w10 = nt ? GX_WLD(wp + 8u)   : *(const G u32x4 *)(wp + 8u);
+      const u32x4 w11 = nt ? GX_WLD(wp + 12u)  : *(const G u32x4 *)(wp + 12u);
+      const u32x4 w20 = nt ? GX_WLD(wp + 16u)  : *(const G u32x4 *)(wp + 16u);
+      const u32x4 w21 = nt ? GX_WLD(wp + 20u)  : *(const G u32x4 *)(wp + 20u);
+      const u32x4 w30 = nt ? GX_WLD(wp + 24u)  : *(const G u32x4 *)(wp + 24u);
+      const u32x4 w31 = nt ? GX_WLD(wp + 28u)  : *(const G u32x4 *)(wp + 28u);
+      const float sw0 = (float)s4.x, sw1 = (float)s4.y, sw2 = (float)s4.z, sw3 = (float)s4.w;
+#pragma unroll
+      for (u32 m = 0u; m < 8u; m++) {
+        if (m >= nj) break;
+        const u32x4 a0 = vtd_a0[m][bb], a1 = vtd_a1[m][bb];
+        const float da = vtd_da[m][bb];
+        u32 d0 = ie_dot4_ss(0u, w00.x, a0.x), d1 = ie_dot4_ss(0u, w10.x, a0.x);
+        u32 d2 = ie_dot4_ss(0u, w20.x, a0.x), d3 = ie_dot4_ss(0u, w30.x, a0.x);
+        d0 = ie_dot4_ss(d0, w00.y, a0.y); d1 = ie_dot4_ss(d1, w10.y, a0.y);
+        d2 = ie_dot4_ss(d2, w20.y, a0.y); d3 = ie_dot4_ss(d3, w30.y, a0.y);
+        d0 = ie_dot4_ss(d0, w00.z, a0.z); d1 = ie_dot4_ss(d1, w10.z, a0.z);
+        d2 = ie_dot4_ss(d2, w20.z, a0.z); d3 = ie_dot4_ss(d3, w30.z, a0.z);
+        d0 = ie_dot4_ss(d0, w00.w, a0.w); d1 = ie_dot4_ss(d1, w10.w, a0.w);
+        d2 = ie_dot4_ss(d2, w20.w, a0.w); d3 = ie_dot4_ss(d3, w30.w, a0.w);
+        d0 = ie_dot4_ss(d0, w01.x, a1.x); d1 = ie_dot4_ss(d1, w11.x, a1.x);
+        d2 = ie_dot4_ss(d2, w21.x, a1.x); d3 = ie_dot4_ss(d3, w31.x, a1.x);
+        d0 = ie_dot4_ss(d0, w01.y, a1.y); d1 = ie_dot4_ss(d1, w11.y, a1.y);
+        d2 = ie_dot4_ss(d2, w21.y, a1.y); d3 = ie_dot4_ss(d3, w31.y, a1.y);
+        d0 = ie_dot4_ss(d0, w01.z, a1.z); d1 = ie_dot4_ss(d1, w11.z, a1.z);
+        d2 = ie_dot4_ss(d2, w21.z, a1.z); d3 = ie_dot4_ss(d3, w31.z, a1.z);
+        d0 = ie_dot4_ss(d0, w01.w, a1.w); d1 = ie_dot4_ss(d1, w11.w, a1.w);
+        d2 = ie_dot4_ss(d2, w21.w, a1.w); d3 = ie_dot4_ss(d3, w31.w, a1.w);
+        const float s0 = half_tree_f(okb ? (sw0 * da) * (float)(int)d0 : 0.0f);
+        const float s1 = half_tree_f(okb ? (sw1 * da) * (float)(int)d1 : 0.0f);
+        const float s2 = half_tree_f(okb ? (sw2 * da) * (float)(int)d2 : 0.0f);
+        const float s3 = half_tree_f(okb ? (sw3 * da) * (float)(int)d3 : 0.0f);
+        if (b == 0u) {
+          G float *yo = (G float *)(Y + (unsigned long)list[pb + m] * ys) + r0;
+          *(G f32x4 *)yo = (f32x4){s0, s1, s2, s3};
+        }
+      }
+    }
+  }
+}
+
+KERNEL ie_gexp_vt_dn(const G u32 *qw, const G u16 *qs, const G u8 *X, G u8 *Y, u32 rows, u32 nb,
+                     const G u32 *list, const G u32 *offs, u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv) {
+  gexp_vt_dn_body(qw, qs, X, Y, rows, nb, list, offs, qwn, qsn, xs, ys, xdiv, 1);
+}
+KERNEL ie_gexp_vt_dn_t(const G u32 *qw, const G u16 *qs, const G u8 *X, G u8 *Y, u32 rows, u32 nb,
+                       const G u32 *list, const G u32 *offs, u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv) {
+  gexp_vt_dn_body(qw, qs, X, Y, rows, nb, list, offs, qwn, qsn, xs, ys, xdiv, 0);
+}
+
 #include "ie_gemm_x8.inc" /* gfx11: MAT_Q8 prompt-chunk GEMM by groups with native WMMA */
 /* ie_gemm_q8w64: ie_gemm_q8w with passes of 64 tokens, for chunks of up to 64 tokens: one pass reads the weights once
  * (33 tokens: 29% faster; at 4096 tokens 6.5% slower than 32-token passes) */
@@ -8928,6 +9338,115 @@ KERNEL ie_q4_router_route(const G float *w, const G float *x, G float *y, u32 ro
   if (!moe_arrive(cnt, gstep)) return;
   if (t0 < 32u) moe_route8(y, rows, K, rbias, scale, route);
 }
+
+/* decode-mk: Fused T=2..8 router f32 GEMV + moe_route8 + ie_moe_sort (ie_q4_router_route_xt8).
+ * Reads 256x2048 router weights ONCE across all T <= 8 tokens (8x DRAM cut: 671 -> 84 MB), runs
+ * moe_route8 across T waves in parallel in the last WG, and builds bitwise-exact ms_offs & ms_list.
+ * Eliminates ie_gemv_f32_t + ie_moe_route + ie_moe_sort (3 launches -> 1 launch!). */
+typedef float rt8_f4 __attribute__((ext_vector_type(4)));
+static LDS rt8_f4 rt8_x[8][64]; /* 8,192 B: [t][c4], 256 floats/chunk x 8 tokens */
+static LDS u32 rt8_ids[64];
+static LDS u32 rt8_cnt[256];
+static LDS u32 rt8_off[256];
+static LDS u32 rt8_wsum[8];
+
+KERNEL ie_q4_router_route_xt8(const G float *w, const G u8 *x, G u8 *y, u32 rows, u32 cols,
+                              const G float *bias, const G u8 *res, u32 xs, u32 ys, u32 rs,
+                              u32 T, u32 K, const G float *rbias, float scale, G u8 *route, u32 ost,
+                              G u32 *ms_offs, G u32 *ms_list, G u32 *cnt) {
+  const u32 t0 = tid(), wv = t0 >> 5, l = lane(), gstep = ngroups_x();
+  const u32 wstep = gstep * 8u, cols4 = cols >> 2;
+  for (u32 rbase = wgid() * 8u; rbase < rows; rbase += wstep) {
+    const u32 r = rbase + wv;
+    const int has_r = r < rows;
+    const G rt8_f4 *row = has_r ? (const G rt8_f4 *)(w + (unsigned long)r * cols) : (const G rt8_f4 *)w;
+    rt8_f4 acc[8];
+#pragma unroll
+    for (u32 t = 0u; t < 8u; t++) acc[t] = (rt8_f4)(0.0f);
+    for (u32 c4 = 0u; c4 < cols4; c4 += 64u) {
+      if (c4 > 0u) lbarrier();
+      if (wv < T) {
+        const G rt8_f4 *xt4 = (const G rt8_f4 *)(x + (unsigned long)wv * xs) + c4;
+        rt8_x[wv][l] = xt4[l];
+        rt8_x[wv][l + 32u] = xt4[l + 32u];
+      }
+      lbarrier();
+      if (has_r) {
+        const rt8_f4 w0 = __builtin_nontemporal_load(&row[c4 + l]);
+        const rt8_f4 w1 = __builtin_nontemporal_load(&row[c4 + l + 32u]);
+#pragma unroll
+        for (u32 t = 0u; t < 8u; t++) {
+          if (t >= T) break;
+          acc[t] += w0 * rt8_x[t][l] + w1 * rt8_x[t][l + 32u];
+        }
+      }
+    }
+    if (has_r) {
+#pragma unroll
+      for (u32 t = 0u; t < 8u; t++) {
+        if (t >= T) break;
+        const float a = wave_tree_f((acc[t][0] + acc[t][1]) + (acc[t][2] + acc[t][3]));
+        if (l == 0u) {
+          const G float *rr = res ? (const G float *)(res + (unsigned long)t * rs) : 0;
+          ((G float *)(y + (unsigned long)t * ys))[r] = epilogue(a, r, bias, rr);
+        }
+      }
+    }
+    if (rbase + wstep < rows) lbarrier();
+  }
+  if (!moe_arrive(cnt, gstep)) return;
+  if (wv < T) {
+    moe_route8((const G float *)(y + (unsigned long)wv * ys), rows, K, rbias, scale,
+               (G u32 *)(route + (unsigned long)wv * ost));
+  }
+  lbarrier();
+  const u32 N = T * K;
+  if (t0 < N) {
+    const u32 tok = t0 / K, slot = t0 - tok * K;
+    rt8_ids[t0] = ((const G u32 *)(route + (unsigned long)tok * ost))[slot];
+  }
+  lbarrier();
+  u32 c = 0u;
+  if (t0 < rows) {
+    for (u32 p = 0u; p < N; p++) c += (rt8_ids[p] == t0);
+  }
+  rt8_cnt[t0] = c;
+  lbarrier();
+  if (l == 0u) {
+    u32 s = 0u;
+    for (u32 i = 0u; i < 32u; i++) s += rt8_cnt[wv * 32u + i];
+    rt8_wsum[wv] = s;
+  }
+  lbarrier();
+  if (t0 == 0u) {
+    u32 run = 0u;
+    for (u32 w_i = 0u; w_i < 8u; w_i++) {
+      const u32 v = rt8_wsum[w_i];
+      rt8_wsum[w_i] = run;
+      run += v;
+    }
+  }
+  lbarrier();
+  if (l == 0u) {
+    u32 run = rt8_wsum[wv];
+    for (u32 i = 0u; i < 32u; i++) {
+      rt8_off[wv * 32u + i] = run;
+      run += rt8_cnt[wv * 32u + i];
+    }
+  }
+  lbarrier();
+  if (t0 < rows) {
+    u32 pos = rt8_off[t0];
+    ms_offs[t0] = pos;
+    if (c > 0u) {
+      for (u32 p = 0u; p < N; p++) {
+        if (rt8_ids[p] == t0) ms_list[pos++] = p;
+      }
+    }
+  }
+  if (t0 == 0u) ms_offs[rows] = N;
+}
+
 KERNEL ie_moe_route(const G float *lg, u32 n, u32 K, const G float *bias, float scale, G u32 *out, u32 ls, u32 ost) {
   if (tid() >= 32u) return;
   lg = TOKC(lg, ls), out = TOK(out, ost); /* token tokid() (grid y) */
