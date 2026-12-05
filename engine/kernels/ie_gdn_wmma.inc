@@ -100,6 +100,43 @@ static inline gw_f8 gw_wmma_pair(gw_bf8 ah, gw_bf8 al, gw_bf8 bh, gw_bf8 bl, gw_
   return acc;
 }
 
+#if defined(__GFX11__)
+/* gfx11 native WMMA operands and the BF16-pair product (ie_gdn_wy_wmma, ie_gdn_seq_wmma_gnorm) */
+typedef short gw_s16 __attribute__((ext_vector_type(16)));
+typedef unsigned int gw_u8v __attribute__((ext_vector_type(8)));
+
+static inline __attribute__((always_inline)) gw_s16 gw11_a(const LDSP __bf16 *p) { return *(const LDSP gw_s16 *)p; }
+
+/* B operand from a C/D-layout tile x (rows 2e + h of this lane's column): its BF16 hi and lo parts with K = rows
+ * 0..15. Each lane packs its own rows (4i + h, 4i + 2 + h) in dword i, takes the partner half-wave's dword over
+ * permlanex16, and v_perm interleaves the two (s0, s1: the byte selects of this half-wave). */
+static inline __attribute__((always_inline)) void gw11_b(gw_f8 x, u32 s0, u32 s1, gw_s16 *bh, gw_s16 *bl) {
+  gw_u8v oh, ol;
+#pragma unroll
+  for (u32 i = 0; i < 4u; i++) {
+    const float a = x[2u * i], b = x[2u * i + 1u];
+    const u32 ah = gw_rne_bf16_hi32(a), bhi = gw_rne_bf16_hi32(b);
+    const u32 al = gw_rne_bf16_hi32(a - __builtin_bit_cast(float, ah));
+    const u32 blo = gw_rne_bf16_hi32(b - __builtin_bit_cast(float, bhi));
+    const u32 ph = (ah >> 16) | bhi, pl = (al >> 16) | blo;
+    const u32 qh = iwc_xhalf(ph), ql = iwc_xhalf(pl);
+    oh[2u * i] = __builtin_amdgcn_perm(qh, ph, s0), oh[2u * i + 1u] = __builtin_amdgcn_perm(qh, ph, s1);
+    ol[2u * i] = __builtin_amdgcn_perm(ql, pl, s0), ol[2u * i + 1u] = __builtin_amdgcn_perm(ql, pl, s1);
+  }
+  *bh = __builtin_bit_cast(gw_s16, oh);
+  *bl = __builtin_bit_cast(gw_s16, ol);
+}
+
+static inline __attribute__((always_inline)) gw_f8 gw11_pair(gw_s16 ah, gw_s16 al, gw_s16 bh, gw_s16 bl, gw_f8 acc) {
+  acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ah, bh, acc);
+  acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ah, bl, acc);
+  acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(al, bh, acc);
+  __asm__ volatile("" : "+v"(acc)); /* the WMMAs are pure: LLVM would sink them to their uses, keeping their operands
+                                      * (all eight k-tiles' A and B) live */
+  return acc;
+}
+#endif
+
 /* 1. Fused GDN prep + conv-ring store:
  *    Grid: 1D of (2 * nk + nv) workgroups (80 WGs on Saluki).
  *    Workgroup wg owns channels [wg*128 .. wg*128 + 127] exclusively across all
@@ -245,21 +282,31 @@ KERNEL ie_gdn_wy_wmma(const G float *qk, const G float *vv, const G float *bg, G
     const LDSP __bf16 (*al_p)[136] = is_qk ? (const LDSP __bf16 (*)[136])gw_wy_u.q.ql : (const LDSP __bf16 (*)[136])gw_wy_kl;
 #pragma unroll
     for (u32 kd = 0; kd < 8u; kd++) {
+#if defined(__GFX11__) /* native operands (lane: row l % 16, all 16 K); acc in the gfx11 C layout (rows 2 v + hl) */
+      acc = gw11_pair(gw11_a(&ah_p[16u * tr + rl][16u * kd]), gw11_a(&al_p[16u * tr + rl][16u * kd]),
+                      gw11_a(&gw_wy_kh[16u * tc + rl][16u * kd]), gw11_a(&gw_wy_kl[16u * tc + rl][16u * kd]), acc);
+#else
       const gw_bf8 ah = *(const LDSP gw_bf8 *)&ah_p[16u * tr + rl][16u * kd + 8u * hl];
       const gw_bf8 al = *(const LDSP gw_bf8 *)&al_p[16u * tr + rl][16u * kd + 8u * hl];
       const gw_bf8 bh = *(const LDSP gw_bf8 *)&gw_wy_kh[16u * tc + rl][16u * kd + 8u * hl];
       const gw_bf8 bl = *(const LDSP gw_bf8 *)&gw_wy_kl[16u * tc + rl][16u * kd + 8u * hl];
       acc = gw_wmma_pair(ah, al, bh, bl, acc);
+#endif
     }
   }
   lbarrier(); /* gw_wy_u.q reads complete before gw_wy_u.L writes */
 
   G float *Mb_h = Mb + ((unsigned long)b * nv + h) * GC * GC;
+#if defined(__GFX11__)
+#define GW_ROW(v) (2u * (v) + hl) /* row of acc element v within its tile */
+#else
+#define GW_ROW(v) (8u * hl + (v))
+#endif
   if (w < 3u) {
     const u32 c = 16u * tc + rl;
 #pragma unroll
     for (u32 v = 0; v < 8u; v++) {
-      const u32 r = 16u * tr + 8u * hl + v;
+      const u32 r = 16u * tr + GW_ROW(v);
       const float dec = (r < n && c < r) ? __builtin_expf(gw_wy_G[r] - gw_wy_G[c]) : 0.0f;
       gw_wy_u.L[r][c] = (r < n && c < r) ? gw_wy_b[r] * dec * acc[v] : 0.0f;
     }
@@ -267,7 +314,7 @@ KERNEL ie_gdn_wy_wmma(const G float *qk, const G float *vv, const G float *bg, G
     const u32 c = 16u * tc + rl;
 #pragma unroll
     for (u32 v = 0; v < 8u; v++) {
-      const u32 r = 16u * tr + 8u * hl + v;
+      const u32 r = 16u * tr + GW_ROW(v);
       const float dec = (r < n && c <= r) ? __builtin_expf(gw_wy_G[r] - gw_wy_G[c]) : 0.0f;
       Mb_h[r * GC + c] = dec * acc[v];
     }
@@ -279,6 +326,7 @@ KERNEL ie_gdn_wy_wmma(const G float *qk, const G float *vv, const G float *bg, G
       Mb_h[r * GC + c] = 0.0f;
     }
   }
+#undef GW_ROW
   lbarrier();
 
   /* Forward substitution (I + L)^-1 [beta*V | beta*gamma*K], 1 column per thread in FP32 */
@@ -335,40 +383,6 @@ static LDS float gw_sq_G[GC];
  * operands and K order of the gfx12 kernel, so the results are bitwise the same. Tile 1 (rows 16..31 of the chunk)
  * is computed even when n <= 16: its W, Q, K^T rows are staged as zeros and its outputs are not stored, and
  * without the branches LLVM cannot gather the eight tile-1 blocks after the loop (all eight B operands live). */
-typedef short gw_s16 __attribute__((ext_vector_type(16)));
-typedef unsigned int gw_u8v __attribute__((ext_vector_type(8)));
-
-static inline __attribute__((always_inline)) gw_s16 gw11_a(const LDSP __bf16 *p) { return *(const LDSP gw_s16 *)p; }
-
-/* B operand from a C/D-layout tile x (rows 2e + h of this lane's column): its BF16 hi and lo parts with K = rows
- * 0..15. Each lane packs its own rows (4i + h, 4i + 2 + h) in dword i, takes the partner half-wave's dword over
- * permlanex16, and v_perm interleaves the two (s0, s1: the byte selects of this half-wave). */
-static inline __attribute__((always_inline)) void gw11_b(gw_f8 x, u32 s0, u32 s1, gw_s16 *bh, gw_s16 *bl) {
-  gw_u8v oh, ol;
-#pragma unroll
-  for (u32 i = 0; i < 4u; i++) {
-    const float a = x[2u * i], b = x[2u * i + 1u];
-    const u32 ah = gw_rne_bf16_hi32(a), bhi = gw_rne_bf16_hi32(b);
-    const u32 al = gw_rne_bf16_hi32(a - __builtin_bit_cast(float, ah));
-    const u32 blo = gw_rne_bf16_hi32(b - __builtin_bit_cast(float, bhi));
-    const u32 ph = (ah >> 16) | bhi, pl = (al >> 16) | blo;
-    const u32 qh = iwc_xhalf(ph), ql = iwc_xhalf(pl);
-    oh[2u * i] = __builtin_amdgcn_perm(qh, ph, s0), oh[2u * i + 1u] = __builtin_amdgcn_perm(qh, ph, s1);
-    ol[2u * i] = __builtin_amdgcn_perm(ql, pl, s0), ol[2u * i + 1u] = __builtin_amdgcn_perm(ql, pl, s1);
-  }
-  *bh = __builtin_bit_cast(gw_s16, oh);
-  *bl = __builtin_bit_cast(gw_s16, ol);
-}
-
-static inline __attribute__((always_inline)) gw_f8 gw11_pair(gw_s16 ah, gw_s16 al, gw_s16 bh, gw_s16 bl, gw_f8 acc) {
-  acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ah, bh, acc);
-  acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ah, bl, acc);
-  acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(al, bh, acc);
-  __asm__ volatile("" : "+v"(acc)); /* the WMMAs are pure: LLVM would sink them to their uses, keeping their operands
-                                      * (all eight k-tiles' A and B) live */
-  return acc;
-}
-
 KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float *W, const G float *Mb,
                              const G float *Gc, const G float *in, const G float *nw, G float *out, G u8 *oq,
                              u32 cd, float eps, u32 is, u32 os, u32 qs,
