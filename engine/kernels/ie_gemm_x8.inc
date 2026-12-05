@@ -61,6 +61,10 @@ static inline __attribute__((always_inline)) void x8_gemm(const G u8 *qw, const 
     wrow[i] = qw + bi * 32u;
     srow[i] = qs + bi;
   }
+  /* the C operand of each block's first WMMA: an opaque zero kept in registers, so the WMMA takes the three-address
+   * form instead of eight moves zeroing its accumulator per block and tile */
+  v8i x8z = (v8i)(0);
+  __asm__ volatile("" : "+v"(x8z));
   for (u32 pb = p0; pb < p1; pb += X8_TP * ps) { /* every ps-th pass from p0 */
     const u32 npp = p1 - pb < X8_TP ? p1 - pb : X8_TP;
     /* this thread's pieces of every stage: X8_NQ quant pieces and one scale, their source rows fixed for the pass */
@@ -148,7 +152,7 @@ static inline __attribute__((always_inline)) void x8_gemm(const G u8 *qw, const 
 #if X8_DIAG == 1 /* experiment (wrong output): the loads without the math */
             acc[i][j][0] += (float)(w0[sc][i].x ^ w1[sc][i].y ^ a0.x ^ a1.y) * (wd[sc][i] * dx[0]);
 #else
-            v8i cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, w0[sc][i], (v8i)(0), false);
+            v8i cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, w0[sc][i], x8z, false);
             cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, w1[sc][i], cc, false);
 #pragma unroll
             for (u32 v = 0; v < 8u; v++) acc[i][j][v] += (wd[sc][i] * dx[v]) * (float)cc[v];
