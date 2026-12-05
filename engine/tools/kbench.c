@@ -1,7 +1,7 @@
 /* kbench.c -- replay one captured kernel launch (IE_KCAP, src/hip.c) from one or two code objects: check the outputs
  * and time the kernel alone, with the real arguments and the real input bytes of the engine run it came from.
  *   kbench CAPTURE REF.hsaco [CAND.hsaco] [-n LAUNCHES] [-r ROUNDS] [-k CAND_KERNEL_NAME] [--cold COPIES] [--tol R]
- *          [--force]
+ *          [--force] [--grid X[,Y[,Z]]] (--grid: the candidate on its own grid, same block, LDS and arguments)
  * 1. REF is launched once on the captured inputs and every allocation is hashed: "replay matches engine" says the
  *    replay reproduced the bytes the engine produced (it checks the capture, not the kernel). If it does not, kbench
  *    stops there with exit code 3. REF runs twice first: if the two runs differ (atomics deciding an order), the
@@ -143,8 +143,12 @@ static void restore(void) {
     }
   CK(H.DeviceSynchronize());
 }
+static hipFunction_t cand_fn;  /* --grid: the candidate's own grid (same block, LDS and arguments) */
+static unsigned cand_grid[3]; /* 0: the captured grid */
 static void launch(hipFunction_t fn, unsigned c) {
-  CK(H.ModuleLaunchKernel(fn, geo[0], geo[1], geo[2], geo[3], geo[4], geo[5], geo[6], NULL, slots[c], NULL));
+  const int own = fn == cand_fn && cand_grid[0];
+  CK(H.ModuleLaunchKernel(fn, own ? cand_grid[0] : geo[0], own ? cand_grid[1] : geo[1], own ? cand_grid[2] : geo[2], geo[3],
+                          geo[4], geo[5], geo[6], NULL, slots[c], NULL));
 }
 static hipFunction_t load_fn(const char *path, const char *name) {
   FILE *f = fopen(path, "rb");
@@ -289,6 +293,10 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[i], "-n") && i + 1 < argc) n = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--tol") && i + 1 < argc) tol = atof(argv[++i]);
     else if (!strcmp(argv[i], "--force")) force = 1;
+    else if (!strcmp(argv[i], "--grid") && i + 1 < argc) {
+      cand_grid[1] = cand_grid[2] = 1;
+      if (sscanf(argv[++i], "%u,%u,%u", &cand_grid[0], &cand_grid[1], &cand_grid[2]) < 1 || !cand_grid[0]) die("--grid X[,Y[,Z]]");
+    }
     else if (!strcmp(argv[i], "-r") && i + 1 < argc) rounds = atoi(argv[++i]);
     else if (!strcmp(argv[i], "-k") && i + 1 < argc) cname = argv[++i];
     else if (!strcmp(argv[i], "--cold") && i + 1 < argc) cold = atoi(argv[++i]);
@@ -299,7 +307,7 @@ int main(int argc, char **argv) {
   }
   if (!cap || !refp || n < 1 || n > 10000 || rounds < 1 || rounds > 100 || cold < 1 || cold > MAX_COPY) {
     fprintf(stderr, "usage: kbench CAPTURE REF.hsaco [CAND.hsaco] [-n 1..10000] [-r 1..100] [-k CAND_KERNEL] "
-                    "[--cold 1..%d] [--tol R] [--force]\n", MAX_COPY);
+                    "[--cold 1..%d] [--tol R] [--force] [--grid X[,Y[,Z]]]\n", MAX_COPY);
     return 2;
   }
   ncopy = (unsigned)cold;
@@ -354,8 +362,15 @@ int main(int argc, char **argv) {
   printf("kernel %s: grid %u x %u x %u, block %u, LDS %u, %u arguments, %u allocations (%.1f MB", kname, geo[0],
          geo[1], geo[2], geo[3], geo[6], nargs, nreg, mb);
   printf(ncopy > 1 ? ", %u copies)\n" : ")\n", ncopy);
+  printf("args:"); /* values as passed; buffers as @allocation+offset (0: none) */
+  for (unsigned i = 0; i < nargs; i++)
+    if (areg[i] != ~0u) printf(" @%u+%llu", areg[i], (unsigned long long)aoff[i]);
+    else printf(" %llu", (unsigned long long)(asz[i] == 4 ? (uint32_t)aval[i] : aval[i]));
+  printf("\n");
 
   hipFunction_t fr = load_fn(refp, kname), fc = candp ? load_fn(candp, cname) : NULL;
+  cand_fn = fc;
+  if (fc && cand_grid[0]) printf("candidate grid %u x %u x %u\n", cand_grid[0], cand_grid[1], cand_grid[2]);
   uint8_t **out_ref = run_out(fr, 1);
   uint8_t **out_ref2 = run_out(fr, 1); /* bytes that differ between two runs of the same code cannot judge a candidate */
   if (compare(out_ref, out_ref2, "REF run 1 vs run 2")) {
