@@ -1,6 +1,7 @@
 /* kbench.c -- replay one captured kernel launch (IE_KCAP, src/hip.c) from one or two code objects: check the outputs
  * and time the kernel alone, with the real arguments and the real input bytes of the engine run it came from.
- *   kbench CAPTURE REF.hsaco [CAND.hsaco] [-n LAUNCHES] [-r ROUNDS] [-k CAND_KERNEL_NAME] [--cold COPIES]
+ *   kbench CAPTURE REF.hsaco [CAND.hsaco] [-n LAUNCHES] [-r ROUNDS] [-k CAND_KERNEL_NAME] [--cold COPIES] [--tol R]
+ *          [--force]
  * 1. REF is launched once on the captured inputs and every allocation is hashed: "replay matches engine" says the
  *    replay reproduced the bytes the engine produced (it checks the capture, not the kernel). If it does not, kbench
  *    stops there with exit code 3. REF runs twice first: if the two runs differ (atomics deciding an order), the
@@ -8,7 +9,10 @@
  * 2. CAND (if given) must match REF byte for byte on the same inputs, including the 1 MiB before and after each
  *    allocation (a write outside the captured memory), give the same bytes on a second run (no race), and leave the same state after
  *    two launches back to back without a restore (counters and buffers a kernel resets for its next launch).
- *    Otherwise kbench prints why and stops with exit code 5, untimed.
+ *    Otherwise kbench prints why and stops with exit code 5, untimed (--force: timed anyway, for experiments that
+ *    drop work on purpose). --tol R (a kernel that sums in another order): an allocation that differs must instead
+ *    match as f32 within R x the RMS of the REF values that differ, with the slack around it identical and NaN in
+ *    the same places (the back-to-back check is skipped).
  *    Exit codes: 0 ok, 1 usage or files, 3 replay does not match the engine, 4 REF not deterministic, 5 CAND
  *    differs, 6 no valid timing from the events, 7 HIP error (a fault or failed launch).
  * 3. Timing: ROUNDS rounds (default 7), REF and CAND alternating (the order flips every round); each block restores
@@ -27,6 +31,7 @@
 #else
 #include <dlfcn.h>
 #endif
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -183,6 +188,39 @@ static uint8_t **run_out(hipFunction_t fn, int count) {
   CK(H.DeviceSynchronize());
   return download();
 }
+/* --tol: allocations that differ must match as f32 within tol x (largest |value| of REF) over the captured bytes, with
+ * the slack on both sides identical (no write outside) and NaN where REF has NaN; prints each such allocation's error */
+static int compare_tol(uint8_t **a, uint8_t **b, double tol) {
+  int bad = 0;
+  for (unsigned r = 0; r < nreg; r++) {
+    const size_t len = rlen[r] + 2 * SLACK;
+    if (!memcmp(a[r], b[r], len)) continue;
+    if (memcmp(a[r], b[r], SLACK) || memcmp(a[r] + SLACK + rlen[r], b[r] + SLACK + rlen[r], SLACK) || rlen[r] % 4) {
+      printf("  allocation %u: bytes outside the captured memory differ (or not a float array)\n", r);
+      bad++;
+      continue;
+    }
+    const float *x = (const float *)(a[r] + SLACK), *y = (const float *)(b[r] + SLACK);
+    /* the scale is the RMS of REF over the floats that differ: those are the kernel's outputs (an allocation can be an
+     * arena that also holds other data, where the largest |value| is meaningless) */
+    double ss = 0, md = 0;
+    size_t nd = 0, nn = 0, at = 0;
+    for (size_t i = 0; i < rlen[r] / 4; i++) {
+      if ((x[i] != x[i]) != (y[i] != y[i])) nn++;
+      if (x[i] != x[i] || y[i] != y[i]) continue;
+      const double d = x[i] > y[i] ? (double)x[i] - y[i] : (double)y[i] - x[i];
+      if (d > 0) nd++, ss += (double)x[i] * x[i];
+      if (d > md) md = d, at = i;
+    }
+    const double rms = nd ? sqrt(ss / nd) : 0.0;
+    const int ok = !nn && md <= tol * rms;
+    printf("  allocation %u: %zu of %zu floats differ, max |diff| %.3g at %zu (%.3g of their RMS %.3g), %zu NaN mismatches: %s\n", r,
+           nd, rlen[r] / 4, md, at, rms > 0 ? md / rms : 0.0, rms, nn, ok ? "within tolerance" : "OUT OF TOLERANCE");
+    bad += !ok;
+  }
+  return bad;
+}
+
 /* the allocations where a and b differ (slack included), one line each when `label` is set */
 static int compare(uint8_t **a, uint8_t **b, const char *label) {
   int bad = 0;
@@ -245,8 +283,12 @@ static int summarize(double *t, int n, double *med, double *mn) {
 int main(int argc, char **argv) {
   const char *cap = NULL, *refp = NULL, *candp = NULL, *cname = NULL;
   int n = 50, rounds = 7, cold = 1;
+  double tol = 0;
+  int force = 0;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "-n") && i + 1 < argc) n = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--tol") && i + 1 < argc) tol = atof(argv[++i]);
+    else if (!strcmp(argv[i], "--force")) force = 1;
     else if (!strcmp(argv[i], "-r") && i + 1 < argc) rounds = atoi(argv[++i]);
     else if (!strcmp(argv[i], "-k") && i + 1 < argc) cname = argv[++i];
     else if (!strcmp(argv[i], "--cold") && i + 1 < argc) cold = atoi(argv[++i]);
@@ -257,7 +299,7 @@ int main(int argc, char **argv) {
   }
   if (!cap || !refp || n < 1 || n > 10000 || rounds < 1 || rounds > 100 || cold < 1 || cold > MAX_COPY) {
     fprintf(stderr, "usage: kbench CAPTURE REF.hsaco [CAND.hsaco] [-n 1..10000] [-r 1..100] [-k CAND_KERNEL] "
-                    "[--cold 1..%d]\n", MAX_COPY);
+                    "[--cold 1..%d] [--tol R] [--force]\n", MAX_COPY);
     return 2;
   }
   ncopy = (unsigned)cold;
@@ -336,14 +378,14 @@ int main(int argc, char **argv) {
      * same bytes on a second run (no race), and leave the same state for a following launch (two launches back to
      * back without a restore: counters and partial buffers a kernel resets for the next launch) */
     uint8_t **c1 = run_out(fc, 1);
-    int bad = compare(out_ref, c1, "REF vs CAND");
-    const char *why = bad ? "output differs" : NULL;
+    int bad = tol > 0 ? compare_tol(out_ref, c1, tol) : compare(out_ref, c1, "REF vs CAND");
+    const char *why = bad ? (tol > 0 ? "output outside the tolerance" : "output differs") : NULL;
     if (!bad) {
       uint8_t **c2 = run_out(fc, 1);
       if (compare(c1, c2, "CAND run 1 vs run 2")) bad = 1, why = "CAND is not deterministic";
       free_out(c2);
     }
-    if (!bad) {
+    if (!bad && tol <= 0) {
       uint8_t **rb = run_out(fr, 2), **cb = run_out(fc, 2);
       if (compare(rb, cb, "two launches back to back, REF vs CAND")) bad = 1, why = "state left for the next launch differs";
       free_out(rb), free_out(cb);
@@ -351,9 +393,9 @@ int main(int argc, char **argv) {
     free_out(c1);
     if (bad) {
       printf("candidate output: DIFFERS from REF (%s)\n", why);
-      return 5; /* not judged on speed */
+      if (!force) return 5; /* not judged on speed (--force: timed anyway, for experiments) */
     }
-    printf("candidate output: bit-identical to REF\n");
+    printf(tol > 0 ? "candidate output: within --tol %g of REF\n" : "candidate output: bit-identical to REF\n", tol);
   }
   free_out(out_ref);
 
