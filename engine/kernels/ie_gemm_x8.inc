@@ -879,3 +879,495 @@ KERNEL ie_gemm_x8_f16w(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *
                list, p0, p1, ns, wgid() * X8_WR, xs, ys, xdiv, 0, res, rs, kind == IE_KIND_Q8T);
 }
 #endif
+#if defined(__GFX11__) && !defined(X8_SFX)
+/* === Patch 6: 64-token/pair KB=4 branchless Q8/X8 WMMA GEMMs (zero vmcnt(0) stalls, 20,480 B LDS = 3 WGs/CU) === */
+typedef f16 q6_h4 __attribute__((ext_vector_type(4)));
+#define Q6_KB 4u
+#define Q6_TT 4u
+#define Q6_TP 64u
+#define Q6_QS (Q6_KB * 32u + 16u) /* 144 B/tok (bank-conflict-free) */
+#define Q6_NQ (Q6_TP * Q6_KB * 2u / NT) /* 2 u32x4 pieces/thread */
+
+static LDS u8 q6_q[2][Q6_TP * Q6_QS] __attribute__((aligned(16)));      /* 18,432 B */
+static LDS float q6_d[2][Q6_KB * Q6_TP] __attribute__((aligned(16)));   /*  2,048 B -> 20,480 B */
+
+static inline __attribute__((always_inline)) void q6_dense_body(
+    const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+    const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs, const u32 RT) {
+  const u32 WR = 128u * RT;
+  const u32 n_tx = (T + Q6_TP - 1u) / Q6_TP;
+  const u32 n_ry = (rows + WR - 1u) / WR;
+  u32 tx = wgid(), ry = tokid();
+  /* MALL-optimal swizzle: when n_ry <= 8 (X > W, e.g. hc_adown/fdown 37.75 MB X vs 2.26 MB W),
+   * iterate ry fastest so all row tiles hit X[tx] in L2 while W stays resident in 32 MB MALL. */
+  if (n_ry <= 8u && n_tx >= 4u) {
+    const u32 lin = ry * n_tx + tx;
+    ry = lin % n_ry;
+    tx = lin / n_ry;
+  }
+  const u32 p0 = tx * Q6_TP, rb = ry * WR;
+  if (p0 >= T || rb >= rows) return;
+  const u32 npp = T - p0 < Q6_TP ? T - p0 : Q6_TP;
+  const u32 t0 = tid(), w = t0 >> 5, l = lane(), h = l >> 4, c = l & 15u;
+  const u32 rw = rb + w * 16u * RT;
+  const G u8 *wrow[2];
+  const G f16 *srow[2];
+#pragma unroll
+  for (u32 i = 0; i < RT; i++) {
+    const u32 r = rw + 16u * i + c, rr = r < rows ? r : rows - 1u;
+    wrow[i] = (const G u8 *)qw + (unsigned long)rr * nb * 32u;
+    srow[i] = qs + (unsigned long)rr * nb;
+  }
+
+  /* Branchless X staging pointers: tail lanes safely alias valid token p0 (masked out in epilogue). */
+  const G u8 *xp[Q6_NQ];
+  u32 lq[Q6_NQ];
+#pragma unroll
+  for (u32 s = 0; s < Q6_NQ; s++) {
+    const u32 i = t0 + NT * s, pj = i >> 3, o = i & 7u;
+    xp[s] = xq + (unsigned long)(p0 + (pj < npp ? pj : 0u)) * xs + o * 16u;
+    lq[s] = pj * Q6_QS + o * 16u;
+  }
+  const u32 dk = t0 >> 6, dj = t0 & 63u, dm = dj & 15u;
+  const u32 ld = dk * Q6_TP + (dj & ~15u) + (dm & 1u) * 8u + (dm >> 1);
+  const G float *xd = (const G float *)(xq + (unsigned long)(p0 + (dj < npp ? dj : 0u)) * xs + 32u * nb) + dk;
+
+  u32x4 rq[Q6_NQ];
+  float rd;
+#define Q6_FETCH(kb0_)                                                                           \
+  do {                                                                                           \
+    _Pragma("unroll") for (u32 s = 0; s < Q6_NQ; s++)                                            \
+        rq[s] = *(const G u32x4 *)(xp[s] + ((kb0_) << 5));                                       \
+    rd = xd[(kb0_)];                                                                             \
+  } while (0)
+#define Q6_STORE(bf_)                                                                            \
+  do {                                                                                           \
+    _Pragma("unroll") for (u32 s = 0; s < Q6_NQ; s++)                                            \
+        *(LDSP u32x4 *)(q6_q[bf_] + lq[s]) = rq[s];                                              \
+    q6_d[bf_][ld] = rd;                                                                          \
+  } while (0)
+
+  v8i x8z = (v8i)(0);
+  __asm__ volatile("" : "+v"(x8z));
+  f8 acc[2][Q6_TT];
+#pragma unroll
+  for (u32 i = 0; i < RT; i++)
+#pragma unroll
+    for (u32 j = 0; j < Q6_TT; j++) acc[i][j] = (f8)(0.0f);
+
+  Q6_FETCH(0u);
+  Q6_STORE(0u);
+  lbarrier();
+
+  x8_v4i w0[2][2], w1[2][2];
+  q6_h4 sh[2];
+#pragma unroll
+  for (u32 i = 0; i < RT; i++) {
+    const G u32x4 *p = (const G u32x4 *)wrow[i];
+    w0[0][i] = __builtin_bit_cast(x8_v4i, p[0]);
+    w1[0][i] = __builtin_bit_cast(x8_v4i, p[1]);
+    sh[i] = *(const G q6_h4 *)srow[i];
+  }
+
+  u32 bf = 0u;
+  for (u32 kb0 = 0u; kb0 < nb; kb0 += Q6_KB) {
+    const int more = kb0 + Q6_KB < nb;
+    const u32 s_next = more ? Q6_KB : 0u;
+    const u32 w_next = more ? (Q6_KB << 5) : 0u;
+    if (more) Q6_FETCH(kb0 + Q6_KB);
+    if (rw < rows) {
+      f32x4 wd4[2];
+#pragma unroll
+      for (u32 i = 0; i < RT; i++) {
+        wd4[i] = __builtin_convertvector(sh[i], f32x4);
+        sh[i] = *(const G q6_h4 *)(srow[i] + s_next);
+      }
+#pragma unroll
+      for (u32 k = 0; k < Q6_KB; k++) {
+        const u32 sc = k & 1u, sn = sc ^ 1u;
+        const u32 w_off = (k + 1u < Q6_KB) ? ((k + 1u) << 5) : w_next;
+#pragma unroll
+        for (u32 i = 0; i < RT; i++) {
+          const G u32x4 *p = (const G u32x4 *)(wrow[i] + w_off);
+          w0[sn][i] = __builtin_bit_cast(x8_v4i, p[0]);
+          w1[sn][i] = __builtin_bit_cast(x8_v4i, p[1]);
+        }
+#pragma unroll
+        for (u32 j = 0; j < Q6_TT; j++) {
+          const LDSP u8 *ap = q6_q[bf] + (16u * j + c) * Q6_QS + (k << 5);
+          const x8_v4i a0 = *(const LDSP x8_v4i *)ap, a1 = *(const LDSP x8_v4i *)(ap + 16u);
+          const LDSP f32x4 *dp = (const LDSP f32x4 *)(q6_d[bf] + k * Q6_TP + 16u * j + 8u * h);
+          const f32x4 d0 = dp[0], d1 = dp[1];
+          const float dx[8] = {d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w};
+#pragma unroll
+          for (u32 i = 0; i < RT; i++) {
+            const float wdk = wd4[i][k];
+            v8i cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, w0[sc][i], x8z, false);
+            cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, w1[sc][i], cc, false);
+#pragma unroll
+            for (u32 v = 0; v < 8u; v++) acc[i][j][v] += (wdk * dx[v]) * (float)cc[v];
+            __asm__ volatile("" : "+v"(acc[i][j]));
+          }
+        }
+      }
+#pragma unroll
+      for (u32 i = 0; i < RT; i++) {
+        wrow[i] += Q6_KB * 32u;
+        srow[i] += Q6_KB;
+      }
+    }
+    if (more) Q6_STORE(bf ^ 1u);
+    lbarrier();
+    bf ^= 1u;
+  }
+#undef Q6_FETCH
+#undef Q6_STORE
+
+  float bv[2];
+#pragma unroll
+  for (u32 i = 0; i < RT; i++) {
+    const u32 r = rw + 16u * i + c;
+    bv[i] = (bias && r < rows) ? bias[r] : 0.0f;
+  }
+#pragma unroll
+  for (u32 j = 0; j < Q6_TT; j++) {
+    if (16u * j >= npp) break;
+#pragma clang loop unroll(disable)
+    for (u32 v = 0; v < 8u; v++) {
+      const u32 pj = 16u * j + 2u * v + h;
+      if (pj >= npp) continue;
+      const u32 pid = p0 + pj;
+      const G float *rr = res ? res + (unsigned long)pid * rs : 0;
+#pragma unroll
+      for (u32 i = 0; i < RT; i++) {
+        const u32 r = rw + 16u * i + c;
+        if (r < rows) {
+          float val = acc[i][j][v] + bv[i];
+          if (rr) val += rr[r];
+          y[(unsigned long)pid * ys + r] = val;
+        }
+      }
+    }
+  }
+}
+
+KERNEL ie_gemm_q8w_128x64(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+                          const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
+  q6_dense_body(qw, qs, xq, y, rows, nb, bias, res, T, xs, ys, rs, 1u);
+}
+
+KERNEL ie_gemm_q8w_256x64(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+                          const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
+  q6_dense_body(qw, qs, xq, y, rows, nb, bias, res, T, xs, ys, rs, 2u);
+}
+
+/* MoE gate/up + SwiGLU + Q8_0 (64 pairs/pass, KB=4, unioned 20,480 B LDS = 3 WGs/CU) */
+static LDS union {
+  struct {
+    u8 q[2][Q6_TP * Q6_QS];    /* 18,432 B */
+    float d[2][Q6_KB * Q6_TP]; /*  2,048 B -> 20,480 B */
+  } s;
+  float y[32u][128u];          /* 16,384 B <= 20,480 B */
+} x8g64_lds __attribute__((aligned(16)));
+
+KERNEL ie_gemm_x8_gul_64(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *MQ, u32 eff, u32 nb,
+                         const G u32 *list, const G u32 *offs, u32 ns_in, u32 qwn, u32 qsn, u32 xs, u32 qstr,
+                         u32 xdiv, u32 kind) {
+  const u32 ns = ns_in ? ns_in : 1u, e = tokid() / ns, q = tokid() % ns;
+  const u32 p0 = offs[e] + q * Q6_TP, p1 = offs[e + 1u];
+  const u32 rb = wgid() * 64u;
+  if (p0 >= p1 || rb >= eff) return;
+  const u32 t0 = tid(), w = t0 >> 5, l = lane(), h = l >> 4, c = l & 15u;
+  const u32 rw = (w >= 4u ? eff : 0u) + rb + (w & 3u) * 16u;
+  const u32 tiled = kind == IE_KIND_Q8T;
+  const u32 wst = tiled ? 512u : 32u, sst = tiled ? 16u : 1u;
+  const G u8 *qw = (const G u8 *)(qw0 + (unsigned long)e * qwn);
+  const G f16 *qs = (const G f16 *)(qs0 + (unsigned long)e * qsn);
+  const u32 rr = rw + c;
+  const unsigned long bi = tiled ? (unsigned long)(rr >> 4) * nb * 16u + (rr & 15u) : (unsigned long)rr * nb;
+  const G u8 *wrow = qw + bi * 32u;
+  const G f16 *srow = qs + bi;
+
+  v8i x8z = (v8i)(0);
+  __asm__ volatile("" : "+v"(x8z));
+
+  for (u32 pb = p0; pb < p1; pb += Q6_TP * ns) {
+    if (pb > p0) lbarrier();
+    const u32 npp = p1 - pb < Q6_TP ? p1 - pb : Q6_TP;
+    const u32 i0 = t0, pj0 = i0 >> 3, o0 = i0 & 7u;
+    const u32 lq0 = pj0 * Q6_QS + o0 * 16u;
+    const G u8 *xp[Q6_NQ];
+#pragma unroll
+    for (u32 s = 0; s < Q6_NQ; s++) {
+      const u32 pj = pj0 + 32u * s;
+      const u32 pid = list[pb + (pj < npp ? pj : 0u)];
+      xp[s] = X + (unsigned long)(pid / xdiv) * xs + o0 * 16u;
+    }
+    const u32 dk = t0 >> 6, dj = t0 & 63u, dm = dj & 15u;
+    const u32 ld = dk * Q6_TP + (dj & ~15u) + (dm & 1u) * 8u + (dm >> 1);
+    const u32 pid_d = list[pb + (dj < npp ? dj : 0u)];
+    const G float *xd = (const G float *)(X + (unsigned long)(pid_d / xdiv) * xs + 32u * nb) + dk;
+
+    u32x4 rq[Q6_NQ];
+    float rd;
+#define XG64_FETCH(kb0_)                                                                         \
+  do {                                                                                           \
+    _Pragma("unroll") for (u32 s = 0; s < Q6_NQ; s++)                                            \
+        rq[s] = *(const G u32x4 *)(xp[s] + ((kb0_) << 5));                                       \
+    rd = xd[(kb0_)];                                                                             \
+  } while (0)
+#define XG64_STORE(bf_)                                                                          \
+  do {                                                                                           \
+    *(LDSP u32x4 *)(x8g64_lds.s.q[bf_] + lq0) = rq[0];                                           \
+    *(LDSP u32x4 *)(x8g64_lds.s.q[bf_] + lq0 + 32u * Q6_QS) = rq[1];                             \
+    x8g64_lds.s.d[bf_][ld] = rd;                                                                 \
+  } while (0)
+
+    f8 acc[Q6_TT];
+#pragma unroll
+    for (u32 j = 0; j < Q6_TT; j++) acc[j] = (f8)(0.0f);
+
+    XG64_FETCH(0u);
+    XG64_STORE(0u);
+    lbarrier();
+
+    x8_v4i w0[2], w1[2];
+    float wd[2];
+    {
+      const G u32x4 *p = (const G u32x4 *)wrow;
+      w0[0] = __builtin_bit_cast(x8_v4i, p[0]);
+      w1[0] = __builtin_bit_cast(x8_v4i, p[1]);
+      wd[0] = (float)srow[0];
+    }
+
+    u32 bf = 0u;
+    for (u32 kb0 = 0u; kb0 < nb; kb0 += Q6_KB) {
+      const int more = kb0 + Q6_KB < nb;
+      const u32 w_next = more ? (Q6_KB * wst) : 0u;
+      const u32 s_next = more ? (Q6_KB * sst) : 0u;
+      if (more) XG64_FETCH(kb0 + Q6_KB);
+#pragma unroll
+      for (u32 k = 0; k < Q6_KB; k++) {
+        const u32 sc = k & 1u, sn = sc ^ 1u;
+        const u32 w_off = (k + 1u < Q6_KB) ? ((k + 1u) * wst) : w_next;
+        const u32 s_off = (k + 1u < Q6_KB) ? ((k + 1u) * sst) : s_next;
+        const G u32x4 *p = (const G u32x4 *)(wrow + w_off);
+        w0[sn] = __builtin_bit_cast(x8_v4i, p[0]);
+        w1[sn] = __builtin_bit_cast(x8_v4i, p[1]);
+        wd[sn] = (float)srow[s_off];
+#pragma unroll
+        for (u32 j = 0; j < Q6_TT; j++) {
+          const LDSP u8 *ap = x8g64_lds.s.q[bf] + (16u * j + c) * Q6_QS + (k << 5);
+          const x8_v4i a0 = *(const LDSP x8_v4i *)ap, a1 = *(const LDSP x8_v4i *)(ap + 16u);
+          const LDSP f32x4 *dp = (const LDSP f32x4 *)(x8g64_lds.s.d[bf] + k * Q6_TP + 16u * j + 8u * h);
+          const f32x4 d0 = dp[0], d1 = dp[1];
+          const float dx[8] = {d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w};
+          v8i cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, w0[sc], x8z, false);
+          cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, w1[sc], cc, false);
+#pragma unroll
+          for (u32 v = 0; v < 8u; v++) acc[j][v] += (wd[sc] * dx[v]) * (float)cc[v];
+          __asm__ volatile("" : "+v"(acc[j]));
+        }
+      }
+      wrow += Q6_KB * wst;
+      srow += Q6_KB * sst;
+      if (more) XG64_STORE(bf ^ 1u);
+      lbarrier();
+      bf ^= 1u;
+    }
+    wrow -= (unsigned long)nb * wst;
+    srow -= (unsigned long)nb * sst;
+#undef XG64_FETCH
+#undef XG64_STORE
+
+    /* Two 32-pair epilogue halves sharing x8g64_lds.y[32][128] (loop ended with lbarrier) */
+    const u32 blk = w & 1u, wtok = w >> 1, b_idx = (rb >> 5) + blk, nb_eff = eff >> 5;
+    const u32 n0 = npp < 32u ? npp : 32u;
+#pragma unroll
+    for (u32 j = 0; j < 2u; j++)
+#pragma unroll
+      for (u32 v = 0; v < 8u; v++) {
+        const u32 pj = 16u * j + 2u * v + h;
+        if (pj < n0) x8g64_lds.y[pj][16u * w + c] = acc[j][v];
+      }
+    lbarrier();
+    for (u32 pj = wtok; pj < n0; pj += 4u) {
+      const u32 pid = list[pb + pj];
+      const float g = x8g64_lds.y[pj][32u * blk + l];
+      const float u = x8g64_lds.y[pj][64u + 32u * blk + l];
+      const float v = g / (1.0f + __builtin_expf(-g)) * u;
+      quant_wave(v, b_idx, MQ + (unsigned long)pid * qstr, nb_eff);
+    }
+    if (npp > 32u) {
+      const u32 n1 = npp - 32u;
+      lbarrier();
+#pragma unroll
+      for (u32 j = 0; j < 2u; j++)
+#pragma unroll
+        for (u32 v = 0; v < 8u; v++) {
+          const u32 pj = 16u * j + 2u * v + h;
+          if (pj < n1) x8g64_lds.y[pj][16u * w + c] = acc[2u + j][v];
+        }
+      lbarrier();
+      for (u32 pj = wtok; pj < n1; pj += 4u) {
+        const u32 pid = list[pb + 32u + pj];
+        const float g = x8g64_lds.y[pj][32u * blk + l];
+        const float u = x8g64_lds.y[pj][64u + 32u * blk + l];
+        const float v = g / (1.0f + __builtin_expf(-g)) * u;
+        quant_wave(v, b_idx, MQ + (unsigned long)pid * qstr, nb_eff);
+      }
+    }
+  }
+}
+
+/* MoE expert GEMM (128 rows x 64 pairs/pass, KB=4, branchless inner loop, f32 or clamped-f16 output) */
+static inline __attribute__((always_inline)) void x8_gemm64_body(
+    const G u8 *qw, const G f16 *qs, const G u8 *X, G u8 *Y, u32 rows, u32 nb,
+    const G u32 *list, u32 p0, u32 p1, u32 ps, u32 rb, u32 xs, u32 ys, u32 xdiv,
+    const G u8 *res, u32 rs, u32 tiled, const int out_f16) {
+  const u32 t0 = tid(), w = t0 >> 5, l = lane(), h = l >> 4, c = l & 15u;
+  const u32 rw = rb + w * 16u;
+  const u32 wst = tiled ? 512u : 32u, sst = tiled ? 16u : 1u;
+  const u32 rr = rw + c < rows ? rw + c : rows - 1u;
+  const unsigned long bi = tiled ? (unsigned long)(rr >> 4) * nb * 16u + (rr & 15u) : (unsigned long)rr * nb;
+  const G u8 *wrow = qw + bi * 32u;
+  const G f16 *srow = qs + bi;
+  v8i x8z = (v8i)(0);
+  __asm__ volatile("" : "+v"(x8z));
+
+  for (u32 pb = p0; pb < p1; pb += Q6_TP * ps) {
+    const u32 npp = p1 - pb < Q6_TP ? p1 - pb : Q6_TP;
+    const u32 pj0 = t0 >> 3, o0 = t0 & 7u;
+    const u32 lq0 = pj0 * Q6_QS + o0 * 16u;
+    const G u8 *xp[Q6_NQ];
+#pragma unroll
+    for (u32 s = 0; s < Q6_NQ; s++) {
+      const u32 pj = pj0 + 32u * s;
+      const u32 pid = list ? list[pb + (pj < npp ? pj : 0u)] : pb + (pj < npp ? pj : 0u);
+      xp[s] = X + (unsigned long)(pid / xdiv) * xs + o0 * 16u;
+    }
+    const u32 dk = t0 >> 6, dj = t0 & 63u, dm = dj & 15u;
+    const u32 ld = dk * Q6_TP + (dj & ~15u) + (dm & 1u) * 8u + (dm >> 1);
+    const u32 pid_d = list ? list[pb + (dj < npp ? dj : 0u)] : pb + (dj < npp ? dj : 0u);
+    const G float *xd = (const G float *)(X + (unsigned long)(pid_d / xdiv) * xs + 32u * nb) + dk;
+
+    u32x4 rq[Q6_NQ];
+    float rd;
+#define X864_FETCH(kb0_)                                                                         \
+  do {                                                                                           \
+    _Pragma("unroll") for (u32 s = 0; s < Q6_NQ; s++)                                            \
+        rq[s] = *(const G u32x4 *)(xp[s] + ((kb0_) << 5));                                       \
+    rd = xd[(kb0_)];                                                                             \
+  } while (0)
+#define X864_STORE(bf_)                                                                          \
+  do {                                                                                           \
+    *(LDSP u32x4 *)(q6_q[bf_] + lq0) = rq[0];                                                    \
+    *(LDSP u32x4 *)(q6_q[bf_] + lq0 + 32u * Q6_QS) = rq[1];                                      \
+    q6_d[bf_][ld] = rd;                                                                          \
+  } while (0)
+
+    f8 acc[Q6_TT];
+#pragma unroll
+    for (u32 j = 0; j < Q6_TT; j++) acc[j] = (f8)(0.0f);
+
+    X864_FETCH(0u);
+    X864_STORE(0u);
+    lbarrier();
+
+    x8_v4i w0[2], w1[2];
+    float wd[2];
+    {
+      const G u32x4 *p = (const G u32x4 *)wrow;
+      w0[0] = __builtin_bit_cast(x8_v4i, p[0]);
+      w1[0] = __builtin_bit_cast(x8_v4i, p[1]);
+      wd[0] = (float)srow[0];
+    }
+
+    u32 bf = 0u;
+    for (u32 kb0 = 0u; kb0 < nb; kb0 += Q6_KB) {
+      const int more = kb0 + Q6_KB < nb;
+      const u32 w_next = more ? (Q6_KB * wst) : 0u;
+      const u32 s_next = more ? (Q6_KB * sst) : 0u;
+      if (more) X864_FETCH(kb0 + Q6_KB);
+      if (rw < rows) {
+#pragma unroll
+        for (u32 k = 0; k < Q6_KB; k++) {
+          const u32 sc = k & 1u, sn = sc ^ 1u;
+          const u32 w_off = (k + 1u < Q6_KB) ? ((k + 1u) * wst) : w_next;
+          const u32 s_off = (k + 1u < Q6_KB) ? ((k + 1u) * sst) : s_next;
+          const G u32x4 *p = (const G u32x4 *)(wrow + w_off);
+          w0[sn] = __builtin_bit_cast(x8_v4i, p[0]);
+          w1[sn] = __builtin_bit_cast(x8_v4i, p[1]);
+          wd[sn] = (float)srow[s_off];
+#pragma unroll
+          for (u32 j = 0; j < Q6_TT; j++) {
+            const LDSP u8 *ap = q6_q[bf] + (16u * j + c) * Q6_QS + (k << 5);
+            const x8_v4i a0 = *(const LDSP x8_v4i *)ap, a1 = *(const LDSP x8_v4i *)(ap + 16u);
+            const LDSP f32x4 *dp = (const LDSP f32x4 *)(q6_d[bf] + k * Q6_TP + 16u * j + 8u * h);
+            const f32x4 d0 = dp[0], d1 = dp[1];
+            const float dx[8] = {d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w};
+            v8i cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, w0[sc], x8z, false);
+            cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, w1[sc], cc, false);
+#pragma unroll
+            for (u32 v = 0; v < 8u; v++) acc[j][v] += (wd[sc] * dx[v]) * (float)cc[v];
+            __asm__ volatile("" : "+v"(acc[j]));
+          }
+        }
+        wrow += Q6_KB * wst;
+        srow += Q6_KB * sst;
+      }
+      if (more) X864_STORE(bf ^ 1u);
+      lbarrier();
+      bf ^= 1u;
+    }
+    if (rw < rows) {
+      wrow -= (unsigned long)nb * wst;
+      srow -= (unsigned long)nb * sst;
+    }
+#undef X864_FETCH
+#undef X864_STORE
+
+    const u32 r_out = rw + c;
+#pragma unroll
+    for (u32 j = 0; j < Q6_TT; j++) {
+      if (16u * j >= npp) break;
+#pragma clang loop unroll(disable)
+      for (u32 v = 0; v < 8u; v++) {
+        const u32 pj = 16u * j + 2u * v + h;
+        if (pj >= npp) continue;
+        const u32 pid = list ? list[pb + pj] : pb + pj;
+        if (r_out < rows) {
+          float val = acc[j][v];
+          if (!out_f16 && res) val += ((const G float *)(res + (unsigned long)pid * rs))[r_out];
+          if (out_f16) {
+            val = __builtin_fminf(__builtin_fmaxf(val, -65504.0f), 65504.0f);
+            ((G f16 *)(Y + (unsigned long)pid * ys))[r_out] = (f16)val;
+          } else {
+            ((G float *)(Y + (unsigned long)pid * ys))[r_out] = val;
+          }
+        }
+      }
+    }
+  }
+}
+
+KERNEL ie_gemm_x8_64(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb,
+                     const G u32 *list, const G u32 *offs, u32 np, u32 qwn, u32 qsn, u32 xs, u32 ys,
+                     u32 xdiv, u32 kind, const G u8 *res, u32 rs) {
+  const u32 ns = list && np ? np : 1u, e = list ? tokid() / ns : 0u, q = list ? tokid() % ns : 0u;
+  const u32 p0 = (list ? offs[e] : 0u) + q * Q6_TP, p1 = list ? offs[e + 1u] : np;
+  if (p0 >= p1 || wgid() * 128u >= rows) return;
+  x8_gemm64_body((const G u8 *)(qw0 + (unsigned long)e * qwn), (const G f16 *)(qs0 + (unsigned long)e * qsn),
+                 X, Y, rows, nb, list, p0, p1, ns, wgid() * 128u, xs, ys, xdiv, res, rs, kind == IE_KIND_Q8T, 0);
+}
+
+KERNEL ie_gemm_x8_f16w_64(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb,
+                          const G u32 *list, const G u32 *offs, u32 np, u32 qwn, u32 qsn, u32 xs, u32 ys,
+                          u32 xdiv, u32 kind, const G u8 *res, u32 rs) {
+  const u32 ns = list && np ? np : 1u, e = list ? tokid() / ns : 0u, q = list ? tokid() % ns : 0u;
+  const u32 p0 = (list ? offs[e] : 0u) + q * Q6_TP, p1 = list ? offs[e + 1u] : np;
+  if (p0 >= p1 || wgid() * 128u >= rows) return;
+  x8_gemm64_body((const G u8 *)(qw0 + (unsigned long)e * qwn), (const G f16 *)(qs0 + (unsigned long)e * qsn),
+                 X, Y, rows, nb, list, p0, p1, ns, wgid() * 128u, xs, ys, xdiv, res, rs, kind == IE_KIND_Q8T, 1);
+}
+#endif
