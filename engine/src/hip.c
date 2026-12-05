@@ -1067,7 +1067,7 @@ static int gx_wmma(const gpu_backend *b, u32 T, u32 nb, u32 kind) {
   return on && (on == 1 || (u32)on == kind) && (int)T >= gmin && nb % 4u == 0u &&
          (kind == (u32)MAT_Q4 || kind == (u32)MAT_Q4K || kind == (u32)MAT_Q5K || kind == (u32)MAT_IQ4XS || kind == (u32)MAT_IQ4NL);
 }
-#define IE_MS_MAXP 8192u /* the pairs (token, choice) of a chunk: kernels/ie_kernels.c MS_MAXP */
+#define IE_MS_MAXP 32768u /* the pairs (token, choice) of a chunk: kernels/ie_kernels.c MS_MAXP */
 #define IE_GS_R 2u /* ie_gemm_f32_s rows per wave (kernels/ie_kernels.c GS_R) */
 #define IE_MS_GROUPS 8u  /* ie_moe_sort workgroups (each reads out its share of the experts): 234 -> 17 us at 8192 pairs */
 #define IE_X8_WR 128u    /* rows per workgroup of ie_gemm_x8 (kernels/ie_gemm_x8.inc X8_WR) */
@@ -5201,7 +5201,12 @@ static void launch_grid(gpu_backend *b, int k, unsigned groups, unsigned T, unsi
   if (mk_put(k, groups, T, lds_bytes, args)) { tr_mk_add(mk.n); return; }
   tr_event *event = tr_begin();
   const int kcap = kcap_pre(b, k, groups, T, lds_bytes, args);
+  static int lsync = -1; /* IE_LAUNCH_SYNC=1 (debugging): each kernel's name, then a wait for it, so a memory fault
+                          * names its kernel */
+  if (lsync < 0) lsync = getenv("IE_LAUNCH_SYNC") != NULL;
+  if (lsync) fprintf(stderr, "launch %s %u x %u\n", kname[k], groups, T), fflush(stderr);
   hip_launch_raw(b, k, groups, T, 1, 256, 1, 1, lds_bytes, cur_stream, args);
+  if (lsync) HIP(H.DeviceSynchronize());
   if (kcap) kcap_post();
   launch_n++;
   tr_launch(kname[k], groups, T, &tr_op, 1, event);
@@ -8391,6 +8396,12 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
 
 /* IE_DUMP_GPU_OPS=1: print every op's output like the CPU backend's IE_DUMP_OPS,
  * to find the first op where the two backends disagree (debug only). */
+/* the token row of a T-token run that the op dump prints: IE_DUMP_GPU_TOK (at most T - 1), else row 0 */
+static u32 gdump_tok(u32 T) {
+  static int dt = -2;
+  if (dt == -2) dt = getenv("IE_DUMP_GPU_TOK") ? atoi(getenv("IE_DUMP_GPU_TOK")) : 0;
+  return dt > 0 ? ((u32)dt < T ? (u32)dt : T - 1u) : 0u;
+}
 static void dump_gpu_op(gpu_backend *b, uint32_t i, u32 t) {
   const graph *g = b->g;
   const op *o = &g->ops[i];
@@ -11965,7 +11976,7 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
           t = t1;
         }
       }
-      if (gdump_on()) dump_gpu_op(b, i, 0);
+      if (gdump_on()) dump_gpu_op(b, i, gdump_tok(T));
       if (b->prof && (i < g->n_main || b->prof == 3)) HIP(H.EventRecord(b->pev[i], NULL));
       continue;
     }
@@ -12094,7 +12105,7 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
         t = t1;
       }
     }
-    if (gdump_on()) dump_gpu_op(b, i, 0);
+    if (gdump_on()) dump_gpu_op(b, i, gdump_tok(T));
     if (b->prof && (i < g->n_main || b->prof == 3)) HIP(H.EventRecord(b->pev[i], NULL));
   }
   if (lazy_in_1p) {

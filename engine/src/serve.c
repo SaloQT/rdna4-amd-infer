@@ -82,7 +82,7 @@ static void usage(void) {
           "  --mmproj FILE       Qwen3.5/3.8 GGUF vision projector (enables image_url inputs)\n"
           "  --dflash FILE       also a DFlash 2 drafter (GGUF); each step uses the faster drafter\n"
           "  --dspark FILE       a DSpark drafter (GGUF, Inkling-2); not together with --dflash\n"
-          "  --chunk N           prompt chunk, 1 to 1024 (GPU; default 1024 for Inkling-2 and Qwen4, else 512; IE_CHUNK overrides)\n"
+          "  --chunk N           prompt chunk, 1 to 4096 (GPU; default 4096 for Qwen4, 1024 for Inkling-2, else 512; IE_CHUNK overrides)\n"
           "  --temp T --top-k K --top-p P   defaults when a request does not set them (thinking: the model file's\n"
           "                      general.sampling.*, else 0.6, 20, 0.95; no thinking: 0.7, 20, 0.8)\n"
           "  --think-temp T      the default temperature when thinking only (after --temp)\n"
@@ -1255,8 +1255,8 @@ static void *engine_main(void *arg) {
   INKLING2 = M.arch == ARCH_INKLING2;
   QWEN4 = M.arch == ARCH_QWEN4;
   if (!O.chunk && getenv("IE_CHUNK")) O.chunk = (uint32_t)atoi(getenv("IE_CHUNK"));
-  if (!O.chunk) O.chunk = INKLING2 || QWEN4 ? 1024u : 512u; /* MoE: each chunk reads every expert */
-  if (O.chunk < 1u || O.chunk > 1024u) ie_die("--chunk: 1 to 1024");
+  if (!O.chunk) O.chunk = QWEN4 ? 4096u : INKLING2 ? 1024u : 512u; /* MoE: each chunk reads every expert's weights */
+  if (O.chunk < 1u || O.chunk > 4096u) ie_die("--chunk: 1 to 4096");
   if (FLINT) { /* the end-of-generation tokens: <|end_of_text|>, <|user|>, <|observation|>, <|developer|> */
     THINK_ID = tok_find(TK, "<think>");
     const gguf_kv *eg = gguf_find(&G, "tokenizer.ggml.eog_token_ids");
@@ -2063,7 +2063,7 @@ int main(int argc, char **argv) {
   if (O.reasoning_budget > O.ctx) ie_die("--reasoning-budget must fit the context");
   if (O.dflash && !O.draft) ie_die("--dflash needs --draft");
   if (O.dspark && O.dflash) ie_die("--dspark and --dflash are mutually exclusive");
-  if (O.chunk > 1024) ie_die("--chunk: 1 to 1024 (0: by the model)");
+  if (O.chunk > 4096) ie_die("--chunk: 1 to 4096 (0: by the model)");
   if (O.ctx < 16) ie_die("--ctx: at least 16");
   if (O.queue_max < 1) O.queue_max = 1;
   ie_net_init();
