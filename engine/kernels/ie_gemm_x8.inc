@@ -125,6 +125,7 @@ static inline __attribute__((always_inline)) void x8_gemm(const G u8 *qw, const 
     for (u32 kb0 = 0; kb0 < nb; kb0 += X8_KB) {
       const int more = kb0 + X8_KB < nb;
       if (more) X8_FETCH(kb0 + X8_KB); /* in flight during the math below */
+      if (rw < rows) /* a wave whose rows all lie past the end only stages activations */
 #pragma unroll
       for (u32 k = 0; k < X8_KB; k++) {
         const u32 sc = k % (X8_PF + 1u), sn = (k + X8_PF) % (X8_PF + 1u); /* ring slots: X8_PF + 1 divides X8_KB */
