@@ -7597,7 +7597,9 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             fa_min_env = getenv("IE_ATTN_FA_MIN") ? atoi(getenv("IE_ATTN_FA_MIN")) : -1;
           }
           const int pl_ok = pl && b->kvb != 4u && !b->kvq4 && hd == 256u && nhd / nkv <= 6u;
-          const int fa_min = fa_min_env >= 0 ? fa_min_env : (pl_ok ? 64 : 1024);
+          /* gfx11 builds (the ones with ie_gemm_x8): the native ie_attn_fa body beats ie_attn_pfg from 256 positions
+           * (Qwen4 4K prompt 2335 -> 2298 ms at chunk 1024; 1K PPL 3.849 -> 3.841) */
+          const int fa_min = fa_min_env >= 0 ? fa_min_env : pl_ok ? 64 : b->k[K_GEMM_X8] ? 256 : 1024;
           if (fa && pos + T > (u32)fa_min && nhd / nkv <= 8u && hd % 32u == 0u && hd <= 256u) {
             u32 TT = T;
             const u32 ntile = (T + 15u) / 16u, nparts = (hd + 127u) / 128u;
