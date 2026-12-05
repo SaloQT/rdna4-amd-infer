@@ -9113,6 +9113,76 @@ KERNEL_CALL ie_attn_gq(const G float *q, const G kvt *kc, const G kvt *vc, G flo
   if (t == 0u) count[kh] = 0u;
 }
 
+
+/* Vectorized 4-dims/thread ScatterMoE FP16 combine with optional fused shared-expert gate scaling.
+ * Grid (((n >> 2) + 255) / 256, T), block 256. 64-bit f16x4 loads + 128-bit float4 res/out. */
+typedef f16 ms_h4 __attribute__((ext_vector_type(4)));
+KERNEL ie_moe_sum_f16v4(const G f16 *y, G float *out, const G u32 *route, const G float *res, const G float *sg_vec,
+                        u32 n, u32 K, u32 ys, u32 os, u32 rts, u32 rs) {
+  const u32 j4 = (wgid() * NT + tid()) << 2u;
+  if (j4 >= n) return;
+  const u32 tok = tokid();
+  y = (const G f16 *)((const G u8 *)y + (unsigned long)tok * ys);
+  out = (G float *)((G u8 *)out + (unsigned long)tok * os);
+  route = (const G u32 *)((const G u8 *)route + (unsigned long)tok * rts);
+  res = res ? (const G float *)((const G u8 *)res + (unsigned long)tok * rs) : res;
+  const G float *w = (const G float *)(route + K);
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  for (u32 k = 0; k < K; k++) {
+    const float wk = w[k];
+    const ms_h4 yk = *(const G ms_h4 *)(y + (unsigned long)k * n + j4);
+    const f32x4 yf = __builtin_convertvector(yk, f32x4);
+    a0 = __builtin_fmaf(wk, yf.x, a0);
+    a1 = __builtin_fmaf(wk, yf.y, a1);
+    a2 = __builtin_fmaf(wk, yf.z, a2);
+    a3 = __builtin_fmaf(wk, yf.w, a3);
+  }
+  f32x4 out4 = (f32x4){a0, a1, a2, a3};
+  if (res) {
+    const f32x4 rv = *(const G f32x4 *)(res + j4);
+    if (sg_vec) {
+      const float sg = sg_vec[tok];
+      out4 += rv * sg;
+    } else {
+      out4 += rv;
+    }
+  }
+  *(G f32x4 *)(out + j4) = out4;
+}
+
+/* Vectorized 4-dims/thread FP32 MoE combine (bitwise exact vs ie_moe_sum) with optional fused shexp gate scaling. */
+KERNEL ie_moe_sum_f32v4(const G float *y, G float *out, const G u32 *route, const G float *res, const G float *sg_vec,
+                        u32 n, u32 K, u32 ys, u32 os, u32 rts, u32 rs) {
+  const u32 j4 = (wgid() * NT + tid()) << 2u;
+  if (j4 >= n) return;
+  const u32 tok = tokid();
+  y = (const G float *)((const G u8 *)y + (unsigned long)tok * ys);
+  out = (G float *)((G u8 *)out + (unsigned long)tok * os);
+  route = (const G u32 *)((const G u8 *)route + (unsigned long)tok * rts);
+  res = res ? (const G float *)((const G u8 *)res + (unsigned long)tok * rs) : res;
+  const G float *w = (const G float *)(route + K);
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  for (u32 k = 0; k < K; k++) {
+    const float wk = w[k];
+    const f32x4 yf = *(const G f32x4 *)(y + (unsigned long)k * n + j4);
+    a0 = __builtin_fmaf(wk, yf.x, a0);
+    a1 = __builtin_fmaf(wk, yf.y, a1);
+    a2 = __builtin_fmaf(wk, yf.z, a2);
+    a3 = __builtin_fmaf(wk, yf.w, a3);
+  }
+  f32x4 out4 = (f32x4){a0, a1, a2, a3};
+  if (res) {
+    const f32x4 rv = *(const G f32x4 *)(res + j4);
+    if (sg_vec) {
+      const float sg = sg_vec[tok];
+      out4 += rv * sg;
+    } else {
+      out4 += rv;
+    }
+  }
+  *(G f32x4 *)(out + j4) = out4;
+}
+
 KERNEL ie_moe_sum(const G float *y, G float *out, const G u32 *route, const G float *res, u32 n, u32 K, u32 ys, u32 os,
                   u32 rts, u32 rs) {
   const u32 j = wgid() * NT + tid();
@@ -11499,6 +11569,26 @@ KERNEL ie_q4_shexp_down(const G float *gu, const G u32 *qw, const G f16 *qs, con
   }
 }
 
+
+/* Shared-expert scalar gate dot-only kernel for prefill fusion: grid ((T + 7) / 8, 1), block 256.
+ * 1 wave per token, 0 LDS, 0 barriers, 128-bit float4 coalesced loads of hn; writes sg[tok] = sigmoid(dot(hn, v)). */
+KERNEL ie_shexp_dot(const G float *c, const G float *v, G float *sg_out, u32 n, u32 cs, u32 T) {
+  const u32 w = tid() >> 5, l = lane(), tok = wgid() * 8u + w;
+  if (tok >= T) return;
+  const G float *cp = (const G float *)((const G u8 *)c + (unsigned long)tok * cs);
+  float acc = 0.0f;
+  for (u32 j = l * 4u; j < n; j += 128u) {
+    const f32x4 cv = *(const G f32x4 *)(cp + j);
+    const f32x4 vv = *(const G f32x4 *)(v + j);
+    acc = __builtin_fmaf(cv.x, vv.x, acc);
+    acc = __builtin_fmaf(cv.y, vv.y, acc);
+    acc = __builtin_fmaf(cv.z, vv.z, acc);
+    acc = __builtin_fmaf(cv.w, vv.w, acc);
+  }
+  acc = wave_sum_all(acc);
+  if (l == 0u) sg_out[tok] = sigmoidf(acc);
+}
+
 /* Shared expert scalar gate: grid (1, T), block 256. */
 KERNEL ie_shexp_gate(const G float *a, const G float *c, const G float *v, G float *b, u32 n, u32 as, u32 cs, u32 bs) {
   const u32 t0 = tid(), wid = t0 >> 5, l = lane();
@@ -11686,6 +11776,109 @@ KERNEL ie_hc_norm_rn_t(const G float *a, const G float *c, const G float *inj, f
     if (c) res_next[j] = v[k];
     quant_wave(y, j >> 5, xq, nbt);
   }
+}
+
+
+/* Vectorized 4-streams-in-1-WG HC combine + RMSNorm + Q8_0 quant (grid (1, T), block 256).
+ * Loads c ONCE into registers across all 4 streams; 128-bit float4 a/c/nw/res_next + 64-bit packed u64 xq. */
+static LDS float hc_f4_red[4u][8u];
+
+static inline __attribute__((always_inline)) void hc_norm_rn_f4_body(
+    const G float *a, const G float *c, const G float *inj, float escale, G float *res_next,
+    const G float *nw, G float *xn, G u8 *xq, float eps, u32 as, u32 cs, u32 is, u32 rs, u32 xs, u32 qs,
+    const int use_nt) {
+  a = TOKC(a, as);
+  c = c ? TOKC(c, cs) : c;
+  inj = TOKC(inj, is);
+  res_next = TOK(res_next, rs);
+  xn = TOK(xn, xs);
+  xq = TOK(xq, qs);
+
+  const u32 t0 = tid(), wid = t0 >> 5, l = lane();
+  const u32 g = l >> 2, ii = l & 3u;
+  const u32 b = wid * 8u + g;       /* Q8 block 0..63 within stream */
+  const u32 e0 = b * 32u + 8u * ii; /* element offset 0..2040 within stream (8-elem aligned) */
+
+  f32x4 c0 = (f32x4)(0.0f), c1 = (f32x4)(0.0f);
+  if (c) {
+    c0 = *(const G f32x4 *)(c + e0);
+    c1 = *(const G f32x4 *)(c + e0 + 4u);
+  }
+
+#pragma clang loop unroll(disable)
+  for (u32 s = 0u; s < HC_NH; s++) {
+    const float ws = c ? 2.0f * sigmoidf(inj[s] * escale) : 0.0f;
+    const G f32x4 *ap = (const G f32x4 *)(a + s * HC_N + e0);
+    const f32x4 a0 = use_nt ? __builtin_nontemporal_load(ap) : ap[0];
+    const f32x4 a1 = use_nt ? __builtin_nontemporal_load(ap + 1u) : ap[1];
+    const f32x4 v0 = c ? (a0 + c0 * ws) : a0;
+    const f32x4 v1 = c ? (a1 + c1 * ws) : a1;
+    if (c) {
+      G f32x4 *rp = (G f32x4 *)(res_next + s * HC_N + e0);
+      if (use_nt) {
+        __builtin_nontemporal_store(v0, rp);
+        __builtin_nontemporal_store(v1, rp + 1u);
+      } else {
+        rp[0] = v0;
+        rp[1] = v1;
+      }
+    }
+    float ss = v0.x * v0.x + v0.y * v0.y + v0.z * v0.z + v0.w * v0.w
+             + v1.x * v1.x + v1.y * v1.y + v1.z * v1.z + v1.w * v1.w;
+    ss = wave_sum_all(ss);
+    if (l == 0u) hc_f4_red[s][wid] = ss;
+    lbarrier();
+    const float tot = ((hc_f4_red[s][0] + hc_f4_red[s][1]) + (hc_f4_red[s][2] + hc_f4_red[s][3]))
+                    + ((hc_f4_red[s][4] + hc_f4_red[s][5]) + (hc_f4_red[s][6] + hc_f4_red[s][7]));
+    const float r = 1.0f / __builtin_sqrtf(tot * (1.0f / (float)HC_N) + eps);
+    if (t0 == 0u) xn[s] = r;
+
+    const G f32x4 *np = (const G f32x4 *)(nw + s * HC_N + e0);
+    const f32x4 y0 = (v0 * r) * np[0];
+    const f32x4 y1 = (v1 * r) * np[1];
+
+    float am = __builtin_fmaxf(__builtin_fmaxf(__builtin_fabsf(y0.x), __builtin_fabsf(y0.y)),
+                               __builtin_fmaxf(__builtin_fabsf(y0.z), __builtin_fabsf(y0.w)));
+    am = __builtin_fmaxf(am, __builtin_fmaxf(__builtin_fmaxf(__builtin_fabsf(y1.x), __builtin_fabsf(y1.y)),
+                                             __builtin_fmaxf(__builtin_fabsf(y1.z), __builtin_fabsf(y1.w))));
+    am = __builtin_fmaxf(am, I2F(__builtin_amdgcn_update_dpp(F2I(am), F2I(am), 0xB1, 0xF, 0xF, false)));
+    am = __builtin_fmaxf(am, I2F(__builtin_amdgcn_update_dpp(F2I(am), F2I(am), 0x4E, 0xF, 0xF, false)));
+    const float d = am / 127.0f;
+    const float inv_d = d != 0.0f ? (1.0f / d) : 0.0f;
+
+    int q0 = (int)__builtin_roundf(y0.x * inv_d); q0 = q0 > 127 ? 127 : (q0 < -127 ? -127 : q0);
+    int q1 = (int)__builtin_roundf(y0.y * inv_d); q1 = q1 > 127 ? 127 : (q1 < -127 ? -127 : q1);
+    int q2 = (int)__builtin_roundf(y0.z * inv_d); q2 = q2 > 127 ? 127 : (q2 < -127 ? -127 : q2);
+    int q3 = (int)__builtin_roundf(y0.w * inv_d); q3 = q3 > 127 ? 127 : (q3 < -127 ? -127 : q3);
+    int q4 = (int)__builtin_roundf(y1.x * inv_d); q4 = q4 > 127 ? 127 : (q4 < -127 ? -127 : q4);
+    int q5 = (int)__builtin_roundf(y1.y * inv_d); q5 = q5 > 127 ? 127 : (q5 < -127 ? -127 : q5);
+    int q6 = (int)__builtin_roundf(y1.z * inv_d); q6 = q6 > 127 ? 127 : (q6 < -127 ? -127 : q6);
+    int q7 = (int)__builtin_roundf(y1.w * inv_d); q7 = q7 > 127 ? 127 : (q7 < -127 ? -127 : q7);
+
+    const u32 lo4 = ((u32)(u8)(i8)q0) | (((u32)(u8)(i8)q1) << 8) | (((u32)(u8)(i8)q2) << 16) | (((u32)(u8)(i8)q3) << 24);
+    const u32 hi4 = ((u32)(u8)(i8)q4) | (((u32)(u8)(i8)q5) << 8) | (((u32)(u8)(i8)q6) << 16) | (((u32)(u8)(i8)q7) << 24);
+    const unsigned long long pack8 = ((unsigned long long)hi4 << 32) | (unsigned long long)lo4;
+    const u32 sb = s * 64u + b;
+    *(G unsigned long long *)(xq + sb * 32u + 8u * ii) = pack8;
+
+    u32 asum = (u32)(q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7);
+    asum += (u32)__builtin_amdgcn_update_dpp((int)asum, (int)asum, 0xB1, 0xF, 0xF, false);
+    asum += (u32)__builtin_amdgcn_update_dpp((int)asum, (int)asum, 0x4E, 0xF, 0xF, false);
+    if (ii == 0u) ((G float *)(xq + 32u * 256u))[sb] = d;
+    if (ii == 1u) ((G u32 *)(xq + 36u * 256u))[sb] = asum;
+  }
+}
+
+KERNEL ie_hc_norm_rn_f4(const G float *a, const G float *c, const G float *inj, float escale, G float *res_next,
+                        const G float *nw, G float *xn, G u8 *xq, float eps, u32 as, u32 cs, u32 is, u32 rs, u32 xs,
+                        u32 qs) {
+  hc_norm_rn_f4_body(a, c, inj, escale, res_next, nw, xn, xq, eps, as, cs, is, rs, xs, qs, 0);
+}
+
+KERNEL ie_hc_norm_rn_f4_nt(const G float *a, const G float *c, const G float *inj, float escale, G float *res_next,
+                           const G float *nw, G float *xn, G u8 *xq, float eps, u32 as, u32 cs, u32 is, u32 rs, u32 xs,
+                           u32 qs) {
+  hc_norm_rn_f4_body(a, c, inj, escale, res_next, nw, xn, xq, eps, as, cs, is, rs, xs, qs, 1);
 }
 
 /* Grid n / 32, block 256, T = 1; lo has 256 values (the w_up GEMV: nb = 8, one block per lane, 8 lanes per row) and

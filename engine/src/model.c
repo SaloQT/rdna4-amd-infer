@@ -3854,7 +3854,7 @@ static int qwen4_moe_block(gb *B, const model *m, const layer *L, int hn, int hq
   int rl = matvec(B, &L->wr, hn, hq, "router", NULL, -1);
   int rt = new_buf(g, "route", 2u * K * 4u);
   o = emit(B, OP_MOE_ROUTE, rl, rt, -1), o->n = m->n_exp, o->nh = K, o->v = NULL;
-  int gu = -1, gq = -1, sh_gated = -1;
+  int gu = -1, gq = -1, sh_raw = -1, sh_gated = -1;
   if (m->sff) {
     if (L->wgu.rows) {
       gu = matvec(B, &L->wgu, hn, hq, "sh_gate_up", NULL, -1);
@@ -3869,7 +3869,7 @@ static int qwen4_moe_block(gb *B, const model *m, const layer *L, int hn, int hq
     use_last(B, hq);
   }
   if (m->sff) {
-    int sh_raw = matvec(B, &L->wdown, gu, gq, "sh_raw", NULL, -1);
+    sh_raw = matvec(B, &L->wdown, gu, gq, "sh_raw", NULL, -1);
     sh_gated = new_buf(g, "sh_gated", dim * 4u);
     o = emit(B, OP_SHEXP_GATE, sh_raw, sh_gated, hn);
     o->n = dim, o->v = &L->shexp_gate;
@@ -3893,6 +3893,7 @@ static int qwen4_moe_block(gb *B, const model *m, const layer *L, int hn, int hq
   int xo = new_buf(g, "ffn_out", dim * 4u);
   o = emit(B, OP_MOE_SUM, yd, xo, rt), o->n = dim, o->nh = K, o->res = sh_gated;
   if (sh_gated >= 0) use_last(B, sh_gated);
+  if (sh_raw >= 0) use_last(B, sh_raw);
   use_last(B, mq); /* hip.c ie_gexp_dnl: the down GEMV's workgroups still read it while the sums are written */
   return xo;
 }

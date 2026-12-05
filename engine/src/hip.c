@@ -324,6 +324,8 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_Q4_ROUTER_ROUTE, /* decode: fused router f32 GEMV + moe_route (qwen4_router_fuse) */
        K_GDN_WY_BF16, K_GDN_SEQ_BF16, /* gfx11: single-pass BF16 WMMA GDN WY + seq */
        K_GEMM_F32_BF16, K_GEMM_F32_BF16P, /* gfx11: 256x32 BF16 / BF16-pair WMMA F32 GEMM */
+       K_GEMM_X8_F16W, K_MOE_SUM_F16V4, K_MOE_SUM_F32V4, K_SHEXP_DOT, /* ScatterMoE FP16 + fused shexp gate */
+       K_HC_NORM_RN_F4, K_HC_NORM_RN_F4_NT, /* vectorized 4-stream-in-1-WG HC norm */
        K_SALUKI_LORA_B, K_SALUKI_IQ2XXS_TR8, K_SALUKI_ATTN_LONG_MP, K_SALUKI_IQ1S_Q8_TR8, K_SALUKI_GDN1P,
        K_SALUKI_IQ2S_TR8, K_SALUKI_IQ1S_TR8, K_SALUKI_IQ1S_DOWN_TR8, K_SALUKI_LORA_B_T32, K_SALUKI_IQ2XXS_TR9,
        K_SALUKI_LORA_A_T4, K_SALUKI_LORA_A_T1, K_SALUKI_LORA_A_V4,
@@ -488,6 +490,8 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_q4_router_route",
                "ie_gdn_wy_bf16", "ie_gdn_seq_bf16",
                "ie_gemm_f32_bf16", "ie_gemm_f32_bf16p",
+               "ie_gemm_x8_f16w", "ie_moe_sum_f16v4", "ie_moe_sum_f32v4", "ie_shexp_dot",
+               "ie_hc_norm_rn_f4", "ie_hc_norm_rn_f4_nt",
                "ie_saluki_lora_b", "ie_saluki_iq2xxs_tr8_r4", "ie_saluki_attn_long_mp", "ie_saluki_iq1s_q8_tr8", "ie_saluki_gdn1p",
                "ie_saluki_iq2s_tr8", "ie_saluki_iq1s_tr8", "ie_saluki_iq1s_down_tr8", "ie_saluki_lora_b_t32", "ie_saluki_iq2xxs_tr9",
                "ie_saluki_lora_a_t4", "ie_saluki_lora_a_t1", "ie_saluki_lora_a_v4",
@@ -836,6 +840,8 @@ typedef struct {
   size_t hc_sq_bytes;
   int hc_rn_buf, hc_xn_buf;
   void *hc_rn_nw;
+  int moe_f16_buf, shexp_raw_buf, shexp_sg_buf;
+  void *shexp_raw_ptr, *shexp_sg_ptr;
   /* decode weight prefetch (pf_step): -1 off, 0 not yet, 1 recording a one-token step's weight reads, 2 on */
   int pf_state;
   u32 pf_ns, pf_cap, pf_lastk;
@@ -3292,7 +3298,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_hadq = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
     }
-    if (i == K_ATTN_DEC_F16 || i == K_EMBED_Q8_T || i == K_GEXP_DNL_R4T || i == K_HC_UPMIX_T || i == K_HC_NORM_RN_T || i == K_HC_UPMIX_RN_T || i == K_PF_RUN || i == K_GEMM_Q8W64 || i == K_GEMM_X8_GUL || i == K_GEXP_VT || i == K_GEMV_Q8_XT8 || i == K_GEMV_Q8_XT16 || i == K_GDN_PREP_RING_S || i == K_ATTN_FA_FAST || i == K_GEMM_F32_T64 || i == K_GEMM_Q8W64_K4 || i == K_GEXP_GUL || i == K_GEXP_DNL || i == K_GDN1_T1 || i == K_GDN1_T1_V6_F16R || i == K_GDN1_T1_V6_F16R_T || i == K_HC_NORM_DOWN || i == K_HC_POST_X || i == K_Q4_SHEXP_DOWN || i == K_GDN_WY_BF16 || i == K_GDN_SEQ_BF16 || i == K_GEMM_F32_BF16 || i == K_GEMM_F32_BF16P || i == K_Q4_ROUTER_ROUTE) { /* optional: without them, one launch per token / the GEMM and mix apart */
+    if (i == K_ATTN_DEC_F16 || i == K_EMBED_Q8_T || i == K_GEXP_DNL_R4T || i == K_HC_UPMIX_T || i == K_HC_NORM_RN_T || i == K_HC_UPMIX_RN_T || i == K_PF_RUN || i == K_GEMM_Q8W64 || i == K_GEMM_X8_GUL || i == K_GEXP_VT || i == K_GEMV_Q8_XT8 || i == K_GEMV_Q8_XT16 || i == K_GDN_PREP_RING_S || i == K_ATTN_FA_FAST || i == K_GEMM_F32_T64 || i == K_GEMM_Q8W64_K4 || i == K_GEXP_GUL || i == K_GEXP_DNL || i == K_GDN1_T1 || i == K_GDN1_T1_V6_F16R || i == K_GDN1_T1_V6_F16R_T || i == K_HC_NORM_DOWN || i == K_HC_POST_X || i == K_Q4_SHEXP_DOWN || i == K_GDN_WY_BF16 || i == K_GDN_SEQ_BF16 || i == K_GEMM_F32_BF16 || i == K_GEMM_F32_BF16P || i == K_GEMM_X8_F16W || i == K_MOE_SUM_F16V4 || i == K_MOE_SUM_F32V4 || i == K_SHEXP_DOT || i == K_HC_NORM_RN_F4 || i == K_HC_NORM_RN_F4_NT || i == K_Q4_ROUTER_ROUTE) { /* optional: without them, one launch per token / the GEMM and mix apart */
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -4974,6 +4980,9 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
   }
   b->hc_rn_buf = -1;
   b->hc_xn_buf = -1;
+  b->moe_f16_buf = -1;
+  b->shexp_raw_buf = -1;
+  b->shexp_sg_buf = -1;
   route_stats_init(b);
   return &b->base;
 }
@@ -7205,9 +7214,23 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             }
           }
           if ((kind == (u32)MAT_Q8 || kind == IE_KIND_Q8T) && b->k[K_GEMM_X8] && !mk.rec && nb % 8u == 0u && gemm_x8_on()) {
+            static int moe_f16 = -1;
+            if (moe_f16 < 0) moe_f16 = !(getenv("IE_MOE_F16") && getenv("IE_MOE_F16")[0] == '0');
             u32 ns = x8_split(nb, T);
             ta[8] = &ns;
-            launch_t(b, K_GEMM_X8, (rows + IE_X8_WR - 1u) / IE_X8_WR, m->n_exp * ns, ta);
+            const int can_f16 = moe_f16 && b->k[K_GEMM_X8_F16W] && b->k[K_MOE_SUM_F16V4] && i + 1u < g->n_ops &&
+                                g->ops[i + 1u].kind == OP_MOE_SUM && g->ops[i + 1u].a == o->b &&
+                                !o->boff && !g->ops[i + 1u].aoff && (rows & 3u) == 0u && (bs & 7u) == 0u &&
+                                g->bufs[o->b].stride == K * bs && g->ops[i + 1u].n == rows &&
+                                (g->bufs[g->ops[i + 1u].b].stride & 15u) == 0u;
+            if (can_f16) {
+              u32 bs_f16 = bs >> 1u;
+              ta[12] = &bs_f16;
+              b->moe_f16_buf = o->b;
+              launch_t(b, K_GEMM_X8_F16W, (rows + IE_X8_WR - 1u) / IE_X8_WR, m->n_exp * ns, ta);
+            } else {
+              launch_t(b, K_GEMM_X8, (rows + IE_X8_WR - 1u) / IE_X8_WR, m->n_exp * ns, ta);
+            }
             break;
           }
           if (b->ink_iq4_wave && kind == (u32)MAT_IQ4NL) {
@@ -7361,11 +7384,31 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           ie_die("OP_MOE_SUM: exp_down capped to %u rows (T=%u) without bit 113 scatter", g->bufs[o->a].rows, T);
         u32 K = o->nh;
         u32 ys = g->bufs[o->a].stride, os = g->bufs[o->b].stride, rts = g->bufs[o->c].stride, rs = o->res >= 0 ? g->bufs[o->res].stride : 0u;
-        void *args[] = {&A, &B, &C, &R, &n, &K, &ys, &os, &rts, &rs};
-        if (b->k[K_INK_MOE_SUM] && mk_ok_k(K_INK_MOE_SUM) && (n & 3u) == 0u && (ys & 15u) == 0u && (os & 15u) == 0u && (!R || (rs & 15u) == 0u)) {
-          launch_t(b, K_INK_MOE_SUM, ((n >> 2u) + 255u) / 256u, T, args);
+        void *SG = NULL;
+        if (b->shexp_sg_buf >= 0 && o->res == b->shexp_sg_buf) {
+          R = b->shexp_raw_ptr;
+          rs = g->bufs[b->shexp_raw_buf].stride;
+          SG = b->shexp_sg_ptr;
+          b->shexp_sg_buf = -1;
+          b->shexp_raw_buf = -1;
+        }
+        const int use_f16 = (b->moe_f16_buf >= 0 && o->a == b->moe_f16_buf && b->k[K_MOE_SUM_F16V4]);
+        if (use_f16) {
+          b->moe_f16_buf = -1;
+          ys >>= 1u;
+          void *args4[] = {&A, &B, &C, &R, &SG, &n, &K, &ys, &os, &rts, &rs};
+          launch_t(b, K_MOE_SUM_F16V4, ((n >> 2u) + 255u) / 256u, T, args4);
+        } else if ((SG || T > 1u) && b->k[K_MOE_SUM_F32V4] && !mk.rec && (n & 3u) == 0u &&
+                   (ys & 15u) == 0u && (os & 15u) == 0u && (!R || (rs & 15u) == 0u)) {
+          void *args4[] = {&A, &B, &C, &R, &SG, &n, &K, &ys, &os, &rts, &rs};
+          launch_t(b, K_MOE_SUM_F32V4, ((n >> 2u) + 255u) / 256u, T, args4);
         } else {
-          launch_t(b, K_MOE_SUM, elem_groups, T, args);
+          void *args[] = {&A, &B, &C, &R, &n, &K, &ys, &os, &rts, &rs};
+          if (b->k[K_INK_MOE_SUM] && mk_ok_k(K_INK_MOE_SUM) && (n & 3u) == 0u && (ys & 15u) == 0u && (os & 15u) == 0u && (!R || (rs & 15u) == 0u)) {
+            launch_t(b, K_INK_MOE_SUM, ((n >> 2u) + 255u) / 256u, T, args);
+          } else {
+            launch_t(b, K_MOE_SUM, elem_groups, T, args);
+          }
         }
         break;
       }
@@ -8570,8 +8613,53 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
       }
       case OP_SHEXP_GATE: {
         u32 as = g->bufs[o->a].stride, cs = g->bufs[o->c].stride, bs = g->bufs[o->b].stride;
-        void *args[] = {&A, &C, &w0, &B, &n, &as, &cs, &bs};
-        launch_t(b, K_SHEXP_GATE, 1u, T, args);
+        static int shexp_tf = -1;
+        if (shexp_tf < 0) shexp_tf = !(getenv("IE_SHEXP_T_FUSE") && getenv("IE_SHEXP_T_FUSE")[0] == '0');
+        int can_dot = 0;
+        if (shexp_tf && T > 1u && !mk.rec && b->k[K_SHEXP_DOT] && b->k[K_MOE_SUM_F32V4] &&
+            (n & 3u) == 0u && (as & 15u) == 0u && (cs & 15u) == 0u && !o->aoff && !o->boff && !o->coff &&
+            (((uintptr_t)A) & 15u) == 0u && (((uintptr_t)C) & 15u) == 0u && (((uintptr_t)w0) & 15u) == 0u &&
+            g->bufs[o->b].size >= (size_t)T * 4u) {
+          const buf *ba = &g->bufs[o->a], *bb = &g->bufs[o->b];
+          if (!(ba->off < bb->off + bb->size && bb->off < ba->off + ba->size)) {
+            for (u32 k = i + 1u; k < g->n_ops && k <= i + 6u; k++) {
+              const op *ok = &g->ops[k];
+              if (ok->kind == OP_MOE_SUM && ok->res == o->b && ok->n == n &&
+                  (g->bufs[ok->b].stride & 15u) == 0u && (g->bufs[ok->a].stride & 15u) == 0u) {
+                const buf *bo = &g->bufs[ok->b];
+                if (!(bo->off < ba->off + ba->size && ba->off < bo->off + bo->size) &&
+                    !(bo->off < bb->off + bb->size && bb->off < bo->off + bo->size))
+                  can_dot = 1;
+                break;
+              }
+              if (ok->a == o->b || ok->c == o->b || ok->res == o->b || ok->gt == o->b) break;
+              const int outs[4] = {ok->b, ok->qo, ok->nout, ok->nq};
+              int clash = 0;
+              for (int oi = 0; oi < 4; oi++) {
+                if (outs[oi] < 0) continue;
+                const buf *bx = &g->bufs[outs[oi]];
+                if ((bx->off < ba->off + ba->size && ba->off < bx->off + bx->size) ||
+                    (bx->off < bb->off + bb->size && bb->off < bx->off + bx->size)) {
+                  clash = 1;
+                  break;
+                }
+              }
+              if (clash) break;
+            }
+          }
+        }
+        if (can_dot) {
+          u32 TT = T;
+          void *da[] = {&C, &w0, &B, &n, &cs, &TT};
+          b->shexp_raw_buf = o->a;
+          b->shexp_sg_buf = o->b;
+          b->shexp_raw_ptr = A;
+          b->shexp_sg_ptr = B;
+          launch(b, K_SHEXP_DOT, (T + 7u) / 8u, da);
+        } else {
+          void *args[] = {&A, &C, &w0, &B, &n, &as, &cs, &bs};
+          launch_t(b, K_SHEXP_GATE, 1u, T, args);
+        }
         break;
       }
       case OP_PLE_GATE: {
@@ -11982,10 +12070,21 @@ static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
         }
       }
       if (can_rn) {
+        static int hc_f4 = -1;
+        if (hc_f4 < 0) { const char *e = getenv("IE_HC_NORM_F4"); hc_f4 = (e && *e) ? atoi(e) : 2; }
         b->hc_rn_buf = o->b;
         b->hc_xn_buf = on->b;
         b->hc_rn_nw = NW;
-        launch_t(b, K_HC_NORM_RN_T, on->nh, T, args);
+        const int can_f4 = hc_f4 > 0 && b->k[K_HC_NORM_RN_F4] && (as & 15u) == 0u && (cs & 15u) == 0u &&
+                           (rs & 15u) == 0u && (qs & 7u) == 0u && (((uintptr_t)A) & 15u) == 0u &&
+                           (!C || (((uintptr_t)C) & 15u) == 0u) && (((uintptr_t)RN) & 15u) == 0u &&
+                           (((uintptr_t)NW) & 15u) == 0u && (((uintptr_t)XQ) & 7u) == 0u;
+        if (can_f4) {
+          const int kf4 = (hc_f4 == 2 && b->k[K_HC_NORM_RN_F4_NT]) ? K_HC_NORM_RN_F4_NT : K_HC_NORM_RN_F4;
+          launch_t(b, kf4, 1u, T, args);
+        } else {
+          launch_t(b, K_HC_NORM_RN_T, on->nh, T, args);
+        }
       } else {
         b->hc_xn_buf = -1;
         launch_t(b, K_HC_NORM_T, on->nh, T, args);
