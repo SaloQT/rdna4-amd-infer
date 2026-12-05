@@ -16,7 +16,7 @@ OUT = os.path.join(LAB, "src", "dashboard_html.h")
 with open(SRC, "r", encoding="utf-8") as f:
     html = f.read()
 
-lit = json.dumps(html, ensure_ascii=True)
+lit = json.dumps(html, ensure_ascii=False)  # raw UTF-8 bytes: no \uXXXX that a C literal could split
 inner = lit[1:-1]  # without the surrounding quotes json.dumps added
 chunks = []
 i = 0

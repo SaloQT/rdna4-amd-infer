@@ -221,6 +221,7 @@ static struct {
   pthread_mutex_t m;
   uint64_t reqs, tok_in, tok_out;
   double tok_s_sum;
+  double v_free_mb, v_total_mb; /* sampled on the engine thread, read under m */
   uint32_t n_rate, head, n;
   stat_req ring[STAT_RING];
 } ST = {.m = PTHREAD_MUTEX_INITIALIZER};
@@ -234,12 +235,13 @@ static struct {
 } LV = {.m = PTHREAD_MUTEX_INITIALIZER};
 
 /* VRAM in MB, sampled by the engine thread only (all HIP calls stay on it) */
-static double V_FREE_MB, V_TOTAL_MB;
 static void stats_sample_vram(void) {
   size_t fb = 0, tb = 0;
   gpu_vis_mem_info(&fb, &tb); /* zeros on the CPU backend */
-  V_FREE_MB = (double)fb / 1048576.0;
-  V_TOTAL_MB = (double)tb / 1048576.0;
+  pthread_mutex_lock(&ST.m);
+  ST.v_free_mb = (double)fb / 1048576.0;
+  ST.v_total_mb = (double)tb / 1048576.0;
+  pthread_mutex_unlock(&ST.m);
 }
 
 static void stats_record(const job *j, const gen_stats *st, uint32_t n_gen) {
@@ -325,21 +327,21 @@ static void reply_stats(int fd) {
   pthread_mutex_lock(&ST.m);
   reqs = ST.reqs, tin = ST.tok_in, tout = ST.tok_out, sum = ST.tok_s_sum;
   nrate = ST.n_rate, head = ST.head, n = ST.n;
+  const double vfree = ST.v_free_mb, vtotal = ST.v_total_mb;
   memcpy(ring, ST.ring, sizeof ring);
   pthread_mutex_unlock(&ST.m);
   int qn, busy;
   pthread_mutex_lock(&QM);
   qn = QN, busy = BUSY;
   pthread_mutex_unlock(&QM);
-  size_t fb = (size_t)(V_FREE_MB * 1048576.0), tb = (size_t)(V_TOTAL_MB * 1048576.0); /* engine thread sampled */
 
   sbuf b = {0};
   sb_puts(&b, "{\"model\":");
   sb_json_str(&b, MODEL_ID, strlen(MODEL_ID));
   sb_printf(&b, ",\"ctx\":%u,\"uptime_s\":%ld,\"backend\":", O.ctx, (long)(time(NULL) - T_START));
   sb_json_str(&b, O.backend, strlen(O.backend));
-  sb_printf(&b, ",\"dspark\":%d,\"vision\":%d", O.dspark ? 1 : 0, O.mmproj ? 1 : 0);
-  sb_printf(&b, ",\"vram_free_mb\":%.0f,\"vram_total_mb\":%.0f", (double)fb / 1048576.0, (double)tb / 1048576.0);
+  sb_printf(&b, ",\"dspark\":%d,\"draft\":%u,\"vision\":%d", O.dspark ? 1 : 0, O.draft, O.mmproj ? 1 : 0);
+  sb_printf(&b, ",\"vram_free_mb\":%.0f,\"vram_total_mb\":%.0f", vfree, vtotal);
   int lact;
   uint32_t lprompt = 0, lout = 0;
   double lt0 = 0, ltf = 0;
@@ -348,7 +350,7 @@ static void reply_stats(int fd) {
   pthread_mutex_unlock(&LV.m);
   const double now = mono_s();
   double live_rate = 0.0, live_ttft = 0.0;
-  if (lact && ltf > 0) {
+  if (lact && ltf > 0 && now > ltf) {
     live_rate = lout > 1u ? (double)(lout - 1u) / (now - ltf) : 0.0;
     live_ttft = (ltf - lt0) * 1e3;
   }
@@ -1583,6 +1585,7 @@ typedef struct {
   int has_len, chunked, expect100, agent;
   size_t len;
   char auth[512];
+  char query[256]; /* the ?key=... part of the path (the dashboard's API key) */
 } request;
 
 /* Read the head and the body. 0: ok; otherwise the HTTP code to send. */
@@ -1604,7 +1607,10 @@ static int read_request(int fd, request *r) {
   const size_t head_n = (size_t)(he - buf) + 4;
   if (sscanf(buf, "%15s %255s", r->method, r->path) != 2) { free(buf); return 400; }
   char *q = strchr(r->path, '?');
-  if (q) *q = 0;
+  if (q) {
+    snprintf(r->query, sizeof r->query, "%s", q + 1);
+    *q = 0;
+  }
   for (char *line = strstr(buf, "\r\n"); line; line = strstr(line, "\r\n")) {
     line += 2;
     char *colon = strchr(line, ':'), *eol = strstr(line, "\r\n");
@@ -1649,6 +1655,28 @@ static int same_secret(const char *a, const char *b) {
   unsigned char d = na != nb;
   for (size_t i = 0; i < na; i++) d |= (unsigned char)(a[i] ^ b[i % (nb ? nb : 1)]);
   return d == 0;
+}
+
+/* The API key from Authorization: Bearer, or from ?key= (the dashboard page is
+ * opened once with the key in the URL and stores it for /stats). */
+static int request_key_ok(const request *r) {
+  if (!O.api_key) return 1;
+  if (!strncmp(r->auth, "Bearer ", 7) && same_secret(r->auth + 7, O.api_key)) return 1;
+  const char *q = r->query;
+  while (*q) {
+    if (!strncmp(q, "key=", 4)) {
+      char key[256];
+      size_t n = strcspn(q + 4, "&");
+      if (n >= sizeof key) n = sizeof key - 1;
+      memcpy(key, q + 4, n);
+      key[n] = 0;
+      return same_secret(key, O.api_key);
+    }
+    q = strchr(q, '&');
+    if (!q) break;
+    q++;
+  }
+  return 0;
 }
 
 /* ---- R82 (H47a): opt-in segment-level FNV-64 BPE cache (IE_TOK_SEG_CACHE=1, default OFF) ----
@@ -2095,9 +2123,11 @@ static void *conn_main(void *arg) {
     const char *b = "{\"status\":\"ok\"}";
     http_reply(fd, 200, "application/json", b, strlen(b));
   } else if (!strcmp(p, "/stats")) {
-    reply_stats(fd);
+    if (!request_key_ok(&r)) http_error(fd, 401, "authentication_error", "missing or wrong API key (Authorization: Bearer KEY)");
+    else reply_stats(fd);
   } else if (!strcmp(p, "/dashboard") || !strcmp(p, "/dashboard/")) {
-    http_reply(fd, 200, "text/html; charset=utf-8", DASHBOARD_HTML, sizeof DASHBOARD_HTML - 1);
+    if (!request_key_ok(&r)) http_error(fd, 401, "authentication_error", "missing or wrong API key (open /dashboard?key=KEY)");
+    else http_reply(fd, 200, "text/html; charset=utf-8", DASHBOARD_HTML, sizeof DASHBOARD_HTML - 1);
   } else if (O.api_key && (strncmp(r.auth, "Bearer ", 7) || !same_secret(r.auth + 7, O.api_key))) {
     http_error(fd, 401, "authentication_error", "missing or wrong API key (Authorization: Bearer KEY)");
   } else if (!strcmp(p, "/models")) {

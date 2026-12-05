@@ -82,7 +82,7 @@
   <header>
     <span class="mark">ie</span>
     <h1><span class="dot" id="dot"></span><span id="model">ie-serve</span> <span id="ctx" style="color:var(--dim);font-weight:400"></span>
-      <span class="tag">RDNA4 · gfx1201 · ROCm 10.1</span></h1>
+      <span class="tag">RDNA4 · gfx1201</span></h1>
     <div class="badges">
       <span class="badge" id="b-backend">backend</span>
       <span class="badge" id="b-dspark">DSpark</span>
@@ -90,9 +90,9 @@
       <span class="badge" id="b-uptime">up 0s</span>
     </div>
     <div class="zoom" role="group" aria-label="Zoom">
-      <button type="button" id="z-out" title="Kleiner">A−</button>
-      <button type="button" id="z-reset" title="Zurück auf 100 %">100%</button>
-      <button type="button" id="z-in" title="Größer">A+</button>
+      <button type="button" id="z-out" title="Smaller">A−</button>
+      <button type="button" id="z-reset" title="Reset to 100%">100%</button>
+      <button type="button" id="z-in" title="Larger">A+</button>
     </div>
   </header>
 
@@ -204,6 +204,19 @@ document.querySelectorAll(".tabs button[data-tab]").forEach(b => b.addEventListe
 }));
 
 let last = null;
+/* API key: opening /dashboard?key=KEY stores it for the /stats poll. */
+let DASH_KEY = "";
+try { DASH_KEY = sessionStorage.getItem("ie-dash-key") || ""; } catch (e) {}
+{
+  const u = new URL(location.href);
+  const k = u.searchParams.get("key");
+  if (k) {
+    DASH_KEY = k;
+    try { sessionStorage.setItem("ie-dash-key", k); } catch (e) {}
+    u.searchParams.delete("key");
+    history.replaceState(null, "", u.pathname + (u.search ? u.search : ""));
+  }
+}
 /* Zoom: CSS zoom on .wrap with the max-width divided by it, so the layout
  * reflows like browser zoom (no horizontal scroll) and the canvases stay
  * crisp because draw() multiplies the pixel ratio by ZOOM. Persisted in
@@ -243,7 +256,13 @@ function applyZoom() {
 async function tick() {
   let s;
   try {
-    const r = await fetch("/stats", {cache:"no-store"});
+    const r = await fetch("/stats", {cache: "no-store", headers: DASH_KEY ? {Authorization: "Bearer " + DASH_KEY} : {}});
+    if (r.status === 401) {
+      $("dot").className = "dot bad";
+      $("b-uptime").textContent = "API key";
+      $("dec-sub").textContent = "open /dashboard?key=KEY";
+      return;
+    }
     if (!r.ok) throw new Error(r.status);
     s = await r.json();
   } catch (e) {
@@ -309,7 +328,7 @@ async function tick() {
   const big = reqs.filter(r => r.in >= 128 && r.pre_tok_s > 0);
   $("s-preavg").textContent = big.length ? (fmt1(big.reduce((a, r) => a + r.pre_tok_s, 0) / big.length) + " tok/s (" + big.length + ")") : "no long prompt yet";
   $("s-vram").textContent = s.vram_total_mb ? (fmtInt(s.vram_free_mb) + " / " + fmtInt(s.vram_total_mb) + " MB") : "–";
-  $("s-dspark").textContent = s.dspark ? "on (draft 5)" : "off";
+  $("s-dspark").textContent = s.dspark ? ("on (draft " + (s.draft || 0) + ")") : "off";
   $("s-vision").textContent = s.vision ? "on" : "off";
 
   const decVals = reqs.map(r => r.tok_s || 0);
@@ -328,7 +347,7 @@ async function tick() {
   }
   $("ticker").textContent = liveOn
     ? ("live · " + fmtInt(live.out) + " tokens at " + fmt1(live.tok_s) + " tok/s")
-    : (lastR ? (fmtUp(lastR.t) + " ago · " + fmtInt(lastR.in) + "→" + fmtInt(lastR.out) + " tokens · " + fmt1(lastR.tok_s) + " tok/s · " + fmtInt(lastR.ttft_ms) + " ms TTFT") : "no request yet");
+    : (lastR ? (fmtUp(Math.max(0, s.uptime_s - lastR.t)) + " ago · " + fmtInt(lastR.in) + "→" + fmtInt(lastR.out) + " tokens · " + fmt1(lastR.tok_s) + " tok/s · " + fmtInt(lastR.ttft_ms) + " ms TTFT") : "no request yet");
 }
 
 addEventListener("resize", redraw);
