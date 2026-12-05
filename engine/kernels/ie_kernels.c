@@ -5219,6 +5219,133 @@ KERNEL ie_attn_pfg(const G float *q, const G kvt *kc, const G kvt *vc, G float *
 static LDS f16 fa_k[FA_NB * FA_KS];
 static LDS f16 fa_vt[FA_DC * FA_VS];
 static LDS f16 fa_p[8u][16u * FA_VS];
+#if defined(__GFX11__)
+/* gfx11: the same body on the native WMMA layouts. K, V^T and P are read from LDS as gfx11 operands (lane l: row
+ * l % 16 with all 16 K elements), S and O stay in the gfx11 C/D layout (element v: row 2 v + l / 16), and only Q, held
+ * in the gfx12 A layout (half the registers), is widened once per k-step for both S tiles (iwc_ab4). The products and
+ * their K order are those of the gfx12 body through ie_wmma_compat.h, so the results are bitwise the same. */
+static inline __attribute__((always_inline)) iwc_h16 fa11_ld(const LDSP f16 *p) { /* 16 halves, 16-byte aligned */
+  const h8 a = *(const LDSP h8 *)p, b = *(const LDSP h8 *)(p + 8);
+  return __builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+}
+static inline __attribute__((always_inline)) void attn_fa_body(const G float *q, const G kvt *kc, const G kvt *vc, G float *out,
+                                                              u32 pos0, u32 hd, u32 n_head, u32 n_kv, const G float *gate,
+                                                              u32 gstride, u32 qs, u32 os, u32 gs, u32 T, const int sw, u32 win,
+                                                              u32 len, const G float *sinks) {
+  const u32 ga = n_head / n_kv, ngroups = (ga + 7u) / 8u; /* 8 waves: heads 8 gsub .. 8 gsub + 7 */
+  const u32 ntile = (T + 15u) / 16u, nparts = (hd + FA_DC - 1u) / FA_DC;
+  const u32 tile = wgid() % ntile, part = (wgid() / ntile) % nparts;
+  const u32 gsub = (wgid() / (ntile * nparts)) % ngroups, kh = wgid() / (ntile * nparts * ngroups), t0 = 16u * tile;
+  const u32 kvd = n_kv * hd, w = tid() >> 5, l = lane(), hl = l >> 4, rl = l & 15u;
+  const u32 nks = hd / 16u, h = kh * ga + 8u * gsub + w, c0 = part * FA_DC, nc = hd - c0 < FA_DC ? hd - c0 : FA_DC;
+  const int on = 8u * gsub + w < ga; /* wave-uniform */
+  const u32 tlast = t0 + 15u < T ? t0 + 15u : T - 1u, kend = pos0 + tlast + 1u; /* keys 0 .. kend - 1 */
+  const float scale = 1.0f / __builtin_sqrtf((float)hd);
+  /* Q (scaled, fp16) in the A layout: token t0 + rl, elements 16 ks + 8 hl .. + 7 */
+  h8 qa[16];
+  {
+    const u32 tq = t0 + rl < T ? t0 + rl : T - 1u;
+    const G float *qr = (const G float *)((const G u8 *)q + (unsigned long)tq * qs) + h * hd;
+#pragma unroll
+    for (u32 ks = 0; ks < 16u; ks++)
+      for (u32 e = 0; e < 8u; e++) qa[ks][e] = on && ks < nks ? (f16)(qr[16u * ks + 8u * hl + e] * scale) : (f16)0.0f;
+  }
+  v8f o[FA_DC / 16u], zero = (v8f)(0.0f);
+  float m[8], ls[8];
+#pragma unroll
+  for (u32 nt = 0; nt < FA_DC / 16u; nt++) o[nt] = zero;
+  for (u32 v = 0; v < 8u; v++) m[v] = -__builtin_inff(), ls[v] = 0.0f;
+  const u32 h4 = hd >> 2, n4 = FA_NB * h4, c4 = nc >> 2; /* float4 per key row, per block; of the part */
+  /* sw (flint): a window of win keys (win 0: all), key p in row p % len, sinks */
+  const u32 kbeg = sw && win && pos0 + t0 + 1u > win ? pos0 + t0 + 1u - win : 0u;
+  for (u32 kb = kbeg; kb < kend; kb += FA_NB) {
+    /* K (all of hd) and V (the part's columns) of keys kb .. kb + 31 to LDS (fp16); keys >= kend as zeros */
+    for (u32 i4 = tid(); i4 < n4; i4 += NT) {
+      const u32 r = i4 / h4, e4 = i4 - r * h4, p = kb + r;
+      f32x4 kv = (f32x4){0.0f, 0.0f, 0.0f, 0.0f};
+      if (p < kend) kv = KVLD4(kc, sw ? p % len : p, kh, e4);
+      LDSP f16 *kd = fa_k + r * FA_KS + 4u * e4;
+      kd[0] = (f16)kv.x, kd[1] = (f16)kv.y, kd[2] = (f16)kv.z, kd[3] = (f16)kv.w;
+    }
+    for (u32 i4 = tid(); i4 < FA_NB * c4; i4 += NT) {
+      const u32 r = i4 / c4, e4 = i4 - r * c4, p = kb + r;
+      f32x4 vv = (f32x4){0.0f, 0.0f, 0.0f, 0.0f};
+      if (p < kend) vv = KVLD4O(vc, sw ? p % len : p, kh, c0, e4);
+      fa_vt[(4u * e4 + 0u) * FA_VS + r] = (f16)vv.x;
+      fa_vt[(4u * e4 + 1u) * FA_VS + r] = (f16)vv.y;
+      fa_vt[(4u * e4 + 2u) * FA_VS + r] = (f16)vv.z;
+      fa_vt[(4u * e4 + 3u) * FA_VS + r] = (f16)vv.w;
+    }
+    barrier();
+    if (on) {
+      /* S = Q K^T: two 16 x 16 tiles (keys kb + 16 j + rl) */
+      v8f s[2] = {zero, zero};
+#pragma unroll
+      for (u32 ks = 0; ks < 16u; ks++)
+        if (ks < nks) {
+          const iwc_h16 qk = __builtin_bit_cast(iwc_h16, iwc_ab4(__builtin_bit_cast(iwc_u4, qa[ks])));
+#pragma unroll
+          for (u32 j = 0; j < 2u; j++)
+            s[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qk, fa11_ld(fa_k + (16u * j + rl) * FA_KS + 16u * ks), s[j]);
+        }
+      /* online softmax of rows 2 v + hl (tokens t0 + 2 v + hl) */
+      float c[8];
+#pragma unroll
+      for (u32 v = 0; v < 8u; v++) {
+        const u32 tp = pos0 + t0 + 2u * v + hl; /* this row's position */
+        const u32 k0 = kb + rl, k1 = kb + 16u + rl;
+        const int v0 = k0 <= tp && (!sw || !win || k0 + win > tp), v1 = k1 <= tp && (!sw || !win || k1 + win > tp);
+        const float s0 = v0 ? s[0][v] : -__builtin_inff(), s1 = v1 ? s[1][v] : -__builtin_inff();
+        float rm = __builtin_fmaxf(s0, s1);
+        for (u32 x = 1u; x < 16u; x <<= 1) rm = __builtin_fmaxf(rm, shfl_xor_f(rm, x)); /* the 16 lanes of the row */
+        const float mn = __builtin_fmaxf(m[v], rm);
+        /* sw: a row may have no key yet (its window starts later): then 0, not exp(-inf + inf) */
+        const float mz = sw && mn == -__builtin_inff() ? 0.0f : mn;
+        c[v] = __builtin_expf(m[v] - mz);
+        const float p0 = __builtin_expf(s0 - mz), p1 = __builtin_expf(s1 - mz);
+        ls[v] = ls[v] * c[v] + p0 + p1;
+        m[v] = mn;
+        LDSP f16 *pr = fa_p[w] + (2u * v + hl) * FA_VS;
+        pr[rl] = (f16)p0;
+        pr[16u + rl] = (f16)p1;
+      }
+      __asm__ volatile(IE_ASM_WAIT_DS ::: "memory"); /* this wave's P stores before its loads */
+      iwc_h16 pa[2];
+      for (u32 kk = 0; kk < 2u; kk++) pa[kk] = fa11_ld(fa_p[w] + rl * FA_VS + 16u * kk);
+#pragma unroll
+      for (u32 nt = 0; nt < FA_DC / 16u; nt++) {
+        if (16u * nt >= nc) continue;
+        for (u32 v = 0; v < 8u; v++) o[nt][v] *= c[v];
+#pragma unroll
+        for (u32 kk = 0; kk < 2u; kk++) {
+          o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa[kk], fa11_ld(fa_vt + (16u * nt + rl) * FA_VS + 16u * kk), o[nt]);
+        }
+      }
+    }
+    barrier();
+  }
+  if (on) {
+    float inv[8];
+    for (u32 v = 0; v < 8u; v++) {
+      float x = ls[v];
+      for (u32 s = 1u; s < 16u; s <<= 1) x += shfl_xor_f(x, s);
+      if (sw && sinks) x += __builtin_expf(sinks[h] - m[v]); /* the sink: in the denominator only */
+      inv[v] = 1.0f / x;
+    }
+#pragma unroll
+    for (u32 nt = 0; nt < FA_DC / 16u; nt++) {
+      if (16u * nt >= nc) continue;
+      for (u32 v = 0; v < 8u; v++) {
+        const u32 tk = t0 + 2u * v + hl, d = c0 + 16u * nt + rl;
+        if (tk >= T) continue;
+        float x = o[nt][v] * inv[v];
+        if (gate) x = x * sigmoidf(((const G float *)((const G u8 *)gate + (unsigned long)tk * gs))[h * gstride + d]);
+        ((G float *)((G u8 *)out + (unsigned long)tk * os))[h * hd + d] = x;
+      }
+    }
+  }
+}
+#else
 static inline __attribute__((always_inline)) void attn_fa_body(const G float *q, const G kvt *kc, const G kvt *vc, G float *out,
                                                               u32 pos0, u32 hd, u32 n_head, u32 n_kv, const G float *gate,
                                                               u32 gstride, u32 qs, u32 os, u32 gs, u32 T, const int sw, u32 win,
@@ -5339,6 +5466,7 @@ static inline __attribute__((always_inline)) void attn_fa_body(const G float *q,
     }
   }
 }
+#endif /* __GFX11__ */
 KERNEL ie_attn_fa(const G float *q, const G kvt *kc, const G kvt *vc, G float *out, u32 pos0, u32 hd, u32 n_head,
                   u32 n_kv, const G float *gate, u32 gstride, u32 qs, u32 os, u32 gs, u32 T) {
   attn_fa_body(q, kc, vc, out, pos0, hd, n_head, n_kv, gate, gstride, qs, os, gs, T, 0, 0u, 1u, 0);
