@@ -2,7 +2,8 @@
  * gfx12 layout swaps). One body (x8_gemm: X8_WR weight rows from rb, the pairs p0 .. p1 - 1) and two entries:
  *
  * ie_gemm_x8: by groups like ie_gexp_t, with its signature: group e = grid y (the pairs list[offs[e] .. offs[e + 1]),
- * or 0 .. np - 1 without a list), workgroup (grid x) = X8_WR rows. Pair p reads the Q8 row X + (p / xdiv) xs (40 nb
+ * or 0 .. np - 1 without a list; with a list, np > 1 splits each group's passes over np workgroups, grid y = groups
+ * np), workgroup (grid x) = X8_WR rows. Pair p reads the Q8 row X + (p / xdiv) xs (40 nb
  * bytes: quants, then nb f32 scales) and writes the floats Y + p ys, plus the row res + p rs when res. kind
  * IE_KIND_Q8T: the weights in the tiled layout (ie_q8t_blk, src/hip.c q8_tile_experts), else row-major.
  *
@@ -44,7 +45,7 @@ typedef int x8_v4i __attribute__((ext_vector_type(4)));
 static LDS u8 x8_q[2][X8_TP * X8_QS] __attribute__((aligned(16)));
 static LDS float x8_d[2][X8_KB * X8_TP] __attribute__((aligned(16))); /* [block][tile][half][e]: pair 16 j + 2 e + h */
 static inline __attribute__((always_inline)) void x8_gemm(const G u8 *qw, const G f16 *qs, const G u8 *X, G u8 *Y,
-                                                          u32 rows, u32 nb, const G u32 *list, u32 p0, u32 p1, u32 rb,
+                                                          u32 rows, u32 nb, const G u32 *list, u32 p0, u32 p1, u32 ps, u32 rb,
                                                           u32 xs, u32 ys, u32 xdiv, const G float *bias, const G u8 *res,
                                                           u32 rs, u32 tiled) {
   const u32 t0 = tid(), w = t0 >> 5, l = lane(), h = l >> 4, c = l & 15u;
@@ -60,7 +61,7 @@ static inline __attribute__((always_inline)) void x8_gemm(const G u8 *qw, const 
     wrow[i] = qw + bi * 32u;
     srow[i] = qs + bi;
   }
-  for (u32 pb = p0; pb < p1; pb += X8_TP) {
+  for (u32 pb = p0; pb < p1; pb += X8_TP * ps) { /* every ps-th pass from p0 */
     const u32 npp = p1 - pb < X8_TP ? p1 - pb : X8_TP;
     /* this thread's pieces of every stage: X8_NQ quant pieces and one scale, their source rows fixed for the pass */
     const G u8 *xq[X8_NQ];
@@ -180,17 +181,20 @@ static inline __attribute__((always_inline)) void x8_gemm(const G u8 *qw, const 
 }
 KERNEL ie_gemm_x8(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb, const G u32 *list,
                   const G u32 *offs, u32 np, u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind, const G u8 *res, u32 rs) {
-  const u32 e = list ? tokid() : 0u;
-  const u32 p0 = list ? offs[e] : 0u, p1 = list ? offs[e + 1u] : np;
+  /* with a list, np (0: 1) workgroups share each expert's row tile, workgroup q taking the passes q, q + np, ..:
+   * they run side by side (grid y = expert np + q), so a busy expert's tile is read once from memory for several
+   * passes and the L2 serves the rest */
+  const u32 ns = list && np ? np : 1u, e = list ? tokid() / ns : 0u, q = list ? tokid() % ns : 0u;
+  const u32 p0 = (list ? offs[e] : 0u) + q * X8_TP, p1 = list ? offs[e + 1u] : np;
   if (p0 >= p1 || wgid() * X8_WR >= rows) return; /* the whole workgroup */
   x8_gemm((const G u8 *)(qw0 + (unsigned long)e * qwn), (const G f16 *)(qs0 + (unsigned long)e * qsn), X, Y, rows, nb,
-          list, p0, p1, wgid() * X8_WR, xs, ys, xdiv, 0, res, rs, kind == IE_KIND_Q8T);
+          list, p0, p1, ns, wgid() * X8_WR, xs, ys, xdiv, 0, res, rs, kind == IE_KIND_Q8T);
 }
 KERNEL ie_gemm_q8w(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb, const G float *bias,
                    const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
   const u32 p0 = wgid() * (X8_TP * X8_NP), rb = tokid() * X8_WR;
   if (p0 >= T || rb >= rows) return; /* the whole workgroup */
   const u32 p1 = T - p0 < X8_TP * X8_NP ? T : p0 + X8_TP * X8_NP;
-  x8_gemm((const G u8 *)qw, qs, xq, (G u8 *)y, rows, nb, 0, p0, p1, rb, xs, 4u * ys, 1u, bias, (const G u8 *)res, 4u * rs, 0u);
+  x8_gemm((const G u8 *)qw, qs, xq, (G u8 *)y, rows, nb, 0, p0, p1, 1u, rb, xs, 4u * ys, 1u, bias, (const G u8 *)res, 4u * rs, 0u);
 }
 #endif

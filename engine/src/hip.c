@@ -1070,6 +1070,18 @@ static int gemm_x8_on(void) {
   if (on < 0) on = !(getenv("IE_GEMM_X8") && getenv("IE_GEMM_X8")[0] == '0');
   return on;
 }
+/* ie_gemm_x8 workgroups per expert row tile (each takes every ns-th pass, so a busy expert's passes run side by side
+ * and share its weights in the L2): 4 for the wide gate/up rows (nb 64 at Qwen4: chunk 1024 4.8% faster), 1 for
+ * short rows (down, nb 16: the split is slower). IE_X8_NS=N forces N (1..16). */
+static u32 x8_split(u32 nb) {
+  static int env = -1;
+  if (env < 0) {
+    const char *s = getenv("IE_X8_NS");
+    env = s ? atoi(s) : 0;
+    if (env < 0 || env > 16) env = 0;
+  }
+  return env ? (u32)env : nb >= 32u ? 4u : 1u;
+}
 #define IE_Q8W_TOK 32u /* tokens per workgroup of ie_gemm_q8w (X8_TP X8_NP) */
 /* ie_gemm_q8w for the dense MAT_Q8 matrices of a prompt chunk (gfx11 builds): on unless IE_GEMM_Q8W=0. Bitwise the
  * values of ie_gemm_q8r (both sum each (row, token) in block order), without the gfx12 layout swaps. */
@@ -6998,7 +7010,9 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           void *nul = NULL;
           void *ta[] = {&w0, &w1, &A, &B, &rows, &nb, &b->ms_list, &b->ms_offs, &zero, &qwn, &qsn, &xs, &bs, &xdiv, &kind, &nul, &zero};
           if ((kind == (u32)MAT_Q8 || kind == IE_KIND_Q8T) && b->k[K_GEMM_X8] && !mk.rec && nb % 8u == 0u && gemm_x8_on()) {
-            launch_t(b, K_GEMM_X8, (rows + IE_X8_WR - 1u) / IE_X8_WR, m->n_exp, ta);
+            u32 ns = x8_split(nb);
+            ta[8] = &ns;
+            launch_t(b, K_GEMM_X8, (rows + IE_X8_WR - 1u) / IE_X8_WR, m->n_exp * ns, ta);
             break;
           }
           if (b->ink_iq4_wave && kind == (u32)MAT_IQ4NL) {
