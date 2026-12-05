@@ -284,40 +284,62 @@ static struct {
 /* The PLE table is read where it lies in the mmapped file, at random rows, and a page fault there reads around it
  * (read_ahead_kb, 4 MiB on btrfs): the first prompt after a start pulled most of the table in through thousands of
  * such reads (2.9 s for the first 512 tokens) and a decode step waited ~11 ms for its 16 rows. A background thread
- * reads the whole table into the page cache in file order once the weights are on the GPU. IE_PLE_WARM=0: off. */
+ * reads the whole table into the page cache in file order once the weights are on the GPU. IE_PLE_WARM=0: off;
+ * IE_PLE_WARM=2: read before the first prompt (benchmarks: no reads alongside the prompt). model_free stops and joins
+ * the thread before the file is unmapped. */
 static struct {
   const uint8_t *p;
   size_t n;
+  pthread_t th;
+  int run;           /* th was started */
+  volatile int stop; /* model_free: give up */
 } ple_warm;
 static void *ple_warm_main(void *arg) {
   (void)arg;
   struct timespec t0, t1;
   clock_gettime(CLOCK_MONOTONIC, &t0);
   /* MADV_WILLNEED alone returns at once on btrfs and reads little; a read of every page (sequential, so the kernel's
-   * readahead streams the file) is what fills the cache. The hint per block queues that block's reads first. */
-  const uintptr_t pg = 4096u, step = (uintptr_t)256 << 20, end = (uintptr_t)ple_warm.p + ple_warm.n;
+   * readahead streams the file) is what fills the cache. The hint per block queues that block's reads first. Pages
+   * already cached (mincore) are left alone: touching them only maps them, ~5 million faults that slowed a 4K-token
+   * prefill running alongside by 0.65 s. */
+  enum { STEP = 256 << 20, PG = 4096 };
+  static unsigned char vec[STEP / PG];
+  const uintptr_t end = (uintptr_t)ple_warm.p + ple_warm.n;
   unsigned sum = 0;
-  for (uintptr_t a = (uintptr_t)ple_warm.p & ~(pg - 1u); a < end; a += step) {
-    const uintptr_t e = end - a < step ? end : a + step;
+  size_t miss = 0;
+  for (uintptr_t a = (uintptr_t)ple_warm.p & ~(uintptr_t)(PG - 1); a < end && !ple_warm.stop; a += STEP) {
+    const uintptr_t e = end - a < STEP ? end : a + STEP, np = (e - a + PG - 1) / PG;
+    size_t m = np;
+    if (!mincore((void *)a, e - a, vec)) {
+      m = 0;
+      for (uintptr_t i = 0; i < np; i++) m += !(vec[i] & 1u);
+    } else
+      memset(vec, 0, np);
+    if (!m) continue;
+    miss += m;
     madvise((void *)a, e - a, MADV_WILLNEED);
-    for (uintptr_t q = a < (uintptr_t)ple_warm.p ? (uintptr_t)ple_warm.p : a; q < e; q += pg) sum += *(const volatile uint8_t *)q;
+    for (uintptr_t i = 0; i < np; i++)
+      if (!(vec[i] & 1u)) sum += *(const volatile uint8_t *)(i ? a + i * PG : (uintptr_t)ple_warm.p > a ? (uintptr_t)ple_warm.p : a);
   }
   (void)sum;
   clock_gettime(CLOCK_MONOTONIC, &t1);
-  fprintf(stderr, "qwen4: PLE table (%.1f GB) read into the page cache in %.1f s\n", ple_warm.n / 1e9,
-          (double)(t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9);
+  fprintf(stderr, "qwen4: PLE table (%.1f GB): %.1f GB read into the page cache in %.1f s\n", ple_warm.n / 1e9,
+          miss * (double)PG / 1e9, (double)(t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9);
   return NULL;
 }
 static void ple_warm_start(const uint8_t *p, size_t n) {
   const char *e = getenv("IE_PLE_WARM");
-  if ((e && !atoi(e)) || ple_warm.p) return;
-  ple_warm.p = p, ple_warm.n = n;
-  pthread_t th;
-  pthread_attr_t at;
-  pthread_attr_init(&at);
-  pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-  if (pthread_create(&th, &at, ple_warm_main, NULL)) ple_warm.p = NULL;
-  pthread_attr_destroy(&at);
+  const int mode = e && *e ? atoi(e) : 1;
+  if (!mode || ple_warm.p) return;
+  ple_warm.p = p, ple_warm.n = n, ple_warm.stop = 0;
+  if (mode == 2) ple_warm_main(NULL);
+  else ple_warm.run = !pthread_create(&ple_warm.th, NULL, ple_warm_main, NULL);
+}
+static void ple_warm_join(void) {
+  if (!ple_warm.run) return;
+  ple_warm.stop = 1;
+  pthread_join(ple_warm.th, NULL);
+  ple_warm.run = 0;
 }
 #endif
 
@@ -326,8 +348,8 @@ void model_weights_uploaded(const model *m) {
   const uint8_t *mp = main_map.p, *pp = m->ple_data;
   const size_t pn = (size_t)m->ple_rows * m->ple_row_bytes;
 #ifdef MADV_COLD
-  /* The weights streamed through the page cache on their way to the device and are not read there again: put those
-   * pages first in line for reclaim (kept, so a restart still finds them), ahead of the PLE table. */
+  /* The rest of the main file (sink_pageout dropped the layers) streamed through the page cache on its way to the
+   * device and is not read there again: first in line for reclaim, ahead of the PLE table. */
   if (mp && !(pp >= mp && pp < mp + main_map.n)) madvise((void *)mp, main_map.n, MADV_COLD);
 #endif
   if (m->n_ple && pp) ple_warm_start(pp, pn);
@@ -1170,6 +1192,27 @@ static int ink_moe_cache_env(void) {
   return v;
 }
 
+/* Once a layer's weights are on the GPU, its tensors' pages leave the page cache (MADV_PAGEOUT) when the model has a
+ * PLE table outside the main file: read through the cache, the main file pushed the table out at every start, and
+ * each start read the table from disk again (5 s) while the first prompts ran. */
+static const gguf_file *sink_g; /* model_load_lora's file */
+static void sink_pageout(const model *m, uint32_t i) {
+#if !defined(_WIN32) && defined(MADV_PAGEOUT)
+  const uint8_t *mp = main_map.p, *pp = m->ple_data;
+  if (!sink_g || !pp || (pp >= mp && pp < mp + main_map.n)) return;
+  char pre[32];
+  const size_t pn = (size_t)snprintf(pre, sizeof pre, "blk.%u.", i);
+  for (uint64_t k = 0; k < sink_g->n_tensors; k++) {
+    const gguf_tensor *t = &sink_g->t[k];
+    if (strncmp(t->name, pre, pn) || !t->data) continue;
+    const uintptr_t a = ((uintptr_t)t->data + 4095u) & ~(uintptr_t)4095u, e = ((uintptr_t)t->data + t->nbytes) & ~(uintptr_t)4095u;
+    if (e > a) madvise((void *)a, e - a, MADV_PAGEOUT);
+  }
+#else
+  (void)m, (void)i;
+#endif
+}
+
 static void sink_layer(const model *m, layer *L, uint32_t i) {
   if (!ie_mat_sink) return;
   mat *all[] = {&L->wq, &L->wk, &L->wv, &L->wqkv, &L->wo, &L->wgate, &L->wup, &L->wdown, &L->wgu,
@@ -1196,6 +1239,7 @@ static void sink_layer(const model *m, layer *L, uint32_t i) {
       ie_mat_sink(&all[k]->lora->b);
     }
   }
+  sink_pageout(m, i);
 }
 
 static uint32_t opt_u32(gguf_file *g, const char *arch, const char *key, uint32_t def) {
@@ -1723,6 +1767,7 @@ void model_load(model *m, gguf_file *g) {
 void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
   memset(m, 0, sizeof *m);
   main_map.p = g->map, main_map.n = (size_t)g->size;
+  sink_g = g;
   char *arch = gguf_get_str(g, "general.architecture");
   if (!arch) ie_die("missing general.architecture");
   if (strcmp(arch, "llama") == 0) m->arch = ARCH_LLAMA, m->rope = ROPE_NORM;
@@ -3111,6 +3156,9 @@ void model_make_draft_head(model *m, gguf_file *g) {
 }
 
 void model_free(model *m) {
+#ifndef _WIN32
+  ple_warm_join();
+#endif
   free_mat(&m->out_draft);
   free_mat(&m->df_head);
   free_mat(&m->ds_head);
