@@ -13,6 +13,7 @@
 #include "backend.h"
 #include "common.h"
 uint32_t spec_verify_max(void); /* src/gen.c */
+uint32_t spec_draft_max(void); /* src/gen.c */
 
 typedef int hipError_t; /* 0 = hipSuccess */
 typedef void *hipModule_t, *hipFunction_t, *hipStream_t, *hipEvent_t;
@@ -295,7 +296,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_VCLIP, K_ATTN_RES, K_LOOP_GATE, K_SCONV, K_SCONV_RING, K_REL_ATTN, K_REL_ATTN_PF, K_SITU, K_LOGIT_CAP,
        K_GEMV_RAW_Q2_0, K_GEMV_RAW_Q2_0_TR, /* Q2_0: its own pair, outside the raw families' ranges and offsets */
        K_HADQ, /* OP_HADQ: the rotated Q8 input of Hadamard-folded weights */
-       K_HC_INIT, K_GRMSNORM, K_HC_SILU, K_HC_MIX, K_HC_COMBINE, K_SHEXP_GATE, K_PLE_GATE, K_PLE_CONV,
+       K_HC_INIT, K_GRMSNORM, K_HC_SILU, K_HC_MIX, K_HC_COMBINE, K_SHEXP_GATE, K_PLE_GATE, K_PLE_CONV, K_HC_MEAN,
        K_HC_NORM, K_HC_POST, /* Qwen4 HC blocks fused at decode (qwen4_hc_fuse) */
        K_HC_NORM_T,          /* ie_hc_norm for prompt chunks */
        K_EMBED_Q8_T,         /* the Q8 token embedding of a prompt chunk in one launch */
@@ -478,7 +479,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_add_t", "ie_kv_store_t", "ie_vclip", "ie_attn_res", "ie_loop_gate", "ie_sconv",
                "ie_sconv_ring_store", "ie_rel_attn", "ie_rel_attn_pf", "ie_situ", "ie_logit_cap",
                "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
-               "ie_hc_init", "ie_grmsnorm", "ie_hc_silu", "ie_hc_mix", "ie_hc_combine", "ie_shexp_gate", "ie_ple_gate", "ie_ple_conv",
+               "ie_hc_init", "ie_grmsnorm", "ie_hc_silu", "ie_hc_mix", "ie_hc_combine", "ie_shexp_gate", "ie_ple_gate", "ie_ple_conv", "ie_hc_mean",
                "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t", "ie_embed_q8_t", "ie_hc_upmix_t", "ie_hc_norm_rn_t", "ie_hc_upmix_rn_t",
                "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_gemm_x8_gul", "ie_gexp_vt", "ie_gemv_q8q8_xt8", "ie_gemv_q8q8_xt16", "ie_gdn_prep_ring_s", "ie_attn_fa_fast", "ie_gemm_f32_t64", "ie_gemm_q8w64_k4", "ie_gexp_dnl_r4t", "ie_attn_dec_f16", "ie_gexp_gul", "ie_gexp_dnl",
                "ie_gdn1_t1",
@@ -3974,7 +3975,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
   }
   /* a verify run of up to 8 tokens (7 MTP drafts) needs 8 states; with the
    * prompt lookup (src/gen.c, up to 15 drafts) 16 */
-  b->ns = g->T > 4u && (g->mtp_h >= 0 || g->df_feat >= 0 || g->ds_feat >= 0) ? (g->T >= 16u && spec_verify_max() > 8u ? 16u : 8u) : 4u;
+  b->ns = g->T > 4u && (g->mtp_h >= 0 || g->df_feat >= 0 || g->ds_feat >= 0 || spec_draft_max() > 0u) ? (g->T >= 16u && spec_verify_max() > 8u ? 16u : 8u) : 4u;
   HIP(H.Malloc((void **)&b->am_count, 16u * 4u));
   HIP(H.Memset(b->am_count, 0, 16u * 4u)); /* the kernel sets it back to 0 */
   HIP(H.Malloc((void **)&b->gm_count, 4u));
@@ -4204,7 +4205,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     }
   }
   if (m->n_ple && g->ple_emb >= 0) {
-    b->ple_ring_bytes = (size_t)m->n_ple * 16u * m->hc_dim * 4u;
+    b->ple_ring_bytes = (size_t)m->n_ple * 32u * m->hc_dim * 4u;
     HIP(H.Malloc((void **)&b->ple_ring, b->ple_ring_bytes + 4u));
     HIP(H.Memset(b->ple_ring, 0, b->ple_ring_bytes + 4u));
     b->ple_toks = ie_alloc((size_t)g->n_ctx * 4u + 4u);
@@ -7449,22 +7450,30 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         u32 xs = g->bufs[o->a].stride / 4u, nh = o->nh, nk = d->n_kv, dh = d->hd, ring = b->df_ring;
         float de = d->eps, rb = d->rope_base;
         void *qw = w0;
-        void *args[] = {&A, &xs, &qw, &NW, &kc, &vc, &nh, &nk, &dh, &pos, &de, &rb, &ring};
-        launch_t(b, K_DF_QKV, nh + 2u * nk, T, args);
+        void *A_eff = A;
+        u32 pos_eff = pos, T_eff = T;
+        if (nh == 0u && T_eff > ring) { /* context ingest: skip overwritten ring prefix to avoid parallel race */
+          const u32 skip = T_eff - ring;
+          A_eff = (char *)A + (size_t)skip * g->bufs[o->a].stride;
+          pos_eff += skip;
+          T_eff = ring;
+        }
+        void *args[] = {&A_eff, &xs, &qw, &NW, &kc, &vc, &nh, &nk, &dh, &pos_eff, &de, &rb, &ring};
+        launch_t(b, K_DF_QKV, nh + 2u * nk, T_eff, args);
         break;
       }
       case OP_DF_ATTN: {
         const dflash *d = m->df;
         const size_t lofs = (size_t)o->layer * b->df_ring * d->n_kv * d->hd;
         float *kc = b->dfk + lofs, *vc = b->dfv + lofs;
-        u32 qs = g->bufs[o->a].stride / 4u, os = g->bufs[o->b].stride / 4u, nh = o->nh, nk = d->n_kv, dh = d->hd, win = d->window,
-            ring = b->df_ring;
+        u32 qs = g->bufs[o->a].stride / 4u, os = g->bufs[o->b].stride / 4u, nh = o->nh, nk = d->n_kv, dh = d->hd,
+            win = d->window | (d->is_causal ? 0x80000000u : 0u), ring = b->df_ring;
         void *args[] = {&A, &qs, &B, &os, &kc, &vc, &pos, &T, &nh, &nk, &dh, &win, &ring};
-        /* 4 query heads per KV head, hd 128: ie_df_attn_g (each K/V row read once for the 4 heads; IE_DFLASH_ATTN=0:
+        /* 4*k query heads per KV head, hd 128: ie_df_attn_g (each K/V row read once per 4 heads; IE_DFLASH_ATTN=0:
          * ie_df_attn, a workgroup per query head) */
         static int dfg = -1;
         if (dfg < 0) dfg = !(getenv("IE_DFLASH_ATTN") && getenv("IE_DFLASH_ATTN")[0] == '0');
-        if (dfg && b->has_dfg && nh == 4u * nk && dh == 128u) launch_t(b, K_DF_ATTN_G, nk, T, args);
+        if (dfg && b->has_dfg && (nh % (4u * nk) == 0u) && dh == 128u) launch_t(b, K_DF_ATTN_G, nh / 4u, T, args);
         else launch_t(b, K_DF_ATTN, nh, T, args);
         break;
       }
@@ -8673,9 +8682,15 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
       case OP_PLE_CONV: {
         u32 dil = o->nh, as = g->bufs[o->a].stride / 4u, cs = g->bufs[o->c].stride / 4u;
         u32 rs = g->bufs[o->res].stride / 4u, bs = g->bufs[o->b].stride / 4u;
-        float *pring = b->ple_ring + (size_t)o->scoff * 16u * n;
+        float *pring = b->ple_ring + (size_t)o->scoff * 32u * n;
         void *args[] = {&A, &C, &R, &w0, &pring, &B, &n, &dil, &pos, &T, &as, &cs, &rs, &bs};
         launch(b, K_PLE_CONV, (n + 255u) / 256u, args);
+        break;
+      }
+      case OP_HC_MEAN: {
+        u32 nh = o->nh, as = g->bufs[o->a].stride / 4u, bs = g->bufs[o->b].stride / 4u;
+        void *args[] = {&A, &B, &n, &nh, &as, &bs};
+        launch_t(b, K_HC_MEAN, (n + 255u) / 256u, T, args);
         break;
       }
       case OP_ARGMAX: {
@@ -12715,7 +12730,8 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
                                        k == OP_RMSNORM || k == OP_QUANT || k == OP_SWIGLU || k == OP_QKN_ROPE_KV || k == OP_COPY ||
                                        k == OP_MOE_ROUTE || k == OP_GEMV_EXP || k == OP_MOE_SWIGLU || k == OP_MOE_SUM ||
                                        k == OP_HC_INIT || k == OP_GRMSNORM || k == OP_HC_SILU || k == OP_HC_MIX ||
-                                       k == OP_HC_COMBINE || k == OP_SHEXP_GATE || k == OP_PLE_GATE || k == OP_PLE_CONV ||
+                                       k == OP_HC_COMBINE || k == OP_SHEXP_GATE || k == OP_PLE_GATE || k == OP_PLE_CONV || k == OP_HC_MEAN ||
+                                       k == OP_DF_CONV || k == OP_DF_QKV || k == OP_DF_ATTN ||
                                        (k == OP_ATTN && (int)T >= gmin) ||
                                        (k == OP_ATTN && b->attn_split && T <= b->at_tmax && b->at_part))
                                     :
@@ -15991,6 +16007,7 @@ static int op_kernel(const gpu_backend *b, const op *o) {
     case OP_SHEXP_GATE: return K_SHEXP_GATE;
     case OP_PLE_GATE: return K_PLE_GATE;
     case OP_PLE_CONV: return K_PLE_CONV;
+    case OP_HC_MEAN: return K_HC_MEAN;
     default: return K_ARGMAX;
   }
 }

@@ -121,11 +121,19 @@ int main(int argc, char **argv) {
     if (draft > MTP_DRAFT_MAX || ppl || dump || strcmp(be, "gpu")) ie_die("--draft: 1 to 8, GPU only, not with --ppl or --dump-logits");
     spec_set_draft(draft);
   }
-  if (draft && (mtp_path || gguf_has_mtp(&g) || (!df_path && !ds_path))) { /* a DFlash/DSpark drafter alone needs no MTP head */
+  const int lookup_only = getenv("IE_LOOKUP_ONLY") && getenv("IE_LOOKUP_ONLY")[0] != '0';
+  if (draft && !lookup_only && (mtp_path || gguf_has_mtp(&g) || (!df_path && !ds_path))) { /* a DFlash/DSpark drafter alone needs no MTP head */
     if (mtp_path) gguf_open(&g2, mtp_path);
-    if (!model_load_mtp(&m, mtp_path ? &g2 : &g)) ie_die("no MTP head (blk.N.nextn.*) in %s", mtp_path ? mtp_path : path);
-    const char *dh = getenv("IE_DRAFT_HEAD"); /* q8: the drafts use the Q8_0 output matrix */
-    if (!(dh && !strcmp(dh, "q8"))) model_make_draft_head(&m, &g);
+    if (model_load_mtp(&m, mtp_path ? &g2 : &g)) {
+      const char *dh = getenv("IE_DRAFT_HEAD"); /* q8: the drafts use the Q8_0 output matrix */
+      if (!(dh && !strcmp(dh, "q8"))) model_make_draft_head(&m, &g);
+    } else if (mtp_path) {
+      ie_die("no MTP head (blk.N.nextn.*) in %s", mtp_path);
+    } else {
+      fprintf(stderr, "spec: suffix/SAM lookup-only drafting (D=%u, no MTP/DFlash)\n", draft);
+    }
+  } else if (draft && lookup_only) {
+    fprintf(stderr, "spec: suffix/SAM lookup-only drafting (D=%u, IE_LOOKUP_ONLY=1)\n", draft);
   } else if (draft && df_path) {
     model_make_draft_head(&m, &g); /* the draft vocabulary: the DFlash head over it (model_make_df_head) */
   }

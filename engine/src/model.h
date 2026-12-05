@@ -149,7 +149,7 @@ typedef struct {
   uint32_t n_layer, dim, ffn, n_head, n_kv, hd, block, window, mask, top_k, rank, kernel, group;
   /* DFlash2: the two-tap convolutions and the selector; DFlash v1 (z-lab Qwen3.5 drafters) has
    * neither: plain pre-norm layers, the top candidate of each position */
-  int has_conv, has_sel;
+  int has_conv, has_sel, is_causal;
   uint32_t n_tl, tl[8]; /* target layers (0-based): their outputs, concatenated, are fc's input */
   float eps, rope_base;
   vec enc_norm, out_norm;
@@ -227,7 +227,9 @@ typedef struct {
    * rmsnorm(.) * head_norm (this is also the h of the next draft) and the
    * output matrix. */
   int has_mtp;
-  mat eh;
+  mat eh, eh_h;
+  vec mtp_hc_norm;
+  mat mtp_hc_down, mtp_hc_up;
   /* IE_MTP_EMBED=1: the MTP head reads its input token from the head file's own token_embd (Q8_0 or Q4_0, in host
    * memory) instead of tok; rows == 0: tok */
   mat mtp_tok;
@@ -479,6 +481,7 @@ enum {
   OP_SHEXP_GATE,
   OP_PLE_GATE,
   OP_PLE_CONV,
+  OP_HC_MEAN,
 };
 
 typedef struct {

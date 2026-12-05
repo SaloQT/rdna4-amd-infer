@@ -2239,7 +2239,7 @@ int gguf_has_mtp(const gguf_file *g) {
   char *arch = gguf_get_str(g, "general.architecture");
   const int is_q4 = arch && !strcmp(arch, "qwen4exp");
   free(arch);
-  if (is_q4) return 0; /* Phase 1 qwen4exp skips blk.40 MTP to save ~464 MiB VRAM */
+  if (is_q4 && !(getenv("IE_QWEN4_MTP") && getenv("IE_QWEN4_MTP")[0] != '0')) return 0;
   for (uint64_t i = 0; i < g->n_tensors; i++) {
     unsigned n;
     char tail[64];
@@ -2249,7 +2249,7 @@ int gguf_has_mtp(const gguf_file *g) {
 }
 
 int model_load_mtp(model *m, gguf_file *g) {
-  if (m->arch != ARCH_QWEN35) return 0;
+  if (m->arch != ARCH_QWEN35 && m->arch != ARCH_QWEN4) return 0;
   int il = -1;
   for (uint64_t i = 0; i < g->n_tensors; i++) {
     unsigned n;
@@ -2257,6 +2257,45 @@ int model_load_mtp(model *m, gguf_file *g) {
     if (sscanf(g->t[i].name, "blk.%u.%63s", &n, tail) == 2 && !strcmp(tail, "nextn.eh_proj.weight")) il = (int)n;
   }
   if (il < 0) return 0;
+  if (m->arch == ARCH_QWEN4) {
+    layer *L = &m->l[m->n_layer];
+    memset(L, 0, sizeof *L);
+    char n[128];
+#define Q4M_NAME(s) (snprintf(n, sizeof n, "blk.%d." s, il), n)
+    load_vec(&m->enorm, g, Q4M_NAME("nextn.enorm.weight"), m->dim, 0);
+    load_vec(&m->hnorm, g, Q4M_NAME("nextn.hnorm.weight"), m->hc_dim, 0);
+    load_vec(&m->mtp_hc_norm, g, Q4M_NAME("nextn.hc_head_norm.weight"), m->hc_dim, 0);
+    uint64_t wb = 0;
+    const gguf_tensor *eh_t = need_tensor(g, Q4M_NAME("nextn.eh_proj.weight"));
+    if (eh_t->ne[0] != 2u * m->dim || eh_t->ne[1] != m->dim)
+      ie_die("qwen4 mtp: %s is %llu x %llu, expected %u x %u", eh_t->name, (unsigned long long)eh_t->ne[0],
+             (unsigned long long)eh_t->ne[1], 2u * m->dim, m->dim);
+    const size_t hrb = ggml_nbytes(eh_t->type, m->dim), frb = ggml_nbytes(eh_t->type, 2u * m->dim);
+    if (!hrb || frb != 2u * hrb) ie_die("qwen4 mtp: cannot split eh_proj type %s", ggml_type_name(eh_t->type));
+    uint8_t *be = ie_alloc((size_t)m->dim * hrb), *bh = ie_alloc((size_t)m->dim * hrb);
+    const int swap = getenv("IE_MTP_EH_SWAP") && getenv("IE_MTP_EH_SWAP")[0] != '0';
+    for (uint32_t r = 0; r < m->dim; r++) {
+      const uint8_t *src = (const uint8_t *)eh_t->data + (size_t)r * frb;
+      memcpy((swap ? bh : be) + (size_t)r * hrb, src, hrb);
+      memcpy((swap ? be : bh) + (size_t)r * hrb, src + hrb, hrb);
+    }
+    load_mat_src(&m->eh, eh_t->type, be, "nextn.eh_proj.emb", m->dim, m->dim, &wb, 1, 0);
+    load_mat_src(&m->eh_h, eh_t->type, bh, "nextn.eh_proj.hid", m->dim, m->dim, &wb, 1, 0);
+    free(be), free(bh);
+    if (ie_mat_sink) ie_mat_sink(&m->eh), ie_mat_sink(&m->eh_h);
+    load_mat(&m->mtp_hc_down, g, Q4M_NAME("nextn.hc_head_down.weight"), m->hc_lr, m->hc_dim, &wb, 1);
+    load_mat(&m->mtp_hc_up, g, Q4M_NAME("nextn.hc_head_up.weight"), m->hc_dim, m->hc_lr, &wb, 1);
+    if (ie_mat_sink) ie_mat_sink(&m->mtp_hc_down), ie_mat_sink(&m->mtp_hc_up);
+#undef Q4M_NAME
+    const uint64_t saved_wb = m->weight_bytes;
+    qwen4_layer(m, L, g, (uint32_t)il, 1u, 0);
+    wb += m->weight_bytes - saved_wb;
+    m->weight_bytes = saved_wb;
+    m->has_mtp = 1;
+    fprintf(stderr, "mtp: qwen4 head blk.%d loaded (%.2f MB active, kvi=%u%s)\n", il, wb / 1e6, L->kvi,
+            swap ? ", eh_swapped" : "");
+    return 1;
+  }
   if (m->had_bs) {
     const gguf_kv *nm = gguf_find(g, "prism.hadamard.weight_names");
     if (nm && nm->type == GGUF_ARR && nm->arr_type == GGUF_STR) {
@@ -2323,7 +2362,7 @@ int model_load_dflash(model *m, gguf_file *g) {
   free(arch);
   if (!ok) return 0;
   if (m->had_bs) ie_die("dflash: DFlash drafts are not supported with Hadamard-rotated weights yet");
-  if (m->arch != ARCH_QWEN35 && !m->qk_norm) ie_die("dflash: the target must be a qwen35 or qwen3 model");
+  if (m->arch != ARCH_QWEN35 && m->arch != ARCH_QWEN4 && !m->qk_norm) ie_die("dflash: the target must be a qwen35, qwen4, or qwen3 model");
   dflash *d = calloc(1, sizeof *d);
   if (!d) ie_die("out of memory");
   int64_t v;
@@ -2338,6 +2377,8 @@ int model_load_dflash(model *m, gguf_file *g) {
   /* DFlash2 has the selector and the convolutions; a v1 drafter has neither */
   d->has_sel = gguf_find(g, "dflash.selector_top_k") != NULL;
   d->has_conv = gguf_find(g, "dflash.conv_kernel_size") != NULL;
+  d->is_causal = gguf_get_int(g, "dflash.is_causal", &v) ? (v != 0) : (m->arch == ARCH_QWEN4 ? 1 : 0);
+  if (getenv("IE_DFLASH_CAUSAL")) d->is_causal = atoi(getenv("IE_DFLASH_CAUSAL")) != 0;
   if (d->has_sel) GI("selector_top_k", d->top_k), GI("selector_rank", d->rank);
   else d->top_k = 16, d->rank = 0; /* the top K for pmin (softmax over it) and the argmax */
   if (d->has_conv) GI("conv_kernel_size", d->kernel), GI("conv_group_size", d->group);
@@ -2353,11 +2394,13 @@ int model_load_dflash(model *m, gguf_file *g) {
   const gguf_kv *tl = gguf_find(g, "dflash.target_layers");
   if (!tl || tl->type != GGUF_ARR || tl->arr_n == 0 || tl->arr_n > 8) ie_die("dflash: no dflash.target_layers");
   d->n_tl = (uint32_t)tl->arr_n;
-  for (uint32_t i = 0; i < d->n_tl; i++) { /* the GGUF ids count the embedding as 0: layer id - 1 */
+  const int tl_off = (m->arch == ARCH_QWEN4) ? (getenv("IE_DF_TL_OFF") ? atoi(getenv("IE_DF_TL_OFF")) : 0) : -1;
+  for (uint32_t i = 0; i < d->n_tl; i++) { /* Qwen4 DFlash2 uses 0-based layer ids [19,23,27,31,35]; IE_DF_TL_OFF=-1 for 1-based */
     int32_t x;
     memcpy(&x, tl->arr_data + 4 * (size_t)i, 4);
-    if (x < 1 || (uint32_t)x > m->n_layer) ie_die("dflash: target layer %d", x);
-    d->tl[i] = (uint32_t)x - 1u;
+    const int32_t li = x + tl_off;
+    if (li < 0 || (uint32_t)li >= m->n_layer) ie_die("dflash: target layer %d (off %d)", x, tl_off);
+    d->tl[i] = (uint32_t)li;
   }
   if (d->dim != m->dim || (d->has_conv && (d->kernel != 2 || !d->group || d->dim % d->group)) || d->hd % 32 || d->hd > 256 ||
       d->top_k > 64 || (d->has_sel && d->rank % 32) || d->block > 16 || d->window + d->block > 4112u /* ie_df_attn DFA_MAX */)
@@ -2408,7 +2451,8 @@ int model_load_dflash(model *m, gguf_file *g) {
     }
   }
   m->df = d;
-  fprintf(stderr, "dflash: %s, %u layers, block %u, window %u, mask %u, target layers", d->has_conv || d->has_sel ? "DFlash2" : "v1",
+  fprintf(stderr, "dflash: %s%s, %u layers, block %u, window %u, mask %u, target layers",
+          d->has_conv || d->has_sel ? "DFlash2" : "v1", d->is_causal ? " (causal)" : "",
           d->n_layer, d->block, d->window, d->mask);
   for (uint32_t i = 0; i < d->n_tl; i++) fprintf(stderr, " %u", d->tl[i]);
   fprintf(stderr, " (%.2f MB)\n", wb / 1e6);
@@ -2837,7 +2881,7 @@ void model_make_df_head(model *m, gguf_file *g) {
   mat *w = &m->df_head;
   memset(w, 0, sizeof *w);
   const char *e = getenv("IE_DFLASH_HEAD");
-  if (!m->df || !m->out_draft.rows || (e && !strcmp(e, "full")) || (m->df->has_sel && !(e && !strcmp(e, "draft")))) return;
+  if (!m->df || !m->out_draft.rows || (e && !strcmp(e, "full")) || (m->arch != ARCH_QWEN4 && m->df->has_sel && !(e && !strcmp(e, "draft")))) return;
   const gguf_tensor *t = gguf_tensor_find(g, "output.weight");
   if (!t) t = need_tensor(g, "token_embd.weight"); /* tied */
   w->kind = MAT_Q8, w->rows = m->out_draft.rows, w->cols = m->dim, w->nb = m->dim / 32;
@@ -3180,7 +3224,8 @@ void model_free(model *m) {
   free(m->dv_map);
   if (m->has_mtp) {
     m->n_layer++; /* free the MTP layer with the others */
-    free_mat(&m->eh), free(m->enorm.f), free(m->hnorm.f), free(m->head_norm.f);
+    free_mat(&m->eh), free_mat(&m->eh_h), free(m->enorm.f), free(m->hnorm.f), free(m->head_norm.f);
+    free(m->mtp_hc_norm.f), free_mat(&m->mtp_hc_down), free_mat(&m->mtp_hc_up);
   }
   free_mat(&m->tok);
   free_mat(&m->mtp_tok);
@@ -3303,8 +3348,8 @@ static int new_buf(graph *g, const char *name, uint32_t bytes) {
 
 void graph_cap_logits(graph *g) {
   if (g->T <= 16u) return;
-  const int ids[2] = {g->logits, g->mtp_logits};
-  for (int k = 0; k < 2; k++) {
+  const int ids[4] = {g->logits, g->mtp_logits, g->df_logits, g->df_sel};
+  for (int k = 0; k < 4; k++) {
     if (ids[k] < 0) continue;
     buf *b = &g->bufs[ids[k]];
     b->rows = 16u;
@@ -3898,7 +3943,7 @@ static int qwen4_moe_block(gb *B, const model *m, const layer *L, int hn, int hq
   return xo;
 }
 
-static int qwen4_build(gb *B, const model *m, uint32_t n_ctx, int x, int *out_xq) {
+static int qwen4_build(gb *B, const model *m, uint32_t n_ctx, int x, int *out_xq, int *out_res_hc) {
   graph *g = B->g;
   const uint32_t dim = m->dim;
   int res_hc = new_buf(g, "res_hc", m->hc_dim * 4u);
@@ -3912,6 +3957,17 @@ static int qwen4_build(gb *B, const model *m, uint32_t n_ctx, int x, int *out_xq
     int attn_q8 = -1, attn_lo = -1;
     int attn_in =
         qwen4_hc_mix(B, m, res_hc, &L->hc_anorm, &L->hc_adown, &L->hc_aup, layer_in_q8(L), &attn_q8, &attn_lo, keep);
+    if (g->df_feat >= 0 && m->df) {
+      const char *te = getenv("IE_DF_TAP");
+      const int tap_mode = te ? atoi(te) : 2; /* 2: attn_in of layer tl[j]+1 (SGLang PR #55182) */
+      if (tap_mode == 2) {
+        for (uint32_t j = 0; j < m->df->n_tl; j++)
+          if (m->df->tl[j] + 1u == l) {
+            op *od = emit(B, OP_COPY, attn_in, g->df_feat, -1);
+            od->n = dim, od->boff = j * dim * 4u;
+          }
+      }
+    }
     int attn_out;
     if (L->rec) {
       const uint32_t inner = m->n_vh * m->sd, cd = m->conv_dim;
@@ -3936,10 +3992,43 @@ static int qwen4_build(gb *B, const model *m, uint32_t n_ctx, int x, int *out_xq
     int ffn_in = qwen4_hc_mix(B, m, res_hc, &L->hc_fnorm, &L->hc_fdown, &L->hc_fup, 1, &ffn_q8, &ffn_lo, keep);
     int ffn_out = qwen4_moe_block(B, m, L, ffn_in, ffn_q8);
     res_hc = qwen4_hc_combine(B, m, res_hc, ffn_out, ffn_lo, keep);
+    if (g->df_feat >= 0 && m->df) {
+      const char *te = getenv("IE_DF_TAP");
+      const int tap_mode = te ? atoi(te) : 2; /* 2: next attn_in (above), 0: mean(res_hc), 1: stream 0, 3: out_hc_mix */
+      for (uint32_t j = 0; j < m->df->n_tl; j++) {
+        if (m->df->tl[j] == l) {
+          if (tap_mode == 1) {
+            op *od = emit(B, OP_COPY, res_hc, g->df_feat, -1);
+            od->n = dim, od->boff = j * dim * 4u;
+          } else if (tap_mode == 3) {
+            int kt[3] = {-1, -1, -1};
+            int collapsed = qwen4_hc_mix(B, m, res_hc, &m->out_hc_norm, &m->out_hc_down, &m->out_hc_up, 0, NULL, NULL, kt);
+            op *od = emit(B, OP_COPY, collapsed, g->df_feat, -1);
+            od->n = dim, od->boff = j * dim * 4u;
+          } else if (tap_mode == 0) {
+            op *od = emit(B, OP_HC_MEAN, res_hc, g->df_feat, -1);
+            od->n = dim, od->nh = m->hc_count, od->boff = j * dim * 4u;
+          }
+        }
+      }
+    }
   }
   B->layer = -1;
-  return qwen4_hc_mix(B, m, res_hc, &m->out_hc_norm, &m->out_hc_down, &m->out_hc_up, reads_q8(&m->out), out_xq, NULL,
-                      keep);
+  if (out_res_hc) *out_res_hc = res_hc;
+  int out_x = qwen4_hc_mix(B, m, res_hc, &m->out_hc_norm, &m->out_hc_down, &m->out_hc_up, reads_q8(&m->out), out_xq, NULL,
+                           keep);
+  if (g->df_feat >= 0 && m->df) {
+    const char *te = getenv("IE_DF_TAP");
+    const int tap_mode = te ? atoi(te) : 2;
+    if (tap_mode == 2) {
+      for (uint32_t j = 0; j < m->df->n_tl; j++)
+        if (m->df->tl[j] + 1u == m->n_layer) {
+          op *od = emit(B, OP_COPY, out_x, g->df_feat, -1);
+          od->n = dim, od->boff = j * dim * 4u;
+        }
+    }
+  }
+  return out_x;
 }
 
 /* The DFlash ops (see model.h): the context section, then the block. */
@@ -3971,6 +4060,7 @@ static void df_build(gb *B, const model *m) {
     o = emit(B, OP_DF_QKV, kv, -1, -1), o->n = kvd, o->nh = 0, o->nv = &L->k_norm, o->layer = (int)il;
   }
   g->i_dfb = g->n_ops;
+  const uint32_t df_b0 = g->n_bufs;
   int h = new_buf(g, "df_h", dim * 4);
   emit(B, OP_EMBED, h, -1, -1)->n = dim;
   for (uint32_t il = 0; il < d->n_layer; il++) {
@@ -4044,6 +4134,12 @@ static void df_build(gb *B, const model *m) {
   g->df_logits = matvec(B, m->df_head.rows ? &m->df_head : &m->out, hn, hq, "df_logits", NULL, -1);
   g->df_sel = d->has_sel ? matvec(B, &d->sel_h, hn, hq, "df_sel", NULL, -1) : -1;
   use_last(B, hn), use_last(B, hq);
+  if (g->T > 16u) {
+    for (uint32_t bi = df_b0; bi < g->n_bufs; bi++) {
+      buf *bf = &g->bufs[bi];
+      if (!bf->rows || bf->rows > 16u) bf->rows = 16u, bf->size = bf->stride * 16u;
+    }
+  }
 }
 
 /* Ripple block (ricursive), see ricursive_layer: PeriNorm, value residual,
@@ -4461,7 +4557,7 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
   g->ple_emb = m->n_ple ? new_buf(g, "ple_emb", m->ple_dim * 4u) : -1;
   gb B = {.g = g, .cap_ops = 0, .layer = -1, .m = m};
   uint32_t dim = m->dim;
-  if (mtp && !m->has_mtp && !m->df && !m->ds) ie_die("the model has no MTP head");
+  if (mtp && !m->has_mtp && !m->df && !m->ds && m->arch != ARCH_QWEN4) ie_die("the model has no MTP head");
   if (mtp && m->had_bs && (m->df || m->ds)) ie_die("DFlash/DSpark drafts are not supported with Hadamard-rotated weights yet");
   const int df = mtp && m->df;
   const int ds = mtp && m->ds;
@@ -4476,9 +4572,9 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
   const int x0 = x;                  /* Ripple: the embedding row every layer mixes into v */
   /* the norm of layer 0; the later norms are fused into the residual GEMVs */
   B.layer = 0;
-  int xn = -1, xq = -1;
+  int xn = -1, xq = -1, q4_res_hc = -1;
   if (q4) {
-    xn = qwen4_build(&B, m, n_ctx, x, &xq);
+    xn = qwen4_build(&B, m, n_ctx, x, &xq, &q4_res_hc);
   } else if (ink) {
     int blocks_buf = -1;
     uint32_t n_blk = 0;
@@ -4560,10 +4656,62 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
   }
   g->argmax = new_buf(g, "argmax", 8); /* [index, probability (float bits)] */
   emit(&B, OP_ARGMAX, g->logits, g->argmax, -1)->n = v_unpad;
-  g->h_out = xn;
+  g->h_out = q4 ? q4_res_hc : xn;
   g->n_main = g->n_ops;
 
-  if (mtp && m->has_mtp) { /* the MTP head (see model.h); a DFlash drafter alone has none */
+  if (mtp && m->has_mtp && q4) { /* Qwen4 MTP head (blk.40): 4-stream HC full-attn + 256-exp MoE */
+    const layer *L = &m->l[m->n_layer];
+    B.layer = (int)m->n_layer;
+    g->mtp_h = new_buf(g, "mtp_h", m->hc_dim * 4u);
+    int e = new_buf(g, "mtp_e", dim * 4u);
+    o = emit(&B, OP_EMBED, e, -1, -1), o->n = dim;
+    int en = new_buf(g, "mtp_en", dim * 4u);
+    int enq = reads_q8(&m->eh) ? new_buf(g, "mtp_en_q8", (uint32_t)q8_bytes(dim / 32u)) : -1;
+    o = emit(&B, OP_RMSNORM, e, en, -1), o->n = dim, o->v = &m->enorm, o->qo = enq;
+    if (enq >= 0) use_last(&B, enq);
+    int e2 = matvec(&B, &m->eh, en, enq, "mtp_e2", NULL, -1);
+    int hn = new_buf(g, "mtp_hn", m->hc_dim * 4u);
+    o = emit(&B, OP_RMSNORM, g->mtp_h, hn, -1), o->n = m->hc_dim, o->v = &m->hnorm;
+    int Rm = new_buf(g, "mtp_res_hc", m->hc_dim * 4u);
+    const int eh_q8 = reads_q8(&m->eh_h);
+    for (uint32_t c = 0; c < m->hc_count; c++) {
+      int hq_c = -1;
+      if (eh_q8) {
+        hq_c = new_buf(g, "mtp_hn_q8", (uint32_t)q8_bytes(dim / 32u));
+        op *oq = emit(&B, OP_QUANT, hn, hq_c, -1);
+        oq->n = dim, oq->aoff = c * dim * 4u;
+      }
+      matvec_into(&B, &m->eh_h, hn, hq_c, Rm, c * dim * 4u, "mtp_h2", NULL, e2);
+      if (!eh_q8) g->ops[g->n_ops - 1u].aoff = c * dim * 4u;
+    }
+    use_last(&B, e2), use_last(&B, hn);
+    int keep[3] = {-1, -1, -1};
+    int attn_q8 = -1, attn_lo = -1;
+    int attn_in = qwen4_hc_mix(&B, m, Rm, &L->hc_anorm, &L->hc_adown, &L->hc_aup, layer_in_q8(L), &attn_q8, &attn_lo, keep);
+    int attn_out = attn_block(&B, m, L, -1, attn_in, attn_q8, n_ctx);
+    Rm = qwen4_hc_combine(&B, m, Rm, attn_out, attn_lo, keep);
+    int ffn_q8 = -1, ffn_lo = -1;
+    int ffn_in = qwen4_hc_mix(&B, m, Rm, &L->hc_fnorm, &L->hc_fdown, &L->hc_fup, 1, &ffn_q8, &ffn_lo, keep);
+    int ffn_out = qwen4_moe_block(&B, m, L, ffn_in, ffn_q8);
+    Rm = qwen4_hc_combine(&B, m, Rm, ffn_out, ffn_lo, keep);
+    g->mtp_g = Rm;
+    B.layer = -1;
+    g->i_mtp_head = g->n_ops;
+    g->i_mtp_kv = g->i_mtp_head;
+    for (uint32_t i = g->n_main; i < g->i_mtp_head; i++) {
+      const int k = g->ops[i].kind;
+      if (k == OP_QKN_ROPE_KV || k == OP_ROPE_KV || k == OP_KV) {
+        g->i_mtp_kv = i + 1u;
+        break;
+      }
+    }
+    const mat *md = m->out_draft.rows ? &m->out_draft : &m->out;
+    int head_q8 = -1, keep_h[3] = {-1, -1, -1};
+    int head_x = qwen4_hc_mix(&B, m, g->mtp_g, &m->mtp_hc_norm, &m->mtp_hc_down, &m->mtp_hc_up, reads_q8(md), &head_q8, NULL, keep_h);
+    g->mtp_logits = matvec(&B, md, head_x, head_q8, "mtp_logits", NULL, -1);
+    g->mtp_argmax = new_buf(g, "mtp_argmax", 8);
+    emit(&B, OP_ARGMAX, g->mtp_logits, g->mtp_argmax, -1)->n = md->rows;
+  } else if (mtp && m->has_mtp) { /* the MTP head (see model.h); a DFlash drafter alone has none */
     const layer *L = &m->l[m->n_layer];
     B.layer = (int)m->n_layer;
     g->mtp_h = new_buf(g, "mtp_h", dim * 4);

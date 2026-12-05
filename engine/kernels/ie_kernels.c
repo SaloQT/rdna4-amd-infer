@@ -3337,7 +3337,9 @@ static LDS float dfa_q[256];
 KERNEL ie_df_attn(const G float *q, u32 qs, G float *out, u32 os, const G float *kc, const G float *vc, u32 pos, u32 T, u32 nh,
                   u32 nkv, u32 hd, u32 win, u32 ring) {
   const u32 h = wgid(), t = tokid(), i = tid(), kh = h / (nh / nkv), kvd = nkv * hd;
-  const u32 p = pos + t, hi = pos + T;
+  const u32 causal = win >> 31u;
+  win &= 0x7FFFFFFFu;
+  const u32 p = pos + t, hi = causal ? p + 1u : pos + T;
   u32 lo = p + 1u > win ? p + 1u - win : 0u; /* keys lo .. hi - 1 */
   if (hi - lo > DFA_MAX) lo = hi - DFA_MAX;  /* (the loader keeps win + block <= DFA_MAX) the newest keys */
   const u32 nk = hi - lo;
@@ -3380,9 +3382,12 @@ static LDS float dfg_o[8][DFG_G][128];
 static LDS float dfg_m[8][DFG_G], dfg_l[8][DFG_G];
 KERNEL ie_df_attn_g(const G float *q, u32 qs, G float *out, u32 os, const G float *kc, const G float *vc, u32 pos, u32 T, u32 nh,
                     u32 nkv, u32 hd, u32 win, u32 ring) {
-  (void)nh, (void)hd;
-  const u32 kh = wgid(), t = tokid(), w = tid() >> 5, l = lane(), kvd = nkv * 128u;
-  const u32 p = pos + t, hi = pos + T;
+  (void)hd;
+  const u32 sub = nh / (nkv * DFG_G), kh = wgid() / sub, h0 = wgid() * DFG_G;
+  const u32 t = tokid(), w = tid() >> 5, l = lane(), kvd = nkv * 128u;
+  const u32 causal = win >> 31u;
+  win &= 0x7FFFFFFFu;
+  const u32 p = pos + t, hi = causal ? p + 1u : pos + T;
   u32 lo = p + 1u > win ? p + 1u - win : 0u;
   if (hi - lo > DFA_MAX) lo = hi - DFA_MAX;
   const u32 nk = hi - lo;
@@ -3391,7 +3396,7 @@ KERNEL ie_df_attn_g(const G float *q, u32 qs, G float *out, u32 os, const G floa
   float m[DFG_G], s[DFG_G];
 _Pragma("unroll")
   for (u32 g = 0; g < DFG_G; g++) {
-    qv[g] = *(const G f32x4 *)(q + (unsigned long)t * qs + (kh * DFG_G + g) * 128u + 4u * l) * scale;
+    qv[g] = *(const G f32x4 *)(q + (unsigned long)t * qs + (h0 + g) * 128u + 4u * l) * scale;
     o[g] = (f32x4){0.0f, 0.0f, 0.0f, 0.0f}, m[g] = -__builtin_inff(), s[g] = 0.0f;
   }
   const G float *kb = kc + kh * 128u + 4u * l, *vb = vc + kh * 128u + 4u * l;
@@ -3428,7 +3433,7 @@ _Pragma("unroll")
       const float f = dfg_m[v][g] == -__builtin_inff() ? 0.0f : __builtin_expf(dfg_m[v][g] - M); /* a wave with no keys */
       L += dfg_l[v][g] * f, O += dfg_o[v][g][i] * f;
     }
-    out[(unsigned long)t * os + (kh * DFG_G + g) * 128u + i] = O / L;
+    out[(unsigned long)t * os + (h0 + g) * 128u + i] = O / L;
   }
 }
 
@@ -12048,15 +12053,25 @@ KERNEL ie_ple_conv(const G float *a, const G float *c, const G float *res, const
       const u32 lag = (3u - k) * dil;
       if (lag == 0u) x[k] = a[(unsigned long)t * as + ch];
       else if (t >= lag) x[k] = a[(unsigned long)(t - lag) * as + ch];
-      else if (p >= lag) x[k] = ring[(unsigned long)((p - lag) & 15u) * n + ch];
+      else if (p >= lag) x[k] = ring[(unsigned long)((p - lag) & 31u) * n + ch];
       else x[k] = 0.0f;
     }
     const float acc = w0 * x[0] + w1 * x[1] + w2 * x[2] + w3 * x[3];
     const float cv = acc / (1.0f + __builtin_expf(-acc));
     b[(unsigned long)t * bs + ch] = res[(unsigned long)t * rs + ch] + c[(unsigned long)t * cs + ch] + cv;
   }
-  const u32 t0 = T > 16u ? T - 16u : 0u;
+  const u32 t0 = T > 32u ? T - 32u : 0u;
   for (u32 t = t0; t < T; t++)
-    ring[(unsigned long)((pos + t) & 15u) * n + ch] = a[(unsigned long)t * as + ch];
+    ring[(unsigned long)((pos + t) & 31u) * n + ch] = a[(unsigned long)t * as + ch];
+}
+
+/* Mean-pool nh HC streams [T][nh * n] -> [T][n] (optional IE_DF_TAP=0 target-layer feature tap). */
+KERNEL ie_hc_mean(const G float *a, G float *b, u32 n, u32 nh, u32 as, u32 bs) {
+  const u32 d = wgid() * NT + tid(), t = tokid();
+  if (d >= n) return;
+  const float inv = 1.0f / (float)nh;
+  float s = 0.0f;
+  for (u32 h = 0; h < nh; h++) s += a[(unsigned long)t * as + (unsigned long)h * n + d];
+  b[(unsigned long)t * bs + d] = s * inv;
 }
 #endif /* !IE_MEGA */

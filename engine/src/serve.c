@@ -1212,12 +1212,21 @@ static void *engine_main(void *arg) {
     O.draft = gpu && (O.mtp || gguf_has_mtp(&G) || O.dflash || O.dspark) ? MTP_DRAFT_DEFAULT : 0u;
     if (!O.draft && gpu) fprintf(stderr, "ie-serve: no MTP head in %s (--mtp FILE): no speculative decoding\n", O.path);
   }
-  if (O.draft && (O.mtp || gguf_has_mtp(&G) || (!O.dflash && !O.dspark))) { /* a DFlash/DSpark drafter alone needs no MTP head */
+  const int lookup_only = getenv("IE_LOOKUP_ONLY") && getenv("IE_LOOKUP_ONLY")[0] != '0';
+  if (O.draft && !lookup_only && (O.mtp || gguf_has_mtp(&G) || (!O.dflash && !O.dspark))) { /* a DFlash/DSpark drafter alone needs no MTP head */
     spec_set_draft(O.draft);
     if (O.mtp) gguf_open(&G2, O.mtp);
-    if (!model_load_mtp(&M, O.mtp ? &G2 : &G)) ie_die("no MTP head (blk.N.nextn.*) in %s", O.mtp ? O.mtp : O.path);
-    const char *dh = getenv("IE_DRAFT_HEAD");
-    if (!(dh && !strcmp(dh, "q8"))) model_make_draft_head(&M, &G);
+    if (model_load_mtp(&M, O.mtp ? &G2 : &G)) {
+      const char *dh = getenv("IE_DRAFT_HEAD");
+      if (!(dh && !strcmp(dh, "q8"))) model_make_draft_head(&M, &G);
+    } else if (O.mtp) {
+      ie_die("no MTP head (blk.N.nextn.*) in %s", O.mtp);
+    } else {
+      fprintf(stderr, "ie-serve: suffix/SAM lookup-only drafting (D=%u, no MTP/DFlash)\n", O.draft);
+    }
+  } else if (O.draft && lookup_only) {
+    spec_set_draft(O.draft);
+    fprintf(stderr, "ie-serve: suffix/SAM lookup-only drafting (D=%u, IE_LOOKUP_ONLY=1)\n", O.draft);
   } else if (O.draft && O.dflash) {
     spec_set_draft(O.draft);
     /* the draft vocabulary (IE_DRAFT_VOCAB, default the first 65536 ids): model_make_df_head builds the drafter's Q8

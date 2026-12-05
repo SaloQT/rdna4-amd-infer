@@ -643,7 +643,7 @@ backend *cpu_open(const model *m, const graph *g) {
   b->ring = ie_alloc((size_t)m->n_rec * 4 * m->conv_dim * 4 + 4);
   b->st = ie_alloc((size_t)m->n_rec * m->n_vh * m->sd * m->sd * 4 + 4);
   b->sc_ring = ie_alloc((size_t)m->sc_tot * 4u * 4u + 4u);
-  b->ple_ring = ie_alloc((size_t)m->n_ple * 16u * m->hc_dim * 4u + 4u);
+  b->ple_ring = ie_alloc((size_t)m->n_ple * 32u * m->hc_dim * 4u + 4u);
   b->ple_toks = m->n_ple ? ie_alloc((size_t)g->n_ctx * 4u + 4u) : NULL;
   u32 hq_n = 0;
   for (u32 i = 0; i < g->n_ops; i++)
@@ -998,17 +998,26 @@ static uint32_t cpu_step(backend *bk, uint32_t tok, uint32_t pos, float *logits,
       }
       case OP_PLE_CONV: {
         const u32 dil = o->nh;
-        float *pring = B->ple_ring + (size_t)o->scoff * 16u * o->n;
+        float *pring = B->ple_ring + (size_t)o->scoff * 32u * o->n;
         for (u32 c = 0; c < o->n; c++) {
           float acc = 0.0f;
           for (u32 k = 0; k < 4u; k++) {
             const u32 lag = (3u - k) * dil;
-            const float xv = lag == 0u ? a[c] : (pos >= lag ? pring[((pos - lag) & 15u) * o->n + c] : 0.0f);
+            const float xv = lag == 0u ? a[c] : (pos >= lag ? pring[((pos - lag) & 31u) * o->n + c] : 0.0f);
             acc += xv * o->v->f[(size_t)c * 4u + k];
           }
           bb[c] = res[c] + cc[c] + silu(acc);
         }
-        memcpy(pring + (size_t)(pos & 15u) * o->n, a, (size_t)o->n * 4u);
+        memcpy(pring + (size_t)(pos & 31u) * o->n, a, (size_t)o->n * 4u);
+        break;
+      }
+      case OP_HC_MEAN: {
+        const float inv = 1.0f / (float)o->nh;
+        for (u32 d = 0; d < o->n; d++) {
+          float s = 0.0f;
+          for (u32 h = 0; h < o->nh; h++) s += a[(size_t)h * o->n + d];
+          bb[d] = s * inv;
+        }
         break;
       }
       case OP_ARGMAX: {

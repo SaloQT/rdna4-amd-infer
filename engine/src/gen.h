@@ -91,6 +91,7 @@ uint32_t prefill_at(backend *b, const graph *g, uint32_t vocab, const uint32_t *
 uint32_t spec_verify_max(void);
 /* The most MTP drafts per step (before the backend is made): the verify room holds 1 + D tokens. */
 void spec_set_draft(uint32_t D);
+uint32_t spec_draft_max(void);
 uint32_t spec_room(uint32_t draft);
 uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out, uint32_t n_prompt, uint32_t total, uint32_t D,
                        int64_t eos, int stop, uint32_t first, uint32_t hrow, sampler *sp, uint32_t V, double *gen_ms,
