@@ -480,14 +480,24 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
   const u32 s0 = hl ? 0x01000504u : 0x05040100u, s1 = hl ? 0x03020706u : 0x07060302u;
   const unsigned long slot = (unsigned long)nv * 16384u;
   const unsigned long wrs = (unsigned long)nv * 128u, qrs = (unsigned long)nk * 256u;
-  const G float *Sp = S + (unsigned long)c * slot + (unsigned long)h * 16384u;
-
+  const int st_f16 = (ns & 0x80000000u) != 0u;
+  ns &= 0x7FFFFFFFu;
   gw_f8 st[8];
+  if (st_f16) {
+    const G f16 *Sph = (const G f16 *)S + (unsigned long)c * slot + (unsigned long)h * 16384u;
 #pragma unroll
-  for (u32 kd = 0; kd < 8u; kd++)
+    for (u32 kd = 0; kd < 8u; kd++)
 #pragma unroll
-    for (u32 e = 0; e < 8u; e++)
-      st[kd][e] = pos ? Sp[(16u * kd + 2u * e + hl) * 128u + col] : 0.0f;
+      for (u32 e = 0; e < 8u; e++)
+        st[kd][e] = pos ? (float)Sph[(16u * kd + 2u * e + hl) * 128u + col] : 0.0f;
+  } else {
+    const G float *Sp = S + (unsigned long)c * slot + (unsigned long)h * 16384u;
+#pragma unroll
+    for (u32 kd = 0; kd < 8u; kd++)
+#pragma unroll
+      for (u32 e = 0; e < 8u; e++)
+        st[kd][e] = pos ? Sp[(16u * kd + 2u * e + hl) * 128u + col] : 0.0f;
+  }
 
   float nw_q[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   if (nw) {
@@ -686,12 +696,21 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
     }
   }
 
-  G float *Sw = S + (unsigned long)((c + T - 1u) % ns) * slot + (unsigned long)h * 16384u;
+  if (st_f16) {
+    G f16 *Swh = (G f16 *)S + (unsigned long)((c + T - 1u) % ns) * slot + (unsigned long)h * 16384u;
 #pragma unroll
-  for (u32 kd = 0; kd < 8u; kd++)
+    for (u32 kd = 0; kd < 8u; kd++)
 #pragma unroll
-    for (u32 e = 0; e < 8u; e++)
-      Sw[(16u * kd + 2u * e + hl) * 128u + col] = st[kd][e];
+      for (u32 e = 0; e < 8u; e++)
+        Swh[(16u * kd + 2u * e + hl) * 128u + col] = (f16)st[kd][e];
+  } else {
+    G float *Sw = S + (unsigned long)((c + T - 1u) % ns) * slot + (unsigned long)h * 16384u;
+#pragma unroll
+    for (u32 kd = 0; kd < 8u; kd++)
+#pragma unroll
+      for (u32 e = 0; e < 8u; e++)
+        Sw[(16u * kd + 2u * e + hl) * 128u + col] = st[kd][e];
+  }
 }
 #else
 KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float *W, const G float *Mb,
@@ -704,14 +723,24 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
   const u32 col = 16u * w + rl;
   const unsigned long slot = (unsigned long)nv * 16384u;
   const unsigned long wrs = (unsigned long)nv * 128u, qrs = (unsigned long)nk * 256u;
-  const G float *Sp = S + (unsigned long)c * slot + (unsigned long)h * 16384u;
-
+  const int st_f16 = (ns & 0x80000000u) != 0u;
+  ns &= 0x7FFFFFFFu;
   gw_f8 st[8];
+  if (st_f16) {
+    const G f16 *Sph = (const G f16 *)S + (unsigned long)c * slot + (unsigned long)h * 16384u;
 #pragma unroll
-  for (u32 kd = 0; kd < 8u; kd++)
+    for (u32 kd = 0; kd < 8u; kd++)
 #pragma unroll
-    for (u32 e = 0; e < 8u; e++)
-      st[kd][e] = pos ? Sp[(16u * kd + 8u * hl + e) * 128u + col] : 0.0f;
+      for (u32 e = 0; e < 8u; e++)
+        st[kd][e] = pos ? (float)Sph[(16u * kd + 8u * hl + e) * 128u + col] : 0.0f;
+  } else {
+    const G float *Sp = S + (unsigned long)c * slot + (unsigned long)h * 16384u;
+#pragma unroll
+    for (u32 kd = 0; kd < 8u; kd++)
+#pragma unroll
+      for (u32 e = 0; e < 8u; e++)
+        st[kd][e] = pos ? Sp[(16u * kd + 8u * hl + e) * 128u + col] : 0.0f;
+  }
 
   float nw_q[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   if (nw) {
@@ -930,12 +959,21 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
     }
   }
 
-  G float *Sw = S + (unsigned long)((c + T - 1u) % ns) * slot + (unsigned long)h * 16384u;
+  if (st_f16) {
+    G f16 *Swh = (G f16 *)S + (unsigned long)((c + T - 1u) % ns) * slot + (unsigned long)h * 16384u;
 #pragma unroll
-  for (u32 kd = 0; kd < 8u; kd++)
+    for (u32 kd = 0; kd < 8u; kd++)
 #pragma unroll
-    for (u32 e = 0; e < 8u; e++)
-      Sw[(16u * kd + 8u * hl + e) * 128u + col] = st[kd][e];
+      for (u32 e = 0; e < 8u; e++)
+        Swh[(16u * kd + 8u * hl + e) * 128u + col] = (f16)st[kd][e];
+  } else {
+    G float *Sw = S + (unsigned long)((c + T - 1u) % ns) * slot + (unsigned long)h * 16384u;
+#pragma unroll
+    for (u32 kd = 0; kd < 8u; kd++)
+#pragma unroll
+      for (u32 e = 0; e < 8u; e++)
+        Sw[(16u * kd + 8u * hl + e) * 128u + col] = st[kd][e];
+  }
 }
 #endif /* __GFX11__ */
 

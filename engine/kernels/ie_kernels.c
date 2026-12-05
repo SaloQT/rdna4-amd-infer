@@ -5031,6 +5031,109 @@ KERNEL ie_gdn1_t1_v6_nt(const G float *in, G float *out, G u8 *oq, G float *ring
                         u32 qs, u32 c, u32 rw) {
   gdn1_t1_v6_body(in, out, oq, ring, S, cw, dtb, sa, nw, pos, cd, nk, nv, eps, is, os, qs, c, rw);
 }
+/* DAMP FP16 recurrent state T=1 GDN1 (v6 structure, 80 VGPR / 16 waves / 0 spills):
+ * keeps state in f16 registers (32 VGPRs vs 64), 64-bit f16x4 NT loads/stores (halving state
+ * DRAM traffic 126 -> 63 MB/tok), full FP32 internal delta-rule math, single f16 rounding/tok. */
+typedef f16 gdn_h4 __attribute__((ext_vector_type(4)));
+typedef float gdn_f2 __attribute__((ext_vector_type(2)));
+typedef f16 gdn_h2 __attribute__((ext_vector_type(2)));
+static inline gdn_f4 gdn_cvt4(gdn_h4 hv) { return (gdn_f4){(float)hv[0], (float)hv[1], (float)hv[2], (float)hv[3]}; }
+static inline gdn_h4 gdn_rnd4(gdn_f4 nv) {
+  const gdn_h2 lo = __builtin_convertvector((gdn_f2){nv[0], nv[1]}, gdn_h2);
+  const gdn_h2 hi = __builtin_convertvector((gdn_f2){nv[2], nv[3]}, gdn_h2);
+  return (gdn_h4){lo[0], lo[1], hi[0], hi[1]};
+}
+static inline __attribute__((always_inline)) void gdn1_t1_v6_f16r_body(
+    const G float *in, G float *out, G u8 *oq, G float *ring, G float *S, const G float *cw, const G float *dtb,
+    const G float *sa, const G float *nw, u32 pos, u32 cd, u32 nk, u32 nv, float eps, u32 is, u32 os, u32 qs, u32 c,
+    u32 rw, const int nt) {
+  const u32 h = wgid(), t0 = tid(), j = t0 & 127u, half = t0 >> 7, kh = h % nk, w = t0 >> 5, inner = nv * 128u;
+  const u32 jc4 = t0 & 31u, jc = jc4 * 4u, rbase = w * 16u;
+  const unsigned long slot = (unsigned long)nv * 16384u;
+  const u32 ca = half ? nk * 128u + kh * 128u + j : kh * 128u + j, cv = 2u * nk * 128u + h * 128u + j;
+  G gdn_h4 *Sph4 = (G gdn_h4 *)((G f16 *)S + c * slot + (unsigned long)h * 16384u + (unsigned long)rbase * 128u + jc);
+  gdn_h4 sth[16];
+  if (pos) {
+#pragma unroll
+    for (u32 rr = 0; rr < 16u; rr++) sth[rr] = nt ? __builtin_nontemporal_load(&Sph4[rr * 32u]) : Sph4[rr * 32u];
+  } else {
+#pragma unroll
+    for (u32 rr = 0; rr < 16u; rr++) sth[rr] = (gdn_h4){0.0f, 0.0f, 0.0f, 0.0f};
+  }
+  const float dth = dtb[h], sah = sa[h];
+  const int sig_z = eps < 0.0f;
+  const float aeps = sig_z ? -eps : eps;
+  const float a = conv_ch(in, is, ring, cw, ca, 0u, pos, cd, rw && h == kh);
+  const float vv = half ? 0.0f : conv_ch(in, is, ring, cw, cv, 0u, pos, cd, rw);
+  const float ss = wave_sum_all(a * a);
+  if (lane() == 0u) gd_r[w] = ss;
+  lbarrier();
+  const float n2 = half ? gd_r[4] + gd_r[5] + gd_r[6] + gd_r[7] : gd_r[0] + gd_r[1] + gd_r[2] + gd_r[3];
+  const float an = a * (1.0f / __builtin_sqrtf(n2 + aeps));
+  if (half) gd_k6[j] = an;
+  else gd_q6[j] = an, gd_v6[j] = vv;
+  const float beta = sigmoidf(in[cd + inner + h]);
+  const float al = in[cd + inner + nv + h] + dth;
+  const float sp = al > 20.0f ? al : __builtin_logf(1.0f + __builtin_expf(al));
+  const float decay = __builtin_expf(sp * sah);
+  lbarrier();
+  gdn_f4 pk = (gdn_f4)(0.0f);
+#pragma unroll
+  for (u32 c4 = 0; c4 < 4u; c4++) {
+    const gdn_f4 kk = *(const LDSP gdn_f4 *)(gd_k6 + rbase + 4u * c4);
+#pragma unroll
+    for (u32 q = 0; q < 4u; q++) pk += gdn_cvt4(sth[c4 * 4u + q]) * kk[q];
+  }
+  gd1_p4[w][jc4] = pk * decay;
+  lbarrier();
+  const gdn_f4 pk0 = (gd1_p4[0][jc4] + gd1_p4[1][jc4]) + (gd1_p4[2][jc4] + gd1_p4[3][jc4]);
+  const gdn_f4 pk1 = (gd1_p4[4][jc4] + gd1_p4[5][jc4]) + (gd1_p4[6][jc4] + gd1_p4[7][jc4]);
+  const gdn_f4 vv4 = *(const LDSP gdn_f4 *)(gd_v6 + jc);
+  const gdn_f4 delta4 = (vv4 - (pk0 + pk1)) * beta;
+  gdn_f4 po = (gdn_f4)(0.0f);
+#pragma unroll
+  for (u32 c4 = 0; c4 < 4u; c4++) {
+    const gdn_f4 kk = *(const LDSP gdn_f4 *)(gd_k6 + rbase + 4u * c4);
+    const gdn_f4 qq = *(const LDSP gdn_f4 *)(gd_q6 + rbase + 4u * c4);
+#pragma unroll
+    for (u32 q = 0; q < 4u; q++) {
+      const u32 rr = c4 * 4u + q;
+      const gdn_f4 nv = gdn_cvt4(sth[rr]) * decay + delta4 * kk[q];
+      sth[rr] = gdn_rnd4(nv);
+      if (nt) __builtin_nontemporal_store(sth[rr], &Sph4[rr * 32u]);
+      else Sph4[rr * 32u] = sth[rr];
+      po += nv * qq[q];
+    }
+  }
+  gd2_p4[w][jc4] = po;
+  lbarrier();
+  const u32 j4 = j >> 2, jl = j & 3u;
+  const float o0 = (gd2_p4[0][j4][jl] + gd2_p4[1][j4][jl]) + (gd2_p4[2][j4][jl] + gd2_p4[3][j4][jl]);
+  const float o1 = (gd2_p4[4][j4][jl] + gd2_p4[5][j4][jl]) + (gd2_p4[6][j4][jl] + gd2_p4[7][j4][jl]);
+  const float nwj = nw[j];
+  const float o = (o0 + o1) * (1.0f / __builtin_sqrtf(128.0f));
+  const float s2 = wave_sum_all(o * o);
+  if (lane() == 0u) gd_r[w] = s2;
+  lbarrier();
+  if (!half) {
+    const float n3 = gd_r[0] + gd_r[1] + gd_r[2] + gd_r[3];
+    const float z = in[cd + h * 128u + j];
+    const float zg = sig_z ? (1.0f / (1.0f + __builtin_expf(-z))) : (z / (1.0f + __builtin_expf(-z)));
+    const float y = o * (1.0f / __builtin_sqrtf(n3 / 128.0f + aeps)) * nwj * zg;
+    if (out) out[h * 128u + j] = y;
+    if (oq) quant_wave(y, (h * 128u + j) >> 5, oq, inner >> 5);
+  }
+}
+KERNEL ie_gdn1_t1_v6_f16r(const G float *in, G float *out, G u8 *oq, G float *ring, G float *S, const G float *cw, const G float *dtb,
+                          const G float *sa, const G float *nw, u32 pos, u32 cd, u32 nk, u32 nv, float eps, u32 is, u32 os,
+                          u32 qs, u32 c, u32 rw) {
+  gdn1_t1_v6_f16r_body(in, out, oq, ring, S, cw, dtb, sa, nw, pos, cd, nk, nv, eps, is, os, qs, c, rw, 1);
+}
+KERNEL ie_gdn1_t1_v6_f16r_t(const G float *in, G float *out, G u8 *oq, G float *ring, G float *S, const G float *cw, const G float *dtb,
+                            const G float *sa, const G float *nw, u32 pos, u32 cd, u32 nk, u32 nv, float eps, u32 is, u32 os,
+                            u32 qs, u32 c, u32 rw) {
+  gdn1_t1_v6_f16r_body(in, out, oq, ring, S, cw, dtb, sa, nw, pos, cd, nk, nv, eps, is, os, qs, c, rw, 0);
+}
 KERNEL ie_gdn1(const G float *in, G float *out, G u8 *oq, G float *ring, G float *S, const G float *cw, const G float *dtb,
                const G float *sa, const G float *nw, u32 pos, u32 cd, u32 nk, u32 nv, float eps, u32 T, u32 is, u32 os,
                u32 qs, u32 c, u32 wfrom, u32 rw, u32 ns, G float *rec) {
@@ -5325,8 +5428,15 @@ KERNEL ie_gdn(const G float *in, G float *out, G float *ring, G float *S, const 
   const unsigned long slot = (unsigned long)nv * 16384u, own = (unsigned long)h * 16384u + (16u * w) * 128u + 32u * cq + l;
   /* the state loads first: they do not depend on the conv, so their
    * memory latency overlaps it */
+  const int st_f16 = (ns & 0x80000000u) != 0u;
+  ns &= 0x7FFFFFFFu;
   float st[16];
-  for (u32 ii = 0; ii < 16u; ii++) st[ii] = pos ? S[c * slot + own + ii * 128u] : 0.0f;
+  if (st_f16) {
+    const G f16 *Sh = (const G f16 *)S;
+    for (u32 ii = 0; ii < 16u; ii++) st[ii] = pos ? (float)Sh[c * slot + own + ii * 128u] : 0.0f;
+  } else {
+    for (u32 ii = 0; ii < 16u; ii++) st[ii] = pos ? S[c * slot + own + ii * 128u] : 0.0f;
+  }
   for (u32 t = 0; t < T; t++) {
     const G float *it = in + t * is;
     /* conv + SiLU: threads < 128 do q (channel kh*128 + j128), threads >=
@@ -5366,12 +5476,21 @@ KERNEL ie_gdn(const G float *in, G float *out, G float *ring, G float *S, const 
     if (rt && w == 0u) rt[GDN_RECD + 32u * cq + l] = delta;
     barrier();
     float po = 0.0f;
-    G float *Sw = S + ((c + t) % ns) * slot + own;
     const int wr = t >= wfrom && (!rec || t == 0u); /* uniform; with records only token 0's state is kept */
-    for (u32 ii = 0; ii < 16u; ii++) {
-      st[ii] += gd_k[16u * w + ii] * delta;
-      if (wr) Sw[ii * 128u] = st[ii];
-      po += st[ii] * gd_q[16u * w + ii];
+    if (st_f16 && wr) {
+      G f16 *Swh = (G f16 *)S + ((c + t) % ns) * slot + own;
+      for (u32 ii = 0; ii < 16u; ii++) {
+        st[ii] += gd_k[16u * w + ii] * delta;
+        Swh[ii * 128u] = (f16)st[ii];
+        po += st[ii] * gd_q[16u * w + ii];
+      }
+    } else {
+      G float *Sw = S + ((c + t) % ns) * slot + own;
+      for (u32 ii = 0; ii < 16u; ii++) {
+        st[ii] += gd_k[16u * w + ii] * delta;
+        if (wr) Sw[ii * 128u] = st[ii];
+        po += st[ii] * gd_q[16u * w + ii];
+      }
     }
     gd_p8[w][l] = po;
     barrier();
