@@ -307,6 +307,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_GEMM_Q8W, /* gfx11: the same for one MAT_Q8 matrix, in place of ie_gemm_q8r */
        K_PF_RUN,   /* decode weight prefetch on a second queue (pf_step) */
        K_GEMM_Q8W64, /* gfx11: ie_gemm_q8w with 64-token passes, for chunks of up to 64 tokens */
+       K_GEMM_X8_GUL, /* gfx11: fused gate/up expert WMMA GEMM + SwiGLU + Q8 for prompt chunks */
        K_GEXP_VT, /* small-T deduplicated 4-row/wave Q8/Q8T expert GEMV (T <= IE_GEXP_VT) */
        K_GEMV_Q8_XT8, K_GEMV_Q8_XT16, /* verify T=2..16 grid-stride nontemporal Q8 GEMV */
        K_GDN_PREP_RING_S, /* ie_gdn_prep_ring with contiguous per-wave slices + 3-elem shift register */
@@ -474,7 +475,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
                "ie_hc_init", "ie_grmsnorm", "ie_hc_silu", "ie_hc_mix", "ie_hc_combine", "ie_shexp_gate", "ie_ple_gate", "ie_ple_conv",
                "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t", "ie_embed_q8_t", "ie_hc_upmix_t", "ie_hc_norm_rn_t", "ie_hc_upmix_rn_t",
-               "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_gexp_vt", "ie_gemv_q8q8_xt8", "ie_gemv_q8q8_xt16", "ie_gdn_prep_ring_s", "ie_attn_fa_fast", "ie_gemm_f32_t64", "ie_gemm_q8w64_k4", "ie_gexp_dnl_r4t", "ie_gexp_gul", "ie_gexp_dnl",
+               "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_gemm_x8_gul", "ie_gexp_vt", "ie_gemv_q8q8_xt8", "ie_gemv_q8q8_xt16", "ie_gdn_prep_ring_s", "ie_attn_fa_fast", "ie_gemm_f32_t64", "ie_gemm_q8w64_k4", "ie_gexp_dnl_r4t", "ie_gexp_gul", "ie_gexp_dnl",
                "ie_gdn1_t1",
                "ie_hc_norm_down",
                "ie_hc_post_x",
@@ -3284,7 +3285,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_hadq = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
     }
-    if (i == K_EMBED_Q8_T || i == K_GEXP_DNL_R4T || i == K_HC_UPMIX_T || i == K_HC_NORM_RN_T || i == K_HC_UPMIX_RN_T || i == K_PF_RUN || i == K_GEMM_Q8W64 || i == K_GEXP_VT || i == K_GEMV_Q8_XT8 || i == K_GEMV_Q8_XT16 || i == K_GDN_PREP_RING_S || i == K_ATTN_FA_FAST || i == K_GEMM_F32_T64 || i == K_GEMM_Q8W64_K4 || i == K_GEXP_GUL || i == K_GEXP_DNL || i == K_GDN1_T1 || i == K_HC_NORM_DOWN || i == K_HC_POST_X || i == K_Q4_SHEXP_DOWN || i == K_Q4_ROUTER_ROUTE) { /* optional: without them, one launch per token / the GEMM and mix apart */
+    if (i == K_EMBED_Q8_T || i == K_GEXP_DNL_R4T || i == K_HC_UPMIX_T || i == K_HC_NORM_RN_T || i == K_HC_UPMIX_RN_T || i == K_PF_RUN || i == K_GEMM_Q8W64 || i == K_GEMM_X8_GUL || i == K_GEXP_VT || i == K_GEMV_Q8_XT8 || i == K_GEMV_Q8_XT16 || i == K_GDN_PREP_RING_S || i == K_ATTN_FA_FAST || i == K_GEMM_F32_T64 || i == K_GEMM_Q8W64_K4 || i == K_GEXP_GUL || i == K_GEXP_DNL || i == K_GDN1_T1 || i == K_HC_NORM_DOWN || i == K_HC_POST_X || i == K_Q4_SHEXP_DOWN || i == K_Q4_ROUTER_ROUTE) { /* optional: without them, one launch per token / the GEMM and mix apart */
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -12086,6 +12087,38 @@ static int dnl_r4t_on(void) {
   if (on < 0) on = getenv("IE_DNL_R4T") ? atoi(getenv("IE_DNL_R4T")) : 1;
   return on;
 }
+
+/* Qwen4 MoE prompt-chunk gate/up + SwiGLU fusion (IE_X8_GUL=0: off): OP_GEMV_EXP (gate/up) + OP_MOE_SWIGLU
+ * into one launch of ie_gemm_x8_gul (eliminates 40 launches + 10.74 GB ye DRAM traffic at 4K; bitwise exact). */
+static u32 qwen4_moe_pf_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
+  static int on = -1;
+  if (on < 0) on = !(getenv("IE_X8_GUL") && getenv("IE_X8_GUL")[0] == '0');
+  if (!on || !b->k[K_GEMM_X8_GUL] || T < 17u || i + 2u > i1) return 0;
+  const graph *g = b->g;
+  const op *o = &g->ops[i], *on_op = &g->ops[i + 1u];
+  if (o->kind != OP_GEMV_EXP || on_op->kind != OP_MOE_SWIGLU || on_op->a != o->b || on_op->qo < 0 || !on_op->dead_b || !deadb_on())
+    return 0;
+  const mat *w = o->w;
+  const u32 eff = on_op->n, K = o->nh;
+  if (!w || w->kind != MAT_Q8 || w->nb % 8u != 0u || w->rows != 2u * eff || (eff & 63u) != 0u || w->lora || w->had ||
+      o->aoff || o->boff || o->coff || o->res >= 0 || o->astr != 0u || on_op->aoff || on_op->boff || on_op->nh != K)
+    return 0;
+  const int in_id[1] = {o->a}, out_id[1] = {on_op->qo};
+  if (!hc_disjoint(g, in_id, 1, out_id, 1)) return 0;
+  const u32 xs = g->bufs[o->a].stride, qstr = on_op->bstr;
+  if (g->bufs[on_op->qo].stride != K * qstr) return 0;
+  void *w0 = b->d[i].w0, *w1 = b->d[i].w1;
+  void *A = b->arena + g->bufs[o->a].off, *MQ = b->arena + g->bufs[on_op->qo].off;
+  u32 nb = w->nb, qwn = w->rows * nb * 8u, qsn = w->rows * nb, xdiv = K;
+  u32 kind = w->tiled ? IE_KIND_Q8T : (u32)w->kind;
+  u32 ns = x8_split(nb, T);
+  u32 eff_arg = eff, xs_arg = xs, qs_arg = qstr;
+  void *ta[] = {&w0, &w1, &A, &MQ, &eff_arg, &nb, &b->ms_list, &b->ms_offs, &ns, &qwn, &qsn, &xs_arg, &qs_arg, &xdiv, &kind};
+  tr_span(g, i, 2u);
+  launch_t(b, K_GEMM_X8_GUL, eff / 64u, b->m->n_exp * ns, ta);
+  return 2u;
+}
+
 static u32 qwen4_moe_fuse(gpu_backend *b, u32 i, u32 i1) {
   const graph *g = b->g;
   const op *o = &g->ops[i];
@@ -12359,6 +12392,16 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
     }
     if (b->m->arch == ARCH_QWEN4 && T == 1u && k == OP_GEMV_EXP && moe_fuse_on() && !nobatch && !mk.rec && !gdump_on()) {
       const u32 nf = qwen4_moe_fuse(b, i, i1);
+      if (nf) {
+        if (b->prof)
+          for (u32 j = i; j < i + nf; j++)
+            if (j < g->n_main || b->prof == 3) HIP(H.EventRecord(b->pev[j], NULL));
+        i += nf - 1u;
+        continue;
+      }
+    }
+    if (b->m->arch == ARCH_QWEN4 && T >= 17u && k == OP_GEMV_EXP && !nobatch && !mk.rec && !gdump_on()) {
+      const u32 nf = qwen4_moe_pf_fuse(b, i, i1, T);
       if (nf) {
         if (b->prof)
           for (u32 j = i; j < i + nf; j++)

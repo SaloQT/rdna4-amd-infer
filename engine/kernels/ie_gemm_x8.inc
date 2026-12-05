@@ -586,5 +586,151 @@ KERNEL ie_hc_upmix_rn_t(const G u32 *qw, const G f16 *qs, const G u8 *xq, u32 xs
   }
 }
 #endif
+
+#if defined(__GFX11__) && !defined(X8_SFX) && !defined(X8_SFX2)
+/* ie_gemm_x8_gul: fused gate/up MAT_Q8/Q8T expert WMMA GEMM + SwiGLU + Q8_0 quantization for prompt chunks.
+ * Grid (eff / 64, n_exp * ns), block 256. Waves 0..3 compute gate rows rb + 16*w; waves 4..7 compute matching
+ * up rows eff + rb + 16*(w-4). Unions LDS stage {q[2], d[2]} (19,456 B) with epilogue y[32][128] (16,384 B).
+ * 100% bitwise identical to ie_gemm_x8 + ie_swiglu! */
+static LDS union {
+  struct {
+    u8 q[2][X8_TP * X8_QS];
+    float d[2][X8_KB * X8_TP];
+  } s;
+  float y[X8_TP][8u * 16u];
+} x8g_lds __attribute__((aligned(16)));
+
+KERNEL ie_gemm_x8_gul(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *MQ, u32 eff, u32 nb,
+                      const G u32 *list, const G u32 *offs, u32 ns_in, u32 qwn, u32 qsn, u32 xs, u32 qstr,
+                      u32 xdiv, u32 kind) {
+  const u32 ns = ns_in ? ns_in : 1u, e = tokid() / ns, q = tokid() % ns;
+  const u32 p0 = offs[e] + q * X8_TP, p1 = offs[e + 1u];
+  const u32 rb = wgid() * 64u;
+  if (p0 >= p1 || rb >= eff) return;
+  const u32 t0 = tid(), w = t0 >> 5, l = lane(), h = l >> 4, c = l & 15u;
+  const u32 rw = (w >= 4u ? eff : 0u) + rb + (w & 3u) * 16u;
+  const u32 tiled = kind == IE_KIND_Q8T;
+  const u32 wst = tiled ? 512u : 32u, sst = tiled ? 16u : 1u;
+  const G u8 *qw = (const G u8 *)(qw0 + (unsigned long)e * qwn);
+  const G f16 *qs = (const G f16 *)(qs0 + (unsigned long)e * qsn);
+  const u32 rr = rw + c;
+  const unsigned long bi = tiled ? (unsigned long)(rr >> 4) * nb * 16u + (rr & 15u) : (unsigned long)rr * nb;
+  const G u8 *wrow = qw + bi * 32u;
+  const G f16 *srow = qs + bi;
+
+  v8i x8z = (v8i)(0);
+  __asm__ volatile("" : "+v"(x8z));
+
+  for (u32 pb = p0; pb < p1; pb += X8_TP * ns) {
+    if (pb > p0) lbarrier(); /* previous pass's x8g_lds.y reads done before x8g_lds.s writes */
+    const u32 npp = p1 - pb < X8_TP ? p1 - pb : X8_TP;
+    const G u8 *xq[X8_NQ];
+    u32 lq[X8_NQ], vq[X8_NQ];
+#pragma unroll
+    for (u32 s = 0; s < X8_NQ; s++) {
+      const u32 i = t0 + NT * s, pj = i >> 4, o = i & 15u;
+      vq[s] = pj < npp;
+      const u32 pid = list[pb + (vq[s] ? pj : 0u)];
+      xq[s] = X + (unsigned long)(pid / xdiv) * xs + o * 16u;
+      lq[s] = pj * X8_QS + o * 16u;
+    }
+    const G float *xd[X8_ND];
+    u32 ld[X8_ND], vd[X8_ND];
+#pragma unroll
+    for (u32 s = 0; s < X8_ND; s++) {
+      const u32 i = t0 + NT * s, dk = i / X8_TP, dj = i % X8_TP, dm = dj & 15u;
+      vd[s] = i < X8_TP * X8_KB && dj < npp;
+      ld[s] = i < X8_TP * X8_KB ? dk * X8_TP + (dj & ~15u) + (dm & 1u) * 8u + (dm >> 1) : ~0u;
+      const u32 pid = list[pb + (vd[s] ? dj : 0u)];
+      xd[s] = (const G float *)(X + (unsigned long)(pid / xdiv) * xs + 32u * nb) + dk;
+    }
+    u32x4 rq[X8_NQ];
+    float rd[X8_ND];
+#define X8G_FETCH(kb0_)                                                                        \
+  do {                                                                                         \
+    _Pragma("unroll") for (u32 s = 0; s < X8_NQ; s++)                                          \
+        rq[s] = vq[s] ? *(const G u32x4 *)(xq[s] + ((kb0_) << 5)) : (u32x4)(0u);               \
+    _Pragma("unroll") for (u32 s = 0; s < X8_ND; s++) rd[s] = vd[s] ? xd[s][(kb0_)] : 0.0f;    \
+  } while (0)
+#define X8G_STORE(bf_)                                                                         \
+  do {                                                                                         \
+    _Pragma("unroll") for (u32 s = 0; s < X8_NQ; s++)                                          \
+        *(LDSP u32x4 *)(x8g_lds.s.q[bf_] + lq[s]) = rq[s];                                     \
+    _Pragma("unroll") for (u32 s = 0; s < X8_ND; s++)                                          \
+        if (ld[s] != ~0u) x8g_lds.s.d[bf_][ld[s]] = rd[s];                                     \
+  } while (0)
+
+    f8 acc[X8_TT];
+#pragma unroll
+    for (u32 j = 0; j < X8_TT; j++) acc[j] = (f8)(0.0f);
+    X8G_FETCH(0u);
+    X8G_STORE(0u);
+    lbarrier();
+
+    x8_v4i w0[X8_PF + 1u], w1[X8_PF + 1u];
+    float wd[X8_PF + 1u];
+#pragma unroll
+    for (u32 qp = 0; qp < X8_PF; qp++) {
+      const u32 g = qp < nb ? qp : nb - 1u;
+      const G u32x4 *p = (const G u32x4 *)(wrow + g * wst);
+      w0[qp] = __builtin_bit_cast(x8_v4i, p[0]);
+      w1[qp] = __builtin_bit_cast(x8_v4i, p[1]);
+      wd[qp] = (float)srow[g * sst];
+    }
+    u32 bf = 0u;
+    for (u32 kb0 = 0u; kb0 < nb; kb0 += X8_KB) {
+      const int more = kb0 + X8_KB < nb;
+      if (more) X8G_FETCH(kb0 + X8_KB);
+#pragma unroll
+      for (u32 k = 0u; k < X8_KB; k++) {
+        const u32 sc = k % (X8_PF + 1u), sn = (k + X8_PF) % (X8_PF + 1u);
+        const u32 gn = kb0 + k + X8_PF < nb ? kb0 + k + X8_PF : nb - 1u;
+        const G u32x4 *p = (const G u32x4 *)(wrow + gn * wst);
+        w0[sn] = __builtin_bit_cast(x8_v4i, p[0]);
+        w1[sn] = __builtin_bit_cast(x8_v4i, p[1]);
+        wd[sn] = (float)srow[gn * sst];
+#pragma unroll
+        for (u32 j = 0u; j < X8_TT; j++) {
+          if (16u * j >= npp) break;
+          const LDSP u8 *ap = x8g_lds.s.q[bf] + (16u * j + c) * X8_QS + (k << 5);
+          const x8_v4i a0 = *(const LDSP x8_v4i *)ap, a1 = *(const LDSP x8_v4i *)(ap + 16u);
+          const LDSP f32x4 *dp = (const LDSP f32x4 *)(x8g_lds.s.d[bf] + k * X8_TP + 16u * j + 8u * h);
+          const f32x4 d0 = dp[0], d1 = dp[1];
+          const float dx[8] = {d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w};
+          v8i cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, w0[sc], x8z, false);
+          cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, w1[sc], cc, false);
+#pragma unroll
+          for (u32 v = 0u; v < 8u; v++) acc[j][v] += (wd[sc] * dx[v]) * (float)cc[v];
+        }
+      }
+      if (more) X8G_STORE(bf ^ 1u);
+      lbarrier();
+      bf ^= 1u;
+    }
+#undef X8G_FETCH
+#undef X8G_STORE
+
+    /* Epilogue: spill gate (cols 0..63) & up (cols 64..127) to x8g_lds.y (loop ended with lbarrier) */
+#pragma unroll
+    for (u32 j = 0u; j < X8_TT; j++)
+#pragma unroll
+      for (u32 v = 0u; v < 8u; v++) {
+        const u32 pj = 16u * j + 2u * v + h;
+        if (pj < npp) x8g_lds.y[pj][16u * w + c] = acc[j][v];
+      }
+    lbarrier();
+
+    /* 8 waves = 4 token streams x 2 Q8_0 blocks (32 dims each = 64 dims total) */
+    const u32 blk = w & 1u, wtok = w >> 1, b_idx = (rb >> 5) + blk, nb_eff = eff >> 5;
+    for (u32 pj = wtok; pj < npp; pj += 4u) {
+      const u32 pid = list[pb + pj];
+      const float g = x8g_lds.y[pj][32u * blk + l];
+      const float u = x8g_lds.y[pj][64u + 32u * blk + l];
+      const float v = g / (1.0f + __builtin_expf(-g)) * u;
+      quant_wave(v, b_idx, MQ + (unsigned long)pid * qstr, nb_eff);
+    }
+  }
+}
+#endif
 #undef X8N
 #endif
