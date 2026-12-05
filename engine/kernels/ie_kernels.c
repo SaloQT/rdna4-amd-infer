@@ -1136,6 +1136,9 @@ KERNEL ie_gemv_q8q8(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y
 #ifndef GX_R
 #define GX_R 1u
 #endif
+/* the weights as nontemporal loads: on gfx11 they do not allocate in the MALL, which keeps what ie_pf_run put there
+ * (decode 21.3 -> 20.9 ms/token without the prefetch, 20.1 -> 19.8 with it) */
+#define GX_WLD(p) __builtin_nontemporal_load((const G u32x4 *)(p))
 #ifndef GX_U
 #define GX_U 4u
 #endif
@@ -1148,8 +1151,9 @@ static inline float gx_xor(float v, u32 m) { /* the value of lane (this lane ^ m
   }
 }
 KERNEL ie_gemv_q8q8_x(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
-                      const G float *bias, const G float *res) {
+                      const G float *bias, const G float *res, G unsigned long *pfc) {
 #pragma clang fp contract(off) /* the rounding of ie_gemv_q8q8 */
+  if (pfc && wgid() == 0u && tid() == 0u) __atomic_store_n(pfc, (unsigned long)qw, __ATOMIC_RELAXED); /* ie_pf_run */
   const u32 lpr = 32u / GX_R, l = lane(), p = l % lpr;
   const G u32 *aw = (const G u32 *)xq;
   const G float *da = (const G float *)(xq + 32u * nb);
@@ -1170,8 +1174,8 @@ KERNEL ie_gemv_q8q8_x(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float 
       ok[k] = b < nb;
       const u32 bb = ok[k] ? b : p;
       const G u32 *wp = qw + ie_q8_dst_word(rr, bb, 0u, nb);
-      w0[k] = *(const G u32x4 *)wp;
-      w1[k] = *(const G u32x4 *)(wp + 4u);
+      w0[k] = GX_WLD(wp);
+      w1[k] = GX_WLD(wp + 4u);
       a0[k] = *(const G u32x4 *)(aw + bb * 8u);
       a1[k] = *(const G u32x4 *)(aw + bb * 8u + 4u);
       sc[k] = (float)qs[ie_q8_dst_scale(rr, bb, nb)] * da[bb];
@@ -1193,6 +1197,85 @@ KERNEL ie_gemv_q8q8_x(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float 
     for (u32 m = lpr >> 1; m >= 1u; m >>= 1) v += gx_xor(v, m);
   }
   if (p == 0u && r < rows) y[r] = epilogue(v, r, bias, res);
+  }
+}
+
+/* Decode weight prefetch, on a second queue beside a one-token step (src/hip.c pf_step). The step's weight segments in
+ * launch order: device address sp[j], start so[j] in their concatenation (so[ns]: the total), and sk[j] = the quants
+ * address of the ie_gemv_q8q8_x launch that reads segment j, else 0. Each ie_gemv_q8q8_x publishes its quants address
+ * in *cur as it starts; from then on these workgroups read the stream from the segment after it up to win bytes ahead,
+ * 64 KB per claim (ctl[0]: the next byte to claim), so the GEMVs that follow find their weights in the 32 MB MALL
+ * (about 3x DRAM's rate) while the small kernels between them leave DRAM idle. The loaded values are dropped. At the
+ * step's last marked launch (segment lastk, the lm_head) the window moves to the next step's first weights, which the
+ * lm_head's nontemporal reads and the host's round trip leave in the MALL; the kernel ends once it has claimed them, or
+ * after about 20 ms without a new launch. Started on a cursor still at lastk, it serves a step from its start. */
+#define PF_CH 65536u
+static LDS unsigned long pf_go[2];
+KERNEL ie_pf_run(const G unsigned long *sp, const G unsigned long *so, const G unsigned long *sk, u32 ns, u32 lastk,
+                 const G unsigned long *cur, G unsigned long *ctl, unsigned long win) {
+  const u32 t = tid();
+  unsigned long seen = 0ul, base = 0ul, tl = 0ul;
+  u32 j0 = 0u, started = 0u, wrap = 0u;
+  if (t == 0u) {
+    seen = __atomic_load_n(cur, __ATOMIC_RELAXED), tl = __builtin_readsteadycounter();
+    if (seen == sk[lastk]) started = 1u; /* the last step ended: this step from its first weights (base 0) */
+  }
+  for (;;) {
+    if (t == 0u) {
+      unsigned long go = 0ul, len = 0ul;
+      const unsigned long c = __atomic_load_n(cur, __ATOMIC_RELAXED), now = __builtin_readsteadycounter();
+      int fin = 0;
+      if (c != seen) {
+        seen = c, tl = now;
+        u32 j = j0;
+        while (j < ns && sk[j] != c) j++;
+        if (j == ns) /* the next step's launches */
+          for (j = 0u; j < j0 && sk[j] != c; j++) {
+          }
+        if (j < ns && sk[j] == c) j0 = j, started = 1u, base = so[j + 1u];
+        if (j == lastk) j0 = 0u, base = 0ul, wrap = 1u; /* the next step's first weights */
+      }
+      if (now - tl > 2000000ul) len = ~0ul;
+      else if (started) {
+        const unsigned long tot = so[ns], lim = base + win < tot ? base + win : tot;
+        unsigned long p = __atomic_load_n(ctl, __ATOMIC_RELAXED);
+        for (u32 tr = 0u; tr < 8u; tr++) {
+          const unsigned long q = p < base || p > base + win ? base : p; /* behind the GEMVs, or the last step's */
+          if (q >= lim) {
+            fin = wrap; /* the next step's window claimed: its own launch takes over */
+            break;
+          }
+          u32 lo = 0u, hi = ns; /* the segment of byte q: so[lo] <= q < so[lo + 1] */
+          while (hi - lo > 1u) {
+            const u32 mid = (lo + hi) >> 1;
+            if (so[mid] <= q) lo = mid;
+            else hi = mid;
+          }
+          unsigned long n = so[lo + 1u] - q;
+          if (n > PF_CH) n = PF_CH;
+          if (n > lim - q) n = lim - q;
+          if (__atomic_compare_exchange_n(ctl, &p, q + n, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            go = sp[lo] + (q - so[lo]), len = n;
+            break;
+          }
+        }
+      }
+      if (fin) len = ~0ul;
+      pf_go[0] = go, pf_go[1] = len;
+      if (!len) __builtin_amdgcn_s_sleep(8);
+    }
+    lbarrier();
+    const unsigned long go = pf_go[0] & ~15ul, len = pf_go[1];
+    lbarrier();
+    if (len == ~0ul) return;
+    if (!len) continue;
+    const G u32x4 *src = (const G u32x4 *)go;
+    u32x4 v[PF_CH / 4096u];
+#pragma unroll
+    for (u32 i = 0; i < PF_CH / 4096u; i++)
+      v[i] = (unsigned long)(i * NT + t) * 16u + 16u <= len ? src[i * NT + t] : (u32x4)(0u);
+#pragma unroll
+    for (u32 i = 0; i < PF_CH / 4096u; i++) __asm__ volatile("" ::"v"(v[i].x));
   }
 }
 
@@ -6464,6 +6547,8 @@ static inline float half_tree_f(float v) {
   return v;
 }
 /* gexp_block's arithmetic with the activation words av, scale da and sum asb of block b */
+/* the expert weights as nontemporal loads (gfx11: no MALL allocation, see GX_WLD) */
+#define GE_WLD(p) __builtin_nontemporal_load((const G u32x4 *)(p))
 static inline float gexp_dot(float acc, u32 kind, const G u32 *qw, const G u16 *qs, u32 rows, u32 nb, u32 r, u32 b,
                              const u32 av[8], float da, u32 asb) {
 #pragma clang fp contract(off)
@@ -6471,7 +6556,7 @@ static inline float gexp_dot(float acc, u32 kind, const G u32 *qw, const G u16 *
   if (kind == 2u || kind == IE_KIND_Q8T) {
     const u32 bi = kind == IE_KIND_Q8T ? ie_q8t_blk(r, b, nb) : ie_q8_dst_scale(r, b, nb);
     const G u32 *wp = qw + bi * 8u;
-    const u32x4 w0 = *(const G u32x4 *)wp, w1 = *(const G u32x4 *)(wp + 4u);
+    const u32x4 w0 = GE_WLD(wp), w1 = GE_WLD(wp + 4u);
     const u32 wq[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
     const Mem qm = {wq};
     const float sc = (float)((const G f16 *)qs)[bi] * da;

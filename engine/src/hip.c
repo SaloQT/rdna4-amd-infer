@@ -303,6 +303,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_GEMV_Q8_X, /* one-token Q8 GEMV, grid-stride on few workgroups, for long rows (gemv_x_groups) */
        K_GEMM_X8, /* gfx11: MAT_Q8 prompt-chunk expert GEMM with native WMMA (kernels/ie_gemm_x8.inc) */
        K_GEMM_Q8W, /* gfx11: the same for one MAT_Q8 matrix, in place of ie_gemm_q8r */
+       K_PF_RUN,   /* decode weight prefetch on a second queue (pf_step) */
        K_SALUKI_LORA_B, K_SALUKI_IQ2XXS_TR8, K_SALUKI_ATTN_LONG_MP, K_SALUKI_IQ1S_Q8_TR8, K_SALUKI_GDN1P,
        K_SALUKI_IQ2S_TR8, K_SALUKI_IQ1S_TR8, K_SALUKI_IQ1S_DOWN_TR8, K_SALUKI_LORA_B_T32, K_SALUKI_IQ2XXS_TR9,
        K_SALUKI_LORA_A_T4, K_SALUKI_LORA_A_T1, K_SALUKI_LORA_A_V4,
@@ -457,7 +458,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
                "ie_hc_init", "ie_grmsnorm", "ie_hc_silu", "ie_hc_mix", "ie_hc_combine", "ie_shexp_gate", "ie_ple_gate", "ie_ple_conv",
                "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t", "ie_embed_q8_t", "ie_hc_upmix_t",
-               "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w",
+               "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run",
                "ie_saluki_lora_b", "ie_saluki_iq2xxs_tr8_r4", "ie_saluki_attn_long_mp", "ie_saluki_iq1s_q8_tr8", "ie_saluki_gdn1p",
                "ie_saluki_iq2s_tr8", "ie_saluki_iq1s_tr8", "ie_saluki_iq1s_down_tr8", "ie_saluki_lora_b_t32", "ie_saluki_iq2xxs_tr9",
                "ie_saluki_lora_a_t4", "ie_saluki_lora_a_t1", "ie_saluki_lora_a_v4",
@@ -804,6 +805,14 @@ typedef struct {
   void *hc_sq; /* ie_hc_upmix_t's input: ie_hc_silu's Q8 rows of a prompt chunk (the graph may reuse its own buffer
                 * for the mix output, which the fused kernel writes while other workgroups still read the Q8 rows) */
   size_t hc_sq_bytes;
+  /* decode weight prefetch (pf_step): -1 off, 0 not yet, 1 recording a one-token step's weight reads, 2 on */
+  int pf_state;
+  u32 pf_ns, pf_cap, pf_lastk;
+  unsigned long *pf_rec; /* host: (address, bytes, key) per segment while recording */
+  unsigned long *pf_cur; /* device: [0] the running ie_gemv_q8q8_x's quants, [8] ie_pf_run's claim counter */
+  void *pf_tab;          /* device: ie_pf_run's sp | so | sk */
+  unsigned long pf_bytes;
+  hipStream_t pf_stream;
   u32 *ms_packs1, *ms_npacks1, *ms_packsM, *ms_npacksM; /* R8 adaptive nj==1 vs nj==2..4 packs */
   int ink_moe_all_slot;                          /* 1 if every OP_GEMV_EXP supports R6 slot kernels */
   int ink_iq3_flute;                             /* R42 (H34+H01): 1 iff all 24 physical IQ3_XXS egu buffers are FLUTE SoA */
@@ -3249,7 +3258,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_hadq = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
     }
-    if (i == K_EMBED_Q8_T || i == K_HC_UPMIX_T) { /* optional: without them, one launch per token / the GEMM and mix apart */
+    if (i == K_EMBED_Q8_T || i == K_HC_UPMIX_T || i == K_PF_RUN) { /* optional: without them, one launch per token / the GEMM and mix apart */
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -5197,10 +5206,44 @@ static void kcap_post(void) {
 }
 
 static uint64_t launch_n; /* kernel launches issued so far */
+/* Decode weight prefetch (ie_pf_run). The first one-token step records the weights its launches read, in order
+ * (pf_note); from the next step on, ie_pf_run runs beside each step on its own queue and reads the weights of the GEMVs
+ * that follow the running ie_gemv_q8q8_x into the MALL. The expert GEMVs (chosen per token) are not in it.
+ * IE_PF=0: off; IE_PF_MB: how far ahead, default 24 MB; IE_PF_WG: workgroups, default 24. */
+static void pf_add(gpu_backend *b, const void *p, unsigned long n, const void *key) {
+  if (!p || !n) return;
+  if (b->pf_ns == b->pf_cap) {
+    b->pf_cap = b->pf_cap ? 2u * b->pf_cap : 512u;
+    b->pf_rec = realloc(b->pf_rec, sizeof(unsigned long) * 3u * b->pf_cap);
+    if (!b->pf_rec) ie_die("out of memory");
+  }
+  unsigned long *r = b->pf_rec + 3u * b->pf_ns++;
+  r[0] = (unsigned long)(uintptr_t)p, r[1] = n, r[2] = (unsigned long)(uintptr_t)key;
+}
+static void pf_note(gpu_backend *b, int k, void **args) {
+  switch (k) {
+    case K_GEMV_Q8_X: /* the scales first: once this launch publishes, its own segments are behind the window */
+    case K_GEMV_Q8: {
+      const unsigned long rows = *(u32 *)args[4], nb = *(u32 *)args[5];
+      pf_add(b, *(void **)args[1], rows * nb * 2u, NULL);
+      pf_add(b, *(void **)args[0], rows * nb * 32u, k == K_GEMV_Q8_X ? *(void **)args[0] : NULL);
+      break;
+    }
+    case K_HC_POST: { /* 4 n rows of 8 blocks */
+      const unsigned long n = *(u32 *)args[8];
+      pf_add(b, *(void **)args[3], 4u * n * 8u * 2u, NULL);
+      pf_add(b, *(void **)args[2], 4u * n * 8u * 32u, NULL);
+      break;
+    }
+    case K_GEMV_F32: pf_add(b, *(void **)args[0], (unsigned long)*(u32 *)args[3] * *(u32 *)args[4] * 4u, NULL); break;
+    default: break;
+  }
+}
 static void launch_grid(gpu_backend *b, int k, unsigned groups, unsigned T, unsigned lds_bytes, void **args) {
   if (mk_put(k, groups, T, lds_bytes, args)) { tr_mk_add(mk.n); return; }
   tr_event *event = tr_begin();
   const int kcap = kcap_pre(b, k, groups, T, lds_bytes, args);
+  if (b->pf_state == 1) pf_note(b, k, args);
   static int lsync = -1; /* IE_LAUNCH_SYNC=1 (debugging): each kernel's name, then a wait for it, so a memory fault
                           * names its kernel */
   if (lsync < 0) lsync = getenv("IE_LAUNCH_SYNC") != NULL;
@@ -6506,7 +6549,8 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         } else if (b->k[K_INK_GEMV_Q8_MED_R2] && mk_ok_k(K_INK_GEMV_Q8_MED_R2) && rows >= 128u && rows <= 8192u && nb >= 32u && (nb & 7u) == 0u) {
           launch(b, K_INK_GEMV_Q8_MED_R2, (rows + 31u) / 32u, args);
         } else if (b->k[K_GEMV_Q8_X] && !mk.rec && !NW && nb >= 64u && gemv_x_groups(rows) > 0u) {
-          void *xa[] = {&w0, &w1, &A, &B, &rows, &nb, &bias, &R};
+          void *pfc = b->pf_cur;
+          void *xa[] = {&w0, &w1, &A, &B, &rows, &nb, &bias, &R, &pfc};
           launch(b, K_GEMV_Q8_X, gemv_x_groups(rows), xa);
         } else {
           launch(b, K_GEMV_Q8, gemv_groups(rows), args);
@@ -11802,12 +11846,66 @@ static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
 }
 
 /* Run the ops [i0, i1) for T tokens toks at positions pos .. pos + T - 1. */
+/* At the start of a one-token step: the first starts recording (pf_note), the later ones run ie_pf_run beside it. */
+static void pf_step(gpu_backend *b) {
+  if (b->pf_state < 0) return;
+  if (b->pf_state == 0) {
+    const char *e = getenv("IE_PF");
+    if ((e && atoi(e) == 0) || !b->k[K_PF_RUN] || !b->k[K_GEMV_Q8_X] || b->m->arch != ARCH_QWEN4 || mk.on ||
+        b->hs_on || !H.StreamCreateWithFlags) {
+      b->pf_state = -1;
+      return;
+    }
+    HIP(H.Malloc((void **)&b->pf_cur, 128));
+    HIP(H.Memset(b->pf_cur, 0, 128));
+    b->pf_ns = 0u, b->pf_state = 1;
+    return;
+  }
+  if (b->pf_state != 2) return;
+  static unsigned long win = 0;
+  static unsigned wg = 0;
+  if (!win) {
+    const char *e = getenv("IE_PF_MB"), *w = getenv("IE_PF_WG");
+    win = (unsigned long)(e && atoi(e) > 0 ? atoi(e) : 24) << 20;
+    wg = w && atoi(w) > 0 ? (unsigned)atoi(w) : 24u;
+  }
+  unsigned long *cur = b->pf_cur, *ctl = b->pf_cur + 8;
+  const unsigned long *sp = b->pf_tab, *so = sp + b->pf_ns, *sk = so + b->pf_ns + 1u;
+  u32 ns = b->pf_ns, lastk = b->pf_lastk;
+  void *args[] = {&sp, &so, &sk, &ns, &lastk, &cur, &ctl, &win};
+  hip_launch_raw(b, K_PF_RUN, wg, 1, 1, 256, 1, 1, 0, b->pf_stream, args);
+}
+/* At the end of the recording step: the schedule to the device, ie_pf_run on from the next step. */
+static void pf_finish(gpu_backend *b) {
+  const u32 ns = b->pf_ns;
+  int any = 0;
+  for (u32 j = 0; j < ns; j++) any |= b->pf_rec[3u * j + 2u] != 0u;
+  if (!any) {
+    b->pf_state = -1;
+    return;
+  }
+  unsigned long *t = malloc(sizeof(unsigned long) * (3u * ns + 1u)), off = 0;
+  if (!t) ie_die("out of memory");
+  for (u32 j = 0; j < ns; j++) {
+    t[j] = b->pf_rec[3u * j], t[ns + j] = off, t[2u * ns + 1u + j] = b->pf_rec[3u * j + 2u];
+    off += b->pf_rec[3u * j + 1u];
+    if (b->pf_rec[3u * j + 2u]) b->pf_lastk = j;
+  }
+  t[2u * ns] = off;
+  HIP(H.Malloc(&b->pf_tab, sizeof(unsigned long) * (3u * ns + 1u)));
+  HIP(H.Memcpy(b->pf_tab, t, sizeof(unsigned long) * (3u * ns + 1u), 1 /* hipMemcpyHostToDevice */));
+  free(t);
+  HIP(H.StreamCreateWithFlags(&b->pf_stream, 1u /* hipStreamNonBlocking */));
+  b->pf_bytes = off, b->pf_state = 2;
+  fprintf(stderr, "gpu: decode weight prefetch: %u segments, %.0f MB per step\n", ns, off / 1e6);
+}
 static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u32 T, u32 pos, u32 wfrom) {
   const u32 slot = b->slot;
   b->live_snap = -1;
   b->live_hbuf = -1;
   b->q16_ready_op = -1;
   b->ds.frnn_prev_valid = 0;
+  if (T == 1u && !i0) pf_step(b);
   if (!i0) {
     b->rec_n = 0; /* a new model run without an accept: as accept(0) */
     if (pos == 0u) {
@@ -12116,6 +12214,7 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
     hs_after(b, (u32)b->hs_pending);
     b->hs_pending = -1;
   }
+  if (b->pf_state == 1 && T == 1u && i1 >= g->n_main) pf_finish(b);
 }
 
 static u32 ink_nsplit_bucket(u32 np, u32 max_sp) {
