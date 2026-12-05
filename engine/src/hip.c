@@ -305,6 +305,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_GEMM_Q8W, /* gfx11: the same for one MAT_Q8 matrix, in place of ie_gemm_q8r */
        K_PF_RUN,   /* decode weight prefetch on a second queue (pf_step) */
        K_GEMM_Q8W64, /* gfx11: ie_gemm_q8w with 64-token passes, for chunks of up to 64 tokens */
+       K_GEXP_GUL, K_GEXP_DNL, /* decode: expert gate/up + SwiGLU, expert down + moe_sum (qwen4_moe_fuse) */
        K_SALUKI_LORA_B, K_SALUKI_IQ2XXS_TR8, K_SALUKI_ATTN_LONG_MP, K_SALUKI_IQ1S_Q8_TR8, K_SALUKI_GDN1P,
        K_SALUKI_IQ2S_TR8, K_SALUKI_IQ1S_TR8, K_SALUKI_IQ1S_DOWN_TR8, K_SALUKI_LORA_B_T32, K_SALUKI_IQ2XXS_TR9,
        K_SALUKI_LORA_A_T4, K_SALUKI_LORA_A_T1, K_SALUKI_LORA_A_V4,
@@ -459,7 +460,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
                "ie_hc_init", "ie_grmsnorm", "ie_hc_silu", "ie_hc_mix", "ie_hc_combine", "ie_shexp_gate", "ie_ple_gate", "ie_ple_conv",
                "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t", "ie_embed_q8_t", "ie_hc_upmix_t",
-               "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64",
+               "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_gexp_gul", "ie_gexp_dnl",
                "ie_saluki_lora_b", "ie_saluki_iq2xxs_tr8_r4", "ie_saluki_attn_long_mp", "ie_saluki_iq1s_q8_tr8", "ie_saluki_gdn1p",
                "ie_saluki_iq2s_tr8", "ie_saluki_iq1s_tr8", "ie_saluki_iq1s_down_tr8", "ie_saluki_lora_b_t32", "ie_saluki_iq2xxs_tr9",
                "ie_saluki_lora_a_t4", "ie_saluki_lora_a_t1", "ie_saluki_lora_a_v4",
@@ -814,6 +815,7 @@ typedef struct {
   void *pf_tab;          /* device: ie_pf_run's sp | so | sk */
   unsigned long pf_bytes;
   hipStream_t pf_stream;
+  u32 *moe_cnt; /* device, zeroed: the block counters of ie_gexp_gul / ie_gexp_dnl (qwen4_moe_fuse) */
   u32 *ms_packs1, *ms_npacks1, *ms_packsM, *ms_npacksM; /* R8 adaptive nj==1 vs nj==2..4 packs */
   int ink_moe_all_slot;                          /* 1 if every OP_GEMV_EXP supports R6 slot kernels */
   int ink_iq3_flute;                             /* R42 (H34+H01): 1 iff all 24 physical IQ3_XXS egu buffers are FLUTE SoA */
@@ -3259,7 +3261,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_hadq = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
     }
-    if (i == K_EMBED_Q8_T || i == K_HC_UPMIX_T || i == K_PF_RUN || i == K_GEMM_Q8W64) { /* optional: without them, one launch per token / the GEMM and mix apart */
+    if (i == K_EMBED_Q8_T || i == K_HC_UPMIX_T || i == K_PF_RUN || i == K_GEMM_Q8W64 || i == K_GEXP_GUL || i == K_GEXP_DNL) { /* optional: without them, one launch per token / the GEMM and mix apart */
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -11851,6 +11853,67 @@ static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
   return 0;
 }
 
+/* Qwen4 MoE at decode, tiled Q8 experts (IE_MOE_FUSE: bit 0 gate/up, bit 1 down; default 3): OP_GEMV_EXP (gate/up)
+ * OP_MOE_SWIGLU in one launch of ie_gexp_gul, OP_GEMV_EXP (down) OP_MOE_SUM in one of ie_gexp_dnl, the element-wise op
+ * done by the last workgroup of each block (bitwise the same results). Returns the ops done, 0 when the ops at i are
+ * not one of the two shapes. */
+static int moe_fuse_on(void) {
+  static int on = -1;
+  if (on < 0) on = getenv("IE_MOE_FUSE") ? atoi(getenv("IE_MOE_FUSE")) : 3; /* bit 0: gate/up, bit 1: down */
+  return on;
+}
+static u32 qwen4_moe_fuse(gpu_backend *b, u32 i, u32 i1) {
+  const graph *g = b->g;
+  const op *o = &g->ops[i];
+  if (o->kind != OP_GEMV_EXP || i + 2u > i1) return 0;
+  const op *on = &g->ops[i + 1u];
+  const mat *w = o->w;
+  if (!w || w->kind != MAT_Q8 || !w->tiled || w->lora || w->had || o->aoff || o->boff || o->coff || on->aoff || on->boff ||
+      on->a != o->b)
+    return 0;
+  if (!b->moe_cnt) {
+    HIP(H.Malloc((void **)&b->moe_cnt, 65536));
+    HIP(H.Memset(b->moe_cnt, 0, 65536));
+  }
+#define HP(id) ((id) >= 0 ? (void *)(b->arena + g->bufs[id].off) : NULL)
+  void *W0 = b->d[i].w0, *W1 = b->d[i].w1, *X = HP(o->a), *Y = HP(o->b), *RT = HP(o->c), *CNT = b->moe_cnt;
+  u32 nb = w->nb, K = o->nh, qwn = (u32)mat_qw_words(w->kind, w->rows, w->cols), qsn = (u32)mat_qs_n(w->kind, w->rows, w->cols);
+  if (on->kind == OP_MOE_SWIGLU && b->k[K_GEXP_GUL] && (moe_fuse_on() & 1)) {
+    u32 eff = on->n, gstr = on->astr, qstr = on->bstr;
+    if (on->qo < 0 || o->astr || o->bstr != gstr || w->rows != 2u * eff || (eff & 31u) || nb <= 16u ||
+        (size_t)K * (eff >> 5) * 4u > 65536u)
+      return 0;
+    /* the tails write mq while other workgroups still read the input and the route */
+    const int in[2] = {o->a, o->c}, out[1] = {on->qo};
+    if (!hc_disjoint(g, in, 2, out, 1)) return 0;
+    void *MQ = HP(on->qo);
+    void *args[] = {&W0, &W1, &X, &Y, &eff, &nb, &RT, &qwn, &qsn, &gstr, &MQ, &qstr, &CNT};
+    tr_span(g, i, 2u);
+    launch_t(b, K_GEXP_GUL, w->rows / 8u, K, args);
+    return 2u;
+  }
+  if (on->kind == OP_MOE_SUM && b->k[K_GEXP_DNL] && (moe_fuse_on() & 2)) {
+    u32 rows = w->rows, astr = o->astr;
+    if (on->c != o->c || on->nh != K || on->n != rows || o->bstr != rows * 4u || nb > 16u || (rows & 15u) ||
+        (size_t)(rows >> 4) * 4u > 65536u)
+      return 0;
+    /* the tails write the sum while other workgroups still read the input, the route and the slots' rows */
+    const int in[3] = {o->a, o->c, o->b}, out[1] = {on->b};
+    if (!hc_disjoint(g, in, 3, out, 1)) {
+      static int warned = 0;
+      if (!warned++) fprintf(stderr, "gpu: expert down + moe_sum not fused: the sum shares memory with its inputs\n");
+      return 0;
+    }
+    void *YO = HP(on->b), *YR = HP(on->res);
+    void *args[] = {&W0, &W1, &X, &Y, &rows, &nb, &RT, &qwn, &qsn, &astr, &YO, &YR, &K, &CNT};
+    tr_span(g, i, 2u);
+    launch_t(b, K_GEXP_DNL, rows / 16u, K, args);
+    return 2u;
+  }
+#undef HP
+  return 0;
+}
+
 /* Run the ops [i0, i1) for T tokens toks at positions pos .. pos + T - 1. */
 /* At the start of a one-token step: the first starts recording (pf_note), the later ones run ie_pf_run beside it. */
 static void pf_step(gpu_backend *b) {
@@ -12039,6 +12102,16 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
         (T == 1u ? b->has_hc_fuse : (b->k[K_HC_NORM_T] && k == OP_HC_COMBINE) || (b->k[K_HC_UPMIX_T] && k == OP_HC_SILU)) &&
         hc_fuse_on() && !nobatch && !mk.rec && !gdump_on() && (k == OP_HC_COMBINE || k == OP_HC_SILU)) {
       const u32 nf = qwen4_hc_fuse(b, i, i1, T);
+      if (nf) {
+        if (b->prof)
+          for (u32 j = i; j < i + nf; j++)
+            if (j < g->n_main || b->prof == 3) HIP(H.EventRecord(b->pev[j], NULL));
+        i += nf - 1u;
+        continue;
+      }
+    }
+    if (b->m->arch == ARCH_QWEN4 && T == 1u && k == OP_GEMV_EXP && moe_fuse_on() && !nobatch && !mk.rec && !gdump_on()) {
+      const u32 nf = qwen4_moe_fuse(b, i, i1);
       if (nf) {
         if (b->prof)
           for (u32 j = i; j < i + nf; j++)

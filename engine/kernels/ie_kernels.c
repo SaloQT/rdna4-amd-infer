@@ -6670,6 +6670,60 @@ KERNEL ie_gexp(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y, u32
   else gemv_iq4xsq8_rows(wgid(), w, q, x, o, rows, nb, 0, 0);
 }
 
+/* Decode MoE fusions (src/hip.c qwen4_moe_fuse): the expert GEMV of ie_gexp, then, in the last workgroup of each
+ * block, the element-wise op that follows it, so the results are bitwise the separate kernels'. moe_arrive: every
+ * thread calls it after its rows are written; the workgroup that brings the block's counter to n returns 1 (with its
+ * view of the other workgroups' rows) and sets the counter back to 0 for the next launch. */
+static LDS u32 moe_last;
+static inline int moe_arrive(G u32 *count, u32 n) {
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+  barrier();
+  if (tid() == 0u) moe_last = __scoped_atomic_fetch_add(count, 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) == n - 1u;
+  barrier();
+  if (!moe_last) return 0;
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+  if (tid() == 0u) *count = 0u;
+  return 1;
+}
+/* ie_swiglu's value (cl = 0) */
+static inline __attribute__((always_inline)) float moe_swiglu_v(float g, float u) {
+  return g / (1.0f + __builtin_expf(-g)) * u;
+}
+/* Expert gate/up GEMV (rows: eff gate, then eff up; 16 < nb) + ie_swiglu: grid (2 eff / 8, K), workgroup g the rows
+ * 8 g .. of slot tokid() as ie_gexp (gemv_q8q8_rows_t); the last of the 8 workgroups of a 32-output block j (4 gate,
+ * 4 up) writes v = swiglu over the gate values (ie_swiglu's a) and quant_wave's Q8 copy into mq. cnt: K eff / 32. */
+KERNEL ie_gexp_gul(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y, u32 eff, u32 nb, const G u32 *route,
+                   u32 qwn, u32 qsn, u32 gstr, G u8 *mq, u32 qstr, G u32 *cnt) {
+  const u32 s = tokid(), e = route[s], r0 = wgid() * 8u, j = (r0 < eff ? r0 : r0 - eff) >> 5;
+  G float *o = (G float *)((G u8 *)y + (unsigned long)s * gstr);
+  gemv_q8q8_rows_t(wgid(), qw + (unsigned long)e * qwn, (const G f16 *)(qs + (unsigned long)e * qsn), xq, o, 2u * eff, nb,
+                   0, 0, 1u);
+  if (!moe_arrive(cnt + s * (eff >> 5) + j, 8u)) return;
+  if (tid() < 32u) {
+    const u32 i = 32u * j + tid();
+    const float v = moe_swiglu_v(o[i], o[eff + i]);
+    o[i] = v;
+    quant_wave(v, j, mq + (unsigned long)s * qstr, eff >> 5);
+  }
+}
+/* Expert down GEMV (nb <= 16) + ie_moe_sum: grid (rows / 16, K), workgroup g the rows 16 g .. of slot tokid() as
+ * ie_gexp (gexp_half_rows) into y (slot k at k rows); the last of the K slots sums the block as ie_moe_sum: fmaf over
+ * k in order, then res + acc. route: K experts, then K weights. cnt: rows / 16. */
+KERNEL ie_gexp_dnl(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb, const G u32 *route,
+                   u32 qwn, u32 qsn, u32 astr, G float *out, const G float *res, u32 K, G u32 *cnt) {
+  const u32 s = tokid(), e = route[s];
+  gexp_half_rows(wgid(), IE_KIND_Q8T, qw + (unsigned long)e * qwn, qs + (unsigned long)e * qsn,
+                 xq + (unsigned long)s * astr, y + (unsigned long)s * rows, rows, nb);
+  if (!moe_arrive(cnt + wgid(), K)) return;
+  if (tid() < 16u) {
+    const u32 j = 16u * wgid() + tid();
+    const G float *wt = (const G float *)(route + K);
+    float acc = 0.0f;
+    for (u32 k = 0; k < K; k++) acc = __builtin_fmaf(wt[k], y[(unsigned long)k * rows + j], acc);
+    out[j] = res ? res[j] + acc : acc;
+  }
+}
+
 /* Prompt chunks: Y = W X for many tokens, by groups (the experts) or one
  * matrix. Group e = grid y: the pairs list[offs[e] .. offs[e + 1]) (list
  * NULL: one group, the pairs 0 .. np - 1); pair p reads the Q8 row

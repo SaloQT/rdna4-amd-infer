@@ -3892,6 +3892,7 @@ static int qwen4_moe_block(gb *B, const model *m, const layer *L, int hn, int hq
   int xo = new_buf(g, "ffn_out", dim * 4u);
   o = emit(B, OP_MOE_SUM, yd, xo, rt), o->n = dim, o->nh = K, o->res = sh_gated;
   if (sh_gated >= 0) use_last(B, sh_gated);
+  use_last(B, mq); /* hip.c ie_gexp_dnl: the down GEMV's workgroups still read it while the sums are written */
   return xo;
 }
 
