@@ -7226,6 +7226,161 @@ KERNEL ie_gexp_t(const G u32 *qw, const G u16 *qs, const G u8 *X, G u8 *Y, u32 r
   }
 }
 
+
+/* ie_gexp_vt: small-T deduplicated 4-row/wave Q8/Q8T expert GEMV (P=4 pairs per pass, nb <= 64).
+ * Grid ((rows + 63) / 64, n_exp), block 256. Loads weights once across nj <= 4 pairs (full 128B
+ * cache-line bursts on IE_KIND_Q8T). Bitwise identical to ie_gexp_t / ie_gexp_gul / ie_gexp_dnl. */
+static LDS u8 gvt_x[4u * 40u * 64u] __attribute__((aligned(16)));
+
+KERNEL ie_gexp_vt(const G u32 *qw, const G u16 *qs, const G u8 *X, G u8 *Y, u32 rows, u32 nb, const G u32 *list,
+                  const G u32 *offs, u32 np, u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind, const G u8 *res,
+                  u32 rs) {
+#pragma clang fp contract(off)
+  const u32 e = tokid(), l = lane(), wv = tid() >> 5, rb = wgid() * 64u;
+  const u32 p0 = list ? offs[e] : 0u, p1 = list ? offs[e + 1u] : np;
+  if (p0 >= p1 || rb >= rows) return;
+  const int tiled = kind == IE_KIND_Q8T;
+  const u32 xb = 40u * nb;
+  const G u32 *w = qw + (unsigned long)e * qwn;
+  const G f16 *q = (const G f16 *)(qs + (unsigned long)e * qsn);
+
+  for (u32 pb = p0; pb < p1; pb += 4u) {
+    const u32 nj = p1 - pb < 4u ? p1 - pb : 4u;
+    u32 pid[4];
+#pragma unroll
+    for (u32 j = 0; j < 4u; j++) {
+      const u32 pj = pb + (j < nj ? j : 0u);
+      pid[j] = list ? list[pj] : pj;
+    }
+    if (pb > p0) lbarrier();
+    for (u32 i = tid() * 16u; i < nj * xb; i += NT * 16u) {
+      const u32 j = i / xb, o = i - j * xb;
+      u32 pj = pid[0];
+#pragma unroll
+      for (u32 k = 1u; k < 4u; k++) pj = j == k ? pid[k] : pj;
+      *(LDSP u32x4 *)(gvt_x + i) = *(const G u32x4 *)(X + (unsigned long)(pj / xdiv) * xs + o);
+    }
+    lbarrier();
+
+    if (nb <= 16u) {
+      /* 2 half-waves per wave x 4 consecutive rows = 8 rows/wave = 64 rows/WG */
+      const u32 b = l & 15u, hw = l >> 4;
+      const u32 r0 = rb + wv * 8u + hw * 4u;
+      if (r0 < rows) {
+        u32x4 w0[4], w1[4];
+        float sw[4];
+        if (b < nb) {
+#pragma unroll
+          for (u32 k = 0; k < 4u; k++) {
+            const u32 r = r0 + k < rows ? r0 + k : rows - 1u;
+            const u32 bi = tiled ? ie_q8t_blk(r, b, nb) : ie_q8_dst_scale(r, b, nb);
+            const G u32 *wp = w + (unsigned long)bi * 8u;
+            w0[k] = *(const G u32x4 *)wp;
+            w1[k] = *(const G u32x4 *)(wp + 4u);
+            sw[k] = (float)q[bi];
+          }
+        }
+        float acc[4][4];
+#pragma unroll
+        for (u32 k = 0; k < 4u; k++)
+#pragma unroll
+          for (u32 j = 0; j < 4u; j++) acc[k][j] = 0.0f;
+        if (b < nb) {
+#pragma unroll
+          for (u32 j = 0; j < 4u; j++) {
+            if (j >= nj) break;
+            const LDSP u8 *ax = gvt_x + j * xb;
+            const u32x4 a0 = *(const LDSP u32x4 *)(ax + b * 32u);
+            const u32x4 a1 = *(const LDSP u32x4 *)(ax + b * 32u + 16u);
+            const u32 av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+            const float da = ((const LDSP float *)(ax + 32u * nb))[b];
+            const Mem am = {av};
+#pragma unroll
+            for (u32 k = 0; k < 4u; k++) {
+              const u32 wq[8] = {w0[k].x, w0[k].y, w0[k].z, w0[k].w, w1[k].x, w1[k].y, w1[k].z, w1[k].w};
+              const Mem qm = {wq};
+              acc[k][j] = (sw[k] * da) * (float)(int)ie_q8q8_block(qm, 0u, am, 0u);
+            }
+          }
+        }
+#pragma unroll
+        for (u32 k = 0; k < 4u; k++) {
+          const u32 r = r0 + k;
+          if (r >= rows) break;
+#pragma unroll
+          for (u32 j = 0; j < 4u; j++) {
+            if (j >= nj) break;
+            float s = acc[k][j];
+            s += shfl_xor_f(s, 8u);
+            s += shfl_xor_f(s, 4u);
+            s += shfl_xor_f(s, 2u);
+            s += shfl_xor_f(s, 1u);
+            if (b == 0u) {
+              const G float *rr = res ? (const G float *)(res + (unsigned long)pid[j] * rs) : 0;
+              ((G float *)(Y + (unsigned long)pid[j] * ys))[r] = epilogue(s, r, 0, rr);
+            }
+          }
+        }
+      }
+    } else {
+      /* 4 iterations x 2 consecutive rows/wave = 8 rows/wave = 64 rows/WG (low VGPRs, 16 waves) */
+#pragma clang loop unroll(disable)
+      for (u32 it = 0; it < 4u; it++) {
+        const u32 r0 = rb + wv * 8u + it * 2u;
+        if (r0 >= rows) break;
+        float acc[2][4];
+#pragma unroll
+        for (u32 k = 0; k < 2u; k++)
+#pragma unroll
+          for (u32 j = 0; j < 4u; j++) acc[k][j] = 0.0f;
+        for (u32 b = l; b < nb; b += 32u) {
+          u32x4 w0[2], w1[2];
+          float sw[2];
+#pragma unroll
+          for (u32 k = 0; k < 2u; k++) {
+            const u32 r = r0 + k < rows ? r0 + k : rows - 1u;
+            const u32 bi = tiled ? ie_q8t_blk(r, b, nb) : ie_q8_dst_scale(r, b, nb);
+            const G u32 *wp = w + (unsigned long)bi * 8u;
+            w0[k] = *(const G u32x4 *)wp;
+            w1[k] = *(const G u32x4 *)(wp + 4u);
+            sw[k] = (float)q[bi];
+          }
+#pragma unroll
+          for (u32 j = 0; j < 4u; j++) {
+            if (j >= nj) break;
+            const LDSP u8 *ax = gvt_x + j * xb;
+            const u32x4 a0 = *(const LDSP u32x4 *)(ax + b * 32u);
+            const u32x4 a1 = *(const LDSP u32x4 *)(ax + b * 32u + 16u);
+            const u32 av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+            const float da = ((const LDSP float *)(ax + 32u * nb))[b];
+            const Mem am = {av};
+#pragma unroll
+            for (u32 k = 0; k < 2u; k++) {
+              const u32 wq[8] = {w0[k].x, w0[k].y, w0[k].z, w0[k].w, w1[k].x, w1[k].y, w1[k].z, w1[k].w};
+              const Mem qm = {wq};
+              acc[k][j] = acc[k][j] + (sw[k] * da) * (float)(int)ie_q8q8_block(qm, 0u, am, 0u);
+            }
+          }
+        }
+#pragma unroll
+        for (u32 k = 0; k < 2u; k++) {
+          const u32 r = r0 + k;
+          if (r >= rows) break;
+#pragma unroll
+          for (u32 j = 0; j < 4u; j++) {
+            if (j >= nj) break;
+            const float s = wave_tree_f(acc[k][j]);
+            if (l == 0u) {
+              const G float *rr = res ? (const G float *)(res + (unsigned long)pid[j] * rs) : 0;
+              ((G float *)(Y + (unsigned long)pid[j] * ys))[r] = epilogue(s, r, 0, rr);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 #include "ie_gemm_x8.inc" /* gfx11: MAT_Q8 prompt-chunk GEMM by groups with native WMMA */
 /* ie_gemm_q8w64: ie_gemm_q8w with passes of 64 tokens, for chunks of up to 64 tokens: one pass reads the weights once
  * (33 tokens: 29% faster; at 4096 tokens 6.5% slower than 32-token passes) */

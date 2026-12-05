@@ -307,6 +307,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_GEMM_Q8W, /* gfx11: the same for one MAT_Q8 matrix, in place of ie_gemm_q8r */
        K_PF_RUN,   /* decode weight prefetch on a second queue (pf_step) */
        K_GEMM_Q8W64, /* gfx11: ie_gemm_q8w with 64-token passes, for chunks of up to 64 tokens */
+       K_GEXP_VT, /* small-T deduplicated 4-row/wave Q8/Q8T expert GEMV (T <= IE_GEXP_VT) */
        K_GEMV_Q8_XT8, K_GEMV_Q8_XT16, /* verify T=2..16 grid-stride nontemporal Q8 GEMV */
        K_GDN_PREP_RING_S, /* ie_gdn_prep_ring with contiguous per-wave slices + 3-elem shift register */
        K_ATTN_FA_FAST, /* gfx11: fast FP16 WMMA flash attention (direct f16 K/V, exp2f, lbarrier) */
@@ -473,7 +474,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
                "ie_hc_init", "ie_grmsnorm", "ie_hc_silu", "ie_hc_mix", "ie_hc_combine", "ie_shexp_gate", "ie_ple_gate", "ie_ple_conv",
                "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t", "ie_embed_q8_t", "ie_hc_upmix_t", "ie_hc_norm_rn_t", "ie_hc_upmix_rn_t",
-               "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_gemv_q8q8_xt8", "ie_gemv_q8q8_xt16", "ie_gdn_prep_ring_s", "ie_attn_fa_fast", "ie_gemm_f32_t64", "ie_gemm_q8w64_k4", "ie_gexp_dnl_r4t", "ie_gexp_gul", "ie_gexp_dnl",
+               "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_gexp_vt", "ie_gemv_q8q8_xt8", "ie_gemv_q8q8_xt16", "ie_gdn_prep_ring_s", "ie_attn_fa_fast", "ie_gemm_f32_t64", "ie_gemm_q8w64_k4", "ie_gexp_dnl_r4t", "ie_gexp_gul", "ie_gexp_dnl",
                "ie_gdn1_t1",
                "ie_hc_norm_down",
                "ie_hc_post_x",
@@ -3283,7 +3284,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_hadq = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
     }
-    if (i == K_EMBED_Q8_T || i == K_GEXP_DNL_R4T || i == K_HC_UPMIX_T || i == K_HC_NORM_RN_T || i == K_HC_UPMIX_RN_T || i == K_PF_RUN || i == K_GEMM_Q8W64 || i == K_GEMV_Q8_XT8 || i == K_GEMV_Q8_XT16 || i == K_GDN_PREP_RING_S || i == K_ATTN_FA_FAST || i == K_GEMM_F32_T64 || i == K_GEMM_Q8W64_K4 || i == K_GEXP_GUL || i == K_GEXP_DNL || i == K_GDN1_T1 || i == K_HC_NORM_DOWN || i == K_HC_POST_X || i == K_Q4_SHEXP_DOWN || i == K_Q4_ROUTER_ROUTE) { /* optional: without them, one launch per token / the GEMM and mix apart */
+    if (i == K_EMBED_Q8_T || i == K_GEXP_DNL_R4T || i == K_HC_UPMIX_T || i == K_HC_NORM_RN_T || i == K_HC_UPMIX_RN_T || i == K_PF_RUN || i == K_GEMM_Q8W64 || i == K_GEXP_VT || i == K_GEMV_Q8_XT8 || i == K_GEMV_Q8_XT16 || i == K_GDN_PREP_RING_S || i == K_ATTN_FA_FAST || i == K_GEMM_F32_T64 || i == K_GEMM_Q8W64_K4 || i == K_GEXP_GUL || i == K_GEXP_DNL || i == K_GDN1_T1 || i == K_HC_NORM_DOWN || i == K_HC_POST_X || i == K_Q4_SHEXP_DOWN || i == K_Q4_ROUTER_ROUTE) { /* optional: without them, one launch per token / the GEMM and mix apart */
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -7150,6 +7151,14 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           u32 xs = as ? as : at, xdiv = as ? 1u : K, zero = 0u;
           void *nul = NULL;
           void *ta[] = {&w0, &w1, &A, &B, &rows, &nb, &b->ms_list, &b->ms_offs, &zero, &qwn, &qsn, &xs, &bs, &xdiv, &kind, &nul, &zero};
+          if ((kind == (u32)MAT_Q8 || kind == IE_KIND_Q8T) && b->k[K_GEXP_VT] && !mk.rec && nb <= 64u) {
+            static int gvt_max = -1;
+            if (gvt_max < 0) { const char *e = getenv("IE_GEXP_VT"); gvt_max = (e && *e) ? atoi(e) : 16; }
+            if ((int)T <= gvt_max) {
+              launch_t(b, K_GEXP_VT, (rows + 63u) / 64u, m->n_exp, ta);
+              break;
+            }
+          }
           if ((kind == (u32)MAT_Q8 || kind == IE_KIND_Q8T) && b->k[K_GEMM_X8] && !mk.rec && nb % 8u == 0u && gemm_x8_on()) {
             u32 ns = x8_split(nb, T);
             ta[8] = &ns;
