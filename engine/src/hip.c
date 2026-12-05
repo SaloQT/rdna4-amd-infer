@@ -315,6 +315,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_GEMM_F32_T64, /* 64x64 register-tiled FP32 GEMM for prompt-chunk router/f32 projections */
        K_GEMM_Q8W64_K4, /* gfx11: small-T dense Q8 WMMA GEMM, 32 rows/WG x 4-way in-WG K-split */
        K_GEXP_DNL_R4T, /* bitwise-exact 4-row/wave temporal down GEMV (IE_DNL_R4T) */
+       K_ATTN_DEC_F16, /* T=1 hd=256 grp=8 FP16 KV Flash-Decoding (IE_ATTN_DEC) */
        K_GEXP_GUL, K_GEXP_DNL, /* decode: expert gate/up + SwiGLU, expert down + moe_sum (qwen4_moe_fuse) */
        K_GDN1_T1, /* decode: T=1 nontemporal-state ie_gdn1 */
        K_HC_NORM_DOWN, /* decode: fused ie_hc_norm + w_down ie_gemv_q8q8_x */
@@ -475,7 +476,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
                "ie_hc_init", "ie_grmsnorm", "ie_hc_silu", "ie_hc_mix", "ie_hc_combine", "ie_shexp_gate", "ie_ple_gate", "ie_ple_conv",
                "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t", "ie_embed_q8_t", "ie_hc_upmix_t", "ie_hc_norm_rn_t", "ie_hc_upmix_rn_t",
-               "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_gemm_x8_gul", "ie_gexp_vt", "ie_gemv_q8q8_xt8", "ie_gemv_q8q8_xt16", "ie_gdn_prep_ring_s", "ie_attn_fa_fast", "ie_gemm_f32_t64", "ie_gemm_q8w64_k4", "ie_gexp_dnl_r4t", "ie_gexp_gul", "ie_gexp_dnl",
+               "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_gemm_x8_gul", "ie_gexp_vt", "ie_gemv_q8q8_xt8", "ie_gemv_q8q8_xt16", "ie_gdn_prep_ring_s", "ie_attn_fa_fast", "ie_gemm_f32_t64", "ie_gemm_q8w64_k4", "ie_gexp_dnl_r4t", "ie_attn_dec_f16", "ie_gexp_gul", "ie_gexp_dnl",
                "ie_gdn1_t1",
                "ie_hc_norm_down",
                "ie_hc_post_x",
@@ -3285,7 +3286,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_hadq = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
     }
-    if (i == K_EMBED_Q8_T || i == K_GEXP_DNL_R4T || i == K_HC_UPMIX_T || i == K_HC_NORM_RN_T || i == K_HC_UPMIX_RN_T || i == K_PF_RUN || i == K_GEMM_Q8W64 || i == K_GEMM_X8_GUL || i == K_GEXP_VT || i == K_GEMV_Q8_XT8 || i == K_GEMV_Q8_XT16 || i == K_GDN_PREP_RING_S || i == K_ATTN_FA_FAST || i == K_GEMM_F32_T64 || i == K_GEMM_Q8W64_K4 || i == K_GEXP_GUL || i == K_GEXP_DNL || i == K_GDN1_T1 || i == K_HC_NORM_DOWN || i == K_HC_POST_X || i == K_Q4_SHEXP_DOWN || i == K_Q4_ROUTER_ROUTE) { /* optional: without them, one launch per token / the GEMM and mix apart */
+    if (i == K_ATTN_DEC_F16 || i == K_EMBED_Q8_T || i == K_GEXP_DNL_R4T || i == K_HC_UPMIX_T || i == K_HC_NORM_RN_T || i == K_HC_UPMIX_RN_T || i == K_PF_RUN || i == K_GEMM_Q8W64 || i == K_GEMM_X8_GUL || i == K_GEXP_VT || i == K_GEMV_Q8_XT8 || i == K_GEMV_Q8_XT16 || i == K_GDN_PREP_RING_S || i == K_ATTN_FA_FAST || i == K_GEMM_F32_T64 || i == K_GEMM_Q8W64_K4 || i == K_GEXP_GUL || i == K_GEXP_DNL || i == K_GDN1_T1 || i == K_HC_NORM_DOWN || i == K_HC_POST_X || i == K_Q4_SHEXP_DOWN || i == K_Q4_ROUTER_ROUTE) { /* optional: without them, one launch per token / the GEMM and mix apart */
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -3300,6 +3301,18 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       continue;
     }
     HIP(H.ModuleGetFunction(&b->k[i], b->mod, kname[i]));
+  }
+  { /* Verified RSI decode winners: ie_gexp_dnl_w9 (IE_DNL_W9=1) and ie_gdn1_t1_v6_nt (IE_GDN1_V6=1) */
+    const char *e_dnl = getenv("IE_DNL_W9");
+    if (!e_dnl || atoi(e_dnl) != 0) {
+      hipFunction_t rf = NULL;
+      if (H.ModuleGetFunction(&rf, b->mod, "ie_gexp_dnl_w9") == 0 && rf) b->k[K_GEXP_DNL_R4T] = rf;
+    }
+    const char *e_gdn = getenv("IE_GDN1_V6");
+    if (!e_gdn || atoi(e_gdn) != 0) {
+      hipFunction_t rf = NULL;
+      if (H.ModuleGetFunction(&rf, b->mod, "ie_gdn1_t1_v6_nt") == 0 && rf) b->k[K_GDN1_T1] = rf;
+    }
   }
   { /* IE_HSACO_OVERRIDE=FILE (kernel development): the kernels of a small code object, e.g. one kernel built alone,
      * replace those of the same name */
@@ -5417,6 +5430,16 @@ static unsigned tr8_groups(u32 rows, u32 T, u32 type) {
  * launch per op. */
 /* ie_attn_long_e instead of ie_attn_long for the launches of fewer than 64 workgroups (less than one per CU): the V
  * loads start with the K loads. Same arithmetic. IE_ATTN_LONG_E=0: always ie_attn_long. */
+static int attn_dec_on(void) {
+  static int on = -1;
+  if (on < 0) on = getenv("IE_ATTN_DEC") ? atoi(getenv("IE_ATTN_DEC")) : 1;
+  return on;
+}
+static u32 attn_dec_wg(void) {
+  static int n = -1;
+  if (n < 0) n = getenv("IE_ATTN_DEC_WG") ? atoi(getenv("IE_ATTN_DEC_WG")) : 40;
+  return n > 0 ? (u32)n : 40u;
+}
 static int asp_on(void) { /* IE_ATTN_SPLIT_P=0: ie_attn_split_t for the verify below ie_attn_long's positions */
   static int on = -1;
   if (on < 0) on = !(getenv("IE_ATTN_SPLIT_P") && getenv("IE_ATTN_SPLIT_P")[0] == '0');
@@ -7855,6 +7878,20 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             void *GC = b->at_gcount + (size_t)s * nhd * b->at_gmax;
             void *trp = b->tr_on ? (void *)b->tr_dev : NULL;
             if (b->tr_on && (s || Tl != T)) ie_die("a tree verify in more than one ie_attn_long launch");
+            if (b->k[K_ATTN_DEC_F16] && !b->kvq8 && !b->kvq4 && !b->tr_on && !wbeg && !mk.rec &&
+                Tl == 1u && hd == 256u && grp == 8u && attn_dec_on()) {
+              const u32 max_ns = use_atp ? (u32)(pst / ((size_t)nhd * IE_ATL_PSZ)) :
+                                           (u32)(g->bufs[o->c].size / ((size_t)nhd * IE_ATL_PSZ * sizeof(float)));
+              u32 ns_dec = (attn_dec_wg() + nkv - 1u) / nkv;
+              const u32 by_len = (p0 + 1u + 31u) / 32u;
+              if (ns_dec > by_len) ns_dec = by_len;
+              if (ns_dec > max_ns) ns_dec = max_ns;
+              if (ns_dec >= 1u) {
+                void *da[] = {&QL, &kcl, &vcl, &PL, &OL, &p0, &nhv, &nkvv, &ns_dec, &CL, &OQ, &GL, &gsv};
+                launch(b, K_ATTN_DEC_F16, nkv * ns_dec, da);
+                continue;
+              }
+            }
             void *args[] = {&QL, &kcl, &vcl, &PL, &OL, &p0, &nhv, &nkvv, &Tl, &npg_arg, &CL, &GC, &gmx, &OQ, &GL, &gsv, &qst, &ost, &oqst, &gst, &pst, &trp};
             static int saluki_mp_min = -1;
             if (saluki_mp_min < 0) {
