@@ -1368,6 +1368,18 @@ static void *engine_main(void *arg) {
     if (STOP_IDS[i] >= 0) fprintf(stderr, " %lld", (long long)STOP_IDS[i]);
   fprintf(stderr, "%s\n", FLINT ? " (flint chat template)" : INKLING2 ? " (inkling2 chat template)" : "");
 
+  if (gpu && !(getenv("IE_SERVE_WARMUP") && getenv("IE_SERVE_WARMUP")[0] == '0')) {
+    const uint32_t wT = gT < 18u ? gT : 18u;
+    if (wT >= 1u && O.ctx > wT + 2u) {
+      uint32_t wtoks[18], wout = 0u;
+      for (uint32_t k = 0u; k < wT; k++) wtoks[k] = 0u;
+      const double wt0 = mono_s();
+      B->run(B, 0, wtoks, wT, 0u, 1, &wout, NULL);
+      B->run(B, 0, &wout, 1u, wT, 1, &wout, NULL);
+      fprintf(stderr, "ie-serve: gpu warmup (%u+1 tok) in %.1f ms\n", wT, (mono_s() - wt0) * 1000.0);
+    }
+  }
+
   pthread_mutex_lock(&QM);
   IS_READY = 1;
   pthread_cond_broadcast(&READY);

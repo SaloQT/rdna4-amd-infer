@@ -2887,6 +2887,84 @@ KERNEL ie_gemm_f32_s(const G float *w, const G float *x, G float *y, u32 rows, u
     }
 }
 
+
+/* 64x64 register-tiled double-buffered FP32 GEMM for prompt chunks (T >= 256, cols % 4 == 0, xs % 16 == 0).
+ * Grid ((rows + 63) / 64, (T + 63) / 64), block 256 (16x16 threads, each computing 4 tokens x 4 rows). */
+static LDS float gt64_w[2][16u][68u] __attribute__((aligned(16)));
+static LDS float gt64_x[2][16u][68u] __attribute__((aligned(16)));
+KERNEL ie_gemm_f32_t64(const G float *w, const G float *x, G float *y, u32 rows, u32 cols, const G float *bias,
+                       const G float *res, u32 xs, u32 ys, u32 rs, u32 T) {
+  const u32 r0 = wgid() * 64u, t0 = tokid() * 64u;
+  if (r0 >= rows || t0 >= T) return;
+  const u32 t = tid(), tx = t & 15u, ty = t >> 4;
+  const u32 lr = t >> 2, lc = (t & 3u) << 2;
+  const u32 gr = r0 + lr < rows ? r0 + lr : rows - 1u;
+  const u32 gt = t0 + lr < T ? t0 + lr : T - 1u;
+  const G float *wrow = w + (unsigned long)gr * cols;
+  const G float *xrow = (const G float *)((const G u8 *)x + (unsigned long)gt * xs);
+
+  f32x4 rw = lc < cols ? *(const G f32x4 *)(wrow + lc) : (f32x4)(0.0f);
+  f32x4 rx = lc < cols ? *(const G f32x4 *)(xrow + lc) : (f32x4)(0.0f);
+  gt64_w[0][lc + 0u][lr] = rw.x;
+  gt64_w[0][lc + 1u][lr] = rw.y;
+  gt64_w[0][lc + 2u][lr] = rw.z;
+  gt64_w[0][lc + 3u][lr] = rw.w;
+  gt64_x[0][lc + 0u][lr] = rx.x;
+  gt64_x[0][lc + 1u][lr] = rx.y;
+  gt64_x[0][lc + 2u][lr] = rx.z;
+  gt64_x[0][lc + 3u][lr] = rx.w;
+  lbarrier();
+
+  f32x4 acc0 = (f32x4)(0.0f), acc1 = (f32x4)(0.0f), acc2 = (f32x4)(0.0f), acc3 = (f32x4)(0.0f);
+  u32 bf = 0u;
+  for (u32 c0 = 0u; c0 < cols; c0 += 16u) {
+    const int more = c0 + 16u < cols;
+    f32x4 rwn = (f32x4)(0.0f), rxn = (f32x4)(0.0f);
+    if (more) {
+      const u32 nc = c0 + 16u + lc;
+      rwn = nc < cols ? *(const G f32x4 *)(wrow + nc) : (f32x4)(0.0f);
+      rxn = nc < cols ? *(const G f32x4 *)(xrow + nc) : (f32x4)(0.0f);
+    }
+#pragma unroll 4
+    for (u32 k = 0u; k < 16u; k++) {
+      const f32x4 wv = *(const LDSP f32x4 *)(&gt64_w[bf][k][tx * 4u]);
+      const f32x4 xv = *(const LDSP f32x4 *)(&gt64_x[bf][k][ty * 4u]);
+      acc0 += wv * xv.x;
+      acc1 += wv * xv.y;
+      acc2 += wv * xv.z;
+      acc3 += wv * xv.w;
+    }
+    if (more) {
+      const u32 nb = bf ^ 1u;
+      gt64_w[nb][lc + 0u][lr] = rwn.x;
+      gt64_w[nb][lc + 1u][lr] = rwn.y;
+      gt64_w[nb][lc + 2u][lr] = rwn.z;
+      gt64_w[nb][lc + 3u][lr] = rwn.w;
+      gt64_x[nb][lc + 0u][lr] = rxn.x;
+      gt64_x[nb][lc + 1u][lr] = rxn.y;
+      gt64_x[nb][lc + 2u][lr] = rxn.z;
+      gt64_x[nb][lc + 3u][lr] = rxn.w;
+    }
+    lbarrier();
+    bf ^= 1u;
+  }
+
+  const f32x4 av[4] = {acc0, acc1, acc2, acc3};
+#pragma unroll
+  for (u32 it = 0u; it < 4u; it++) {
+    const u32 tk = t0 + ty * 4u + it;
+    if (tk >= T) break;
+    G float *yp = (G float *)((G u8 *)y + (unsigned long)tk * ys);
+    const G float *rp = res ? (const G float *)((const G u8 *)res + (unsigned long)tk * rs) : 0;
+    const float vals[4] = {av[it].x, av[it].y, av[it].z, av[it].w};
+#pragma unroll
+    for (u32 ir = 0u; ir < 4u; ir++) {
+      const u32 r = r0 + tx * 4u + ir;
+      if (r < rows) yp[r] = epilogue(vals[ir], r, bias, rp);
+    }
+  }
+}
+
 /* ---------------------------------------------------------- elementwise */
 
 KERNEL ie_bias(G float *a, const G float *w, u32 n) {
@@ -5656,6 +5734,157 @@ KERNEL ie_attn_fa(const G float *q, const G kvt *kc, const G kvt *vc, G float *o
                   u32 n_kv, const G float *gate, u32 gstride, u32 qs, u32 os, u32 gs, u32 T) {
   attn_fa_body(q, kc, vc, out, pos0, hd, n_head, n_kv, gate, gstride, qs, os, gs, T, 0, 0u, 1u, 0);
 }
+
+#if defined(__GFX11__)
+/* ie_attn_fa_fast: gfx11 flash attention with direct f16 K/V LDS staging, hardware exp2f, full-causal fast path,
+ * and lbarrier(). Same grid and arguments as ie_attn_fa. */
+KERNEL ie_attn_fa_fast(const G float *q, const G kvt *kc, const G kvt *vc, G float *out, u32 pos0, u32 hd, u32 n_head,
+                       u32 n_kv, const G float *gate, u32 gstride, u32 qs, u32 os, u32 gs, u32 T) {
+  const u32 ga = n_head / n_kv, ngroups = (ga + 7u) / 8u;
+  const u32 ntile = (T + 15u) / 16u, nparts = (hd + FA_DC - 1u) / FA_DC;
+  const u32 tile = wgid() % ntile, part = (wgid() / ntile) % nparts;
+  const u32 gsub = (wgid() / (ntile * nparts)) % ngroups, kh = wgid() / (ntile * nparts * ngroups), t0 = 16u * tile;
+  const u32 kvd = n_kv * hd, w = tid() >> 5, l = lane(), hl = l >> 4, rl = l & 15u;
+  const u32 nks = hd / 16u, h = kh * ga + 8u * gsub + w, c0 = part * FA_DC, nc = hd - c0 < FA_DC ? hd - c0 : FA_DC;
+  const int on = 8u * gsub + w < ga;
+  const u32 tlast = t0 + 15u < T ? t0 + 15u : T - 1u, kend = pos0 + tlast + 1u;
+  const float scale = 1.4426950408889634f / __builtin_sqrtf((float)hd); /* log2(e) / sqrt(hd) for hardware exp2f */
+  h8 qa[16];
+  {
+    const u32 tq = t0 + rl < T ? t0 + rl : T - 1u;
+    const G float *qr = (const G float *)((const G u8 *)q + (unsigned long)tq * qs) + h * hd;
+#pragma unroll
+    for (u32 ks = 0; ks < 16u; ks++)
+      for (u32 e = 0; e < 8u; e++) qa[ks][e] = on && ks < nks ? (f16)(qr[16u * ks + 8u * hl + e] * scale) : (f16)0.0f;
+  }
+  v8f o[FA_DC / 16u], zero = (v8f)(0.0f);
+  float m[8], ls[8];
+#pragma unroll
+  for (u32 nt = 0; nt < FA_DC / 16u; nt++) o[nt] = zero;
+  for (u32 v = 0; v < 8u; v++) m[v] = -__builtin_inff(), ls[v] = 0.0f;
+  const u32 h4 = hd >> 2, c4 = nc >> 2;
+  const u32 h8 = hd >> 3, n8 = FA_NB * h8;
+  for (u32 kb = 0u; kb < kend; kb += FA_NB) {
+    const int full = kb + FA_NB - 1u <= pos0 + t0;
+#if !defined(IE_KV_Q4) && !defined(IE_KV_Q8) && !defined(IE_KV_F32)
+    /* Direct FP16 K (16-byte u32x4) and V (8-byte h4) loads into LDS without f16<->f32 round-trip */
+    for (u32 i8 = tid(); i8 < n8; i8 += NT) {
+      const u32 r = i8 / h8, e8 = i8 - r * h8, p = kb + r;
+      const u32x4 kv = (full || p < kend)
+                           ? *(const G u32x4 *)(kc + (unsigned long)p * kvd + kh * hd + 8u * e8)
+                           : (u32x4)(0u);
+      *(LDSP u32x4 *)(fa_k + r * FA_KS + 8u * e8) = kv;
+    }
+    for (u32 i4 = tid(); i4 < FA_NB * c4; i4 += NT) {
+      const u32 r = i4 / c4, e4 = i4 - r * c4, p = kb + r;
+      typedef f16 fa_h4 __attribute__((ext_vector_type(4)));
+      const fa_h4 vv = (full || p < kend)
+                           ? *(const G fa_h4 *)(vc + (unsigned long)p * kvd + kh * hd + c0 + 4u * e4)
+                           : (fa_h4){(f16)0.0f, (f16)0.0f, (f16)0.0f, (f16)0.0f};
+      fa_vt[(4u * e4 + 0u) * FA_VS + r] = vv.x;
+      fa_vt[(4u * e4 + 1u) * FA_VS + r] = vv.y;
+      fa_vt[(4u * e4 + 2u) * FA_VS + r] = vv.z;
+      fa_vt[(4u * e4 + 3u) * FA_VS + r] = vv.w;
+    }
+#else
+    for (u32 i4 = tid(); i4 < FA_NB * h4; i4 += NT) {
+      const u32 r = i4 / h4, e4 = i4 - r * h4, p = kb + r;
+      f32x4 kv = (f32x4){0.0f, 0.0f, 0.0f, 0.0f};
+      if (full || p < kend) kv = KVLD4(kc, p, kh, e4);
+      LDSP f16 *kd = fa_k + r * FA_KS + 4u * e4;
+      kd[0] = (f16)kv.x, kd[1] = (f16)kv.y, kd[2] = (f16)kv.z, kd[3] = (f16)kv.w;
+    }
+    for (u32 i4 = tid(); i4 < FA_NB * c4; i4 += NT) {
+      const u32 r = i4 / c4, e4 = i4 - r * c4, p = kb + r;
+      f32x4 vv = (f32x4){0.0f, 0.0f, 0.0f, 0.0f};
+      if (full || p < kend) vv = KVLD4O(vc, p, kh, c0, e4);
+      fa_vt[(4u * e4 + 0u) * FA_VS + r] = (f16)vv.x;
+      fa_vt[(4u * e4 + 1u) * FA_VS + r] = (f16)vv.y;
+      fa_vt[(4u * e4 + 2u) * FA_VS + r] = (f16)vv.z;
+      fa_vt[(4u * e4 + 3u) * FA_VS + r] = (f16)vv.w;
+    }
+#endif
+    lbarrier();
+    if (on) {
+      v8f s[2] = {zero, zero};
+#pragma unroll
+      for (u32 ks = 0; ks < 16u; ks++)
+        if (ks < nks) {
+          const iwc_h16 qk = __builtin_bit_cast(iwc_h16, iwc_ab4(__builtin_bit_cast(iwc_u4, qa[ks])));
+#pragma unroll
+          for (u32 j = 0; j < 2u; j++)
+            s[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qk, fa11_ld(fa_k + (16u * j + rl) * FA_KS + 16u * ks), s[j]);
+        }
+      float c[8];
+      if (full) {
+#pragma unroll
+        for (u32 v = 0; v < 8u; v++) {
+          const float s0 = s[0][v], s1 = s[1][v];
+          float rm = __builtin_fmaxf(s0, s1);
+          for (u32 x = 1u; x < 16u; x <<= 1) rm = __builtin_fmaxf(rm, shfl_xor_f(rm, x));
+          const float mn = __builtin_fmaxf(m[v], rm);
+          c[v] = __builtin_exp2f(m[v] - mn);
+          const float p0 = __builtin_exp2f(s0 - mn), p1 = __builtin_exp2f(s1 - mn);
+          ls[v] = ls[v] * c[v] + p0 + p1;
+          m[v] = mn;
+          LDSP f16 *pr = fa_p[w] + (2u * v + hl) * FA_VS;
+          pr[rl] = (f16)p0;
+          pr[16u + rl] = (f16)p1;
+        }
+      } else {
+#pragma unroll
+        for (u32 v = 0; v < 8u; v++) {
+          const u32 tp = pos0 + t0 + 2u * v + hl;
+          const u32 k0 = kb + rl, k1 = kb + 16u + rl;
+          const float s0 = k0 <= tp ? s[0][v] : -__builtin_inff();
+          const float s1 = k1 <= tp ? s[1][v] : -__builtin_inff();
+          float rm = __builtin_fmaxf(s0, s1);
+          for (u32 x = 1u; x < 16u; x <<= 1) rm = __builtin_fmaxf(rm, shfl_xor_f(rm, x));
+          const float mn = __builtin_fmaxf(m[v], rm);
+          c[v] = __builtin_exp2f(m[v] - mn);
+          const float p0 = __builtin_exp2f(s0 - mn), p1 = __builtin_exp2f(s1 - mn);
+          ls[v] = ls[v] * c[v] + p0 + p1;
+          m[v] = mn;
+          LDSP f16 *pr = fa_p[w] + (2u * v + hl) * FA_VS;
+          pr[rl] = (f16)p0;
+          pr[16u + rl] = (f16)p1;
+        }
+      }
+      __asm__ volatile(IE_ASM_WAIT_DS ::: "memory");
+      iwc_h16 pa[2];
+      for (u32 kk = 0; kk < 2u; kk++) pa[kk] = fa11_ld(fa_p[w] + rl * FA_VS + 16u * kk);
+#pragma unroll
+      for (u32 nt = 0; nt < FA_DC / 16u; nt++) {
+        if (16u * nt >= nc) continue;
+        for (u32 v = 0; v < 8u; v++) o[nt][v] *= c[v];
+#pragma unroll
+        for (u32 kk = 0; kk < 2u; kk++)
+          o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa[kk], fa11_ld(fa_vt + (16u * nt + rl) * FA_VS + 16u * kk), o[nt]);
+      }
+    }
+    lbarrier();
+  }
+  if (on) {
+    float inv[8];
+    for (u32 v = 0; v < 8u; v++) {
+      float x = ls[v];
+      for (u32 s = 1u; s < 16u; s <<= 1) x += shfl_xor_f(x, s);
+      inv[v] = 1.0f / x;
+    }
+#pragma unroll
+    for (u32 nt = 0; nt < FA_DC / 16u; nt++) {
+      if (16u * nt >= nc) continue;
+      for (u32 v = 0; v < 8u; v++) {
+        const u32 tk = t0 + 2u * v + hl, d = c0 + 16u * nt + rl;
+        if (tk >= T) continue;
+        float x = o[nt][v] * inv[v];
+        if (gate) x = x * sigmoidf(((const G float *)((const G u8 *)gate + (unsigned long)tk * gs))[h * gstride + d]);
+        ((G float *)((G u8 *)out + (unsigned long)tk * os))[h * hd + d] = x;
+      }
+    }
+  }
+}
+#endif
 /* ie_attn_fa for flint prompt chunks: keys in a window of win (0: all), key
  * p in row p % len of kc, vc (a ring), sinks[h] in the denominator (or NULL). */
 KERNEL ie_attn_fa_sw(const G float *q, const G kvt *kc, const G kvt *vc, G float *out, u32 pos0, u32 hd, u32 n_head,
