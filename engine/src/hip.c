@@ -307,10 +307,12 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_GEMM_Q8W, /* gfx11: the same for one MAT_Q8 matrix, in place of ie_gemm_q8r */
        K_PF_RUN,   /* decode weight prefetch on a second queue (pf_step) */
        K_GEMM_Q8W64, /* gfx11: ie_gemm_q8w with 64-token passes, for chunks of up to 64 tokens */
+       K_GEMV_Q8_XT8, K_GEMV_Q8_XT16, /* verify T=2..16 grid-stride nontemporal Q8 GEMV */
        K_GDN_PREP_RING_S, /* ie_gdn_prep_ring with contiguous per-wave slices + 3-elem shift register */
        K_ATTN_FA_FAST, /* gfx11: fast FP16 WMMA flash attention (direct f16 K/V, exp2f, lbarrier) */
        K_GEMM_F32_T64, /* 64x64 register-tiled FP32 GEMM for prompt-chunk router/f32 projections */
        K_GEMM_Q8W64_K4, /* gfx11: small-T dense Q8 WMMA GEMM, 32 rows/WG x 4-way in-WG K-split */
+       K_GEXP_DNL_R4T, /* bitwise-exact 4-row/wave temporal down GEMV (IE_DNL_R4T) */
        K_GEXP_GUL, K_GEXP_DNL, /* decode: expert gate/up + SwiGLU, expert down + moe_sum (qwen4_moe_fuse) */
        K_GDN1_T1, /* decode: T=1 nontemporal-state ie_gdn1 */
        K_HC_NORM_DOWN, /* decode: fused ie_hc_norm + w_down ie_gemv_q8q8_x */
@@ -471,7 +473,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
                "ie_hc_init", "ie_grmsnorm", "ie_hc_silu", "ie_hc_mix", "ie_hc_combine", "ie_shexp_gate", "ie_ple_gate", "ie_ple_conv",
                "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t", "ie_embed_q8_t", "ie_hc_upmix_t", "ie_hc_norm_rn_t", "ie_hc_upmix_rn_t",
-               "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_gdn_prep_ring_s", "ie_attn_fa_fast", "ie_gemm_f32_t64", "ie_gemm_q8w64_k4", "ie_gexp_gul", "ie_gexp_dnl",
+               "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_gemv_q8q8_xt8", "ie_gemv_q8q8_xt16", "ie_gdn_prep_ring_s", "ie_attn_fa_fast", "ie_gemm_f32_t64", "ie_gemm_q8w64_k4", "ie_gexp_dnl_r4t", "ie_gexp_gul", "ie_gexp_dnl",
                "ie_gdn1_t1",
                "ie_hc_norm_down",
                "ie_hc_post_x",
@@ -3281,7 +3283,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_hadq = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
     }
-    if (i == K_EMBED_Q8_T || i == K_HC_UPMIX_T || i == K_HC_NORM_RN_T || i == K_HC_UPMIX_RN_T || i == K_PF_RUN || i == K_GEMM_Q8W64 || i == K_GDN_PREP_RING_S || i == K_ATTN_FA_FAST || i == K_GEMM_F32_T64 || i == K_GEMM_Q8W64_K4 || i == K_GEXP_GUL || i == K_GEXP_DNL || i == K_GDN1_T1 || i == K_HC_NORM_DOWN || i == K_HC_POST_X || i == K_Q4_SHEXP_DOWN || i == K_Q4_ROUTER_ROUTE) { /* optional: without them, one launch per token / the GEMM and mix apart */
+    if (i == K_EMBED_Q8_T || i == K_GEXP_DNL_R4T || i == K_HC_UPMIX_T || i == K_HC_NORM_RN_T || i == K_HC_UPMIX_RN_T || i == K_PF_RUN || i == K_GEMM_Q8W64 || i == K_GEMV_Q8_XT8 || i == K_GEMV_Q8_XT16 || i == K_GDN_PREP_RING_S || i == K_ATTN_FA_FAST || i == K_GEMM_F32_T64 || i == K_GEMM_Q8W64_K4 || i == K_GEXP_GUL || i == K_GEXP_DNL || i == K_GDN1_T1 || i == K_HC_NORM_DOWN || i == K_HC_POST_X || i == K_Q4_SHEXP_DOWN || i == K_Q4_ROUTER_ROUTE) { /* optional: without them, one launch per token / the GEMM and mix apart */
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -5254,8 +5256,9 @@ static void pf_note(gpu_backend *b, int k, void **args) {
       pf_add(b, *(void **)args[0], rows * nb * 32u, k == K_GEMV_Q8_X ? *(void **)args[0] : NULL);
       break;
     }
-    case K_Q4_SHEXP_DOWN: { /* rows x (sff/32) Q8_0 */
+    case K_Q4_SHEXP_DOWN: { /* vg (rows f32) + rows x (sff/32) Q8_0 */
       const unsigned long rows = *(u32 *)args[6], nb = *(u32 *)args[7] >> 5;
+      pf_add(b, *(void **)args[4], rows * 4u, NULL);
       pf_add(b, *(void **)args[2], rows * nb * 2u, NULL);
       pf_add(b, *(void **)args[1], rows * nb * 32u, *(void **)args[1]);
       break;
@@ -6550,6 +6553,14 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
                      rows >= 256u && nb >= 8u && (nb & 7u) == 0u) {
             const u32 gr = (rows + 31u) / 32u;
             launch(b, K_INK_GEMV_Q8_BW_R7, gr >= 253u && gr <= 256u ? 257u : gr, args);
+          } else if (T >= 2u && T <= 16u && rows >= 128u && !mk.rec && b->k[K_GEMV_Q8_XT8] && b->k[K_GEMV_Q8_XT16] &&
+                     !(getenv("IE_GEMV_XT") && getenv("IE_GEMV_XT")[0] == '0')) {
+            static int xtwg = -1;
+            if (xtwg < 0) xtwg = getenv("IE_GEMV_XT_WG") ? atoi(getenv("IE_GEMV_XT_WG")) : 0;
+            const unsigned maxg = (rows + 7u) / 8u;
+            unsigned gr = xtwg > 0 ? (unsigned)xtwg : gemv_x_groups(rows);
+            if (gr > maxg) gr = maxg;
+            launch(b, T <= 8u ? K_GEMV_Q8_XT8 : K_GEMV_Q8_XT16, gr, args);
           } else if ((int)T >= trmin && rows >= 256u) { /* fewer rows (Qwen3.5's 96-row beta/alpha): more workgroups below */
             static unsigned rpw = 0; /* rows per wave of ie_gemv_q8q8_tr (GEMV_R) */
             if (!rpw) rpw = getenv("IE_TR_R") ? (unsigned)atoi(getenv("IE_TR_R")) : 4u;
@@ -11968,7 +11979,7 @@ static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
     }
     static int hcpx = -1, hcpw = -1;
     if (hcpx < 0) hcpx = getenv("IE_HCP_X") ? atoi(getenv("IE_HCP_X")) : 1;
-    if (hcpw < 0) hcpw = getenv("IE_HCP_WG") && atoi(getenv("IE_HCP_WG")) > 0 ? atoi(getenv("IE_HCP_WG")) : 20;
+    if (hcpw < 0) hcpw = getenv("IE_HCP_WG") && atoi(getenv("IE_HCP_WG")) > 0 ? atoi(getenv("IE_HCP_WG")) : 32;
     tr_span(g, i, 3u);
     if (hcpx && b->k[K_HC_POST_X]) {
       void *PFC = b->pf_cur;
@@ -12048,7 +12059,7 @@ static u32 qwen4_shexp_fuse(gpu_backend *b, u32 i, u32 i1) {
 #undef HP
   u32 rows = w->rows, sff = os->n;
   static int swg = -1;
-  if (swg < 0) swg = getenv("IE_SH_WG") && atoi(getenv("IE_SH_WG")) > 0 ? atoi(getenv("IE_SH_WG")) : 20;
+  if (swg < 0) swg = getenv("IE_SH_WG") && atoi(getenv("IE_SH_WG")) > 0 ? atoi(getenv("IE_SH_WG")) : 32;
   u32 ng = (u32)swg;
   if (ng >= 253u && ng <= 256u) ng = 257u;
   void *args[] = {&GU, &QW, &QS, &HN, &VG, &YO, &rows, &sff, &PFC};
@@ -12059,6 +12070,11 @@ static u32 qwen4_shexp_fuse(gpu_backend *b, u32 i, u32 i1) {
 static int moe_fuse_on(void) {
   static int on = -1;
   if (on < 0) on = getenv("IE_MOE_FUSE") ? atoi(getenv("IE_MOE_FUSE")) : 3; /* bit 0: gate/up, bit 1: down */
+  return on;
+}
+static int dnl_r4t_on(void) {
+  static int on = -1;
+  if (on < 0) on = getenv("IE_DNL_R4T") ? atoi(getenv("IE_DNL_R4T")) : 1;
   return on;
 }
 static u32 qwen4_moe_fuse(gpu_backend *b, u32 i, u32 i1) {
@@ -12106,7 +12122,10 @@ static u32 qwen4_moe_fuse(gpu_backend *b, u32 i, u32 i1) {
     void *YO = HP(on->b), *YR = HP(on->res);
     void *args[] = {&W0, &W1, &X, &Y, &rows, &nb, &RT, &qwn, &qsn, &astr, &YO, &YR, &K, &CNT};
     tr_span(g, i, 2u);
-    launch_t(b, K_GEXP_DNL, rows / 16u, K, args);
+    if (b->k[K_GEXP_DNL_R4T] && dnl_r4t_on() && (rows & 31u) == 0u)
+      launch_t(b, K_GEXP_DNL_R4T, rows / 32u, K, args);
+    else
+      launch_t(b, K_GEXP_DNL, rows / 16u, K, args);
     return 2u;
   }
 #undef HP
