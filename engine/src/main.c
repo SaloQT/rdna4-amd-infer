@@ -25,7 +25,8 @@ static void usage(void) {
           "             --mtp FILE: the MTP head from FILE (default: the model file)\n"
           "  --dflash FILE: with --draft, the drafts from a DFlash 2 drafter (GGUF) instead of the MTP head\n"
           "  --dspark FILE: with --draft, the drafts from a DSpark drafter (GGUF, Inkling-2)\n"
-          "  --chunk N: GPU, the prompt in chunks of up to N tokens (1 to 512, default 512; IE_CHUNK overrides)\n"
+          "  --chunk N: GPU, the prompt in chunks of up to N tokens (1 to 4096; default 4096 for Qwen4 (2048 with --ppl), 1024 for\n"
+          "             Inkling-2, else 512; IE_CHUNK overrides)\n"
           "  --temp T [--top-k K] [--top-p P] [--seed S]: sampling (default: greedy)\n"
           "  --kld-save FILE: with --ppl (GPU), write the log probabilities of every scored position (the reference);\n"
           "  --kld FILE: with --ppl (GPU), the KL divergence of each scored position from FILE's (same prompt and first)\n");
@@ -120,11 +121,19 @@ int main(int argc, char **argv) {
     if (draft > MTP_DRAFT_MAX || ppl || dump || strcmp(be, "gpu")) ie_die("--draft: 1 to 8, GPU only, not with --ppl or --dump-logits");
     spec_set_draft(draft);
   }
-  if (draft && (mtp_path || gguf_has_mtp(&g) || (!df_path && !ds_path))) { /* a DFlash/DSpark drafter alone needs no MTP head */
+  const int lookup_only = getenv("IE_LOOKUP_ONLY") && getenv("IE_LOOKUP_ONLY")[0] != '0';
+  if (draft && !lookup_only && (mtp_path || gguf_has_mtp(&g) || (!df_path && !ds_path))) { /* a DFlash/DSpark drafter alone needs no MTP head */
     if (mtp_path) gguf_open(&g2, mtp_path);
-    if (!model_load_mtp(&m, mtp_path ? &g2 : &g)) ie_die("no MTP head (blk.N.nextn.*) in %s", mtp_path ? mtp_path : path);
-    const char *dh = getenv("IE_DRAFT_HEAD"); /* q8: the drafts use the Q8_0 output matrix */
-    if (!(dh && !strcmp(dh, "q8"))) model_make_draft_head(&m, &g);
+    if (model_load_mtp(&m, mtp_path ? &g2 : &g)) {
+      const char *dh = getenv("IE_DRAFT_HEAD"); /* q8: the drafts use the Q8_0 output matrix */
+      if (!(dh && !strcmp(dh, "q8"))) model_make_draft_head(&m, &g);
+    } else if (mtp_path) {
+      ie_die("no MTP head (blk.N.nextn.*) in %s", mtp_path);
+    } else {
+      fprintf(stderr, "spec: suffix/SAM lookup-only drafting (D=%u, no MTP/DFlash)\n", draft);
+    }
+  } else if (draft && lookup_only) {
+    fprintf(stderr, "spec: suffix/SAM lookup-only drafting (D=%u, IE_LOOKUP_ONLY=1)\n", draft);
   } else if (draft && df_path) {
     model_make_draft_head(&m, &g); /* the draft vocabulary: the DFlash head over it (model_make_df_head) */
   }
@@ -165,8 +174,10 @@ int main(int argc, char **argv) {
             m.n_used, m.eff, m.sff);
 
   if (!chunk && getenv("IE_CHUNK")) chunk = (uint32_t)atoi(getenv("IE_CHUNK"));
-  if (!chunk) chunk = (m.arch == ARCH_INKLING2) ? 1024u : 512u;
-  if (chunk < 1 || chunk > 1024) ie_die("--chunk: 1 to 1024");
+  /* MoE: each chunk reads every expert's weights (Qwen4 4K prompt: 2162 ms at 1024, 1823 ms at 4096); --ppl keeps the
+   * logits of every position, 2048 x vocab floats at most in the activation arena */
+  if (!chunk) chunk = m.arch == ARCH_QWEN4 ? (ppl ? 2048u : 4096u) : m.arch == ARCH_INKLING2 ? 1024u : 512u;
+  if (chunk < 1 || chunk > 4096) ie_die("--chunk: 1 to 4096");
   const int gpu = !strcmp(be, "gpu"), use_pf = gpu && !dump;
   if (!use_pf) chunk = 1;
   else chunk = gpu_chunk_clamp(chunk, &m, n_ctx);

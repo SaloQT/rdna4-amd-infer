@@ -48,6 +48,8 @@ typedef struct {
   /* 1: the streaming load puts d0, d1 in pinned host memory the device reads
    * (the token embedding: one row per token, 1.3 GB of VRAM saved) */
   int host;
+  /* MAT_Q8 experts on the GPU: d0, d1 in the tiled layout (ie_q8t_blk), the kernels' kind IE_KIND_Q8T */
+  int tiled;
   struct mat_lora *lora;
   /* A Hadamard-folded weight (prism.hadamard): 0 none, else 1 + the index in model.had_sign of the sign vector of
    * width cols. Its GEMV reads the Q8 of OP_HADQ (the rotated f32 input), never the producer's Q8 copy (matvec_into).
@@ -147,7 +149,7 @@ typedef struct {
   uint32_t n_layer, dim, ffn, n_head, n_kv, hd, block, window, mask, top_k, rank, kernel, group;
   /* DFlash2: the two-tap convolutions and the selector; DFlash v1 (z-lab Qwen3.5 drafters) has
    * neither: plain pre-norm layers, the top candidate of each position */
-  int has_conv, has_sel;
+  int has_conv, has_sel, is_causal;
   uint32_t n_tl, tl[8]; /* target layers (0-based): their outputs, concatenated, are fc's input */
   float eps, rope_base;
   vec enc_norm, out_norm;
@@ -225,7 +227,9 @@ typedef struct {
    * rmsnorm(.) * head_norm (this is also the h of the next draft) and the
    * output matrix. */
   int has_mtp;
-  mat eh;
+  mat eh, eh_h;
+  vec mtp_hc_norm;
+  mat mtp_hc_down, mtp_hc_up;
   /* IE_MTP_EMBED=1: the MTP head reads its input token from the head file's own token_embd (Q8_0 or Q4_0, in host
    * memory) instead of tok; rows == 0: tok */
   mat mtp_tok;
@@ -338,6 +342,9 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter);
 void model_free(model *m);
 /* Host-side Engram/PLE hash + gather from host-mmap'd per_layer_token_embd.weight (0 VRAM). */
 void model_ple_gather(const model *m, const uint32_t *toks, uint32_t pos, uint32_t T, float *out, uint32_t out_stride_f);
+/* After a backend copied the weights to the device: the main file's pages first in line for reclaim, and (Qwen4) the
+ * PLE table read into the page cache in the background. */
+void model_weights_uploaded(const model *m);
 /* Repack GGUF Q4_0 bytes (w->rows, w->cols, w->nb set) into w->qw, w->qs. */
 void repack_q4(mat *w, const uint8_t *src);
 /* A matrix of rows x cols from GGUF bytes of type ttype, as model_load
@@ -474,6 +481,7 @@ enum {
   OP_SHEXP_GATE,
   OP_PLE_GATE,
   OP_PLE_CONV,
+  OP_HC_MEAN,
 };
 
 typedef struct {

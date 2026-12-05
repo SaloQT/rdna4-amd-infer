@@ -9,8 +9,9 @@
 #include "json.h"
 
 /* The rendered prompt: the whole text, and its parts. A part is plain text
- * (tokenized without control tokens), a control token, or an image slot. */
-enum { SEG_TEXT = 0, SEG_IM_START = 1, SEG_IM_END = 2, SEG_IMG = 3 };
+ * (tokenized without control tokens), a control token, an image slot, or
+ * template markup (SEG_CTRL: text tokenized with its control tokens). */
+enum { SEG_TEXT = 0, SEG_IM_START = 1, SEG_IM_END = 2, SEG_IMG = 3, SEG_CTRL = 4 };
 typedef struct {
   int kind;
   size_t off, n; /* SEG_TEXT: text.p[off .. off + n); SEG_IMG: off = index into imgs[] */
@@ -28,7 +29,21 @@ typedef struct {
   chat_img *imgs;
   size_t n_imgs, cap_imgs;
   size_t tools_end; /* byte position before the tool list closes, zero if absent */
+  int exact;        /* every part is tokenized on its own (adjacent text parts are not joined): chat_render_qwen4 */
 } chat_prompt;
+
+/* Qwen4 (qwen4exp): the model's own chat encoder (encoding_qwen4.py of the
+ * Hugging Face repo), not its Jinja template, so the ids are the ones it was
+ * trained on. Template markup is SEG_CTRL, message data SEG_TEXT, each part
+ * tokenized on its own. A system turn "Reasoning effort is set to E." comes
+ * first and carries the tools; tool results get their own turn, in the order
+ * of the previous assistant's tool calls when every tool_call_id matches one.
+ * effort: xhigh, high, low or off (chat_qwen4_effort). Text content only. */
+int chat_render_qwen4(const jval *messages, const jval *tools, const char *effort, chat_prompt *p, char *err, size_t errn);
+/* think: enable_thinking; e: the requested reasoning effort, or NULL. The
+ * encoder's own efforts pass through; medium -> high, minimal -> low, max ->
+ * xhigh, none -> off; NULL -> high; no thinking -> off. */
+const char *chat_qwen4_effort(int think, const char *e);
 
 /* flint (Recursive): its chat template (tokenizer.chat_template of the
  * model; reasoning effort and enable_thinking do not exist there: the model

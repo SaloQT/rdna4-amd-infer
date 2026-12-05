@@ -30,11 +30,17 @@ $(B)/ie-run: $(SRC) $(HDR) | $(B)
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDLIBS)
 
 # ie-serve: the OpenAI-compatible HTTP server (SERVE.md). Image input decodes
-# PNG and JPEG with libpng/libjpeg outside Windows.
+# PNG and JPEG with libpng/libjpeg outside Windows; NO_IMAGE=1 builds without
+# them (image input then answers with an error).
 SERVE_SRC = $(ENGINE_SRC) src/tok.c src/json.c src/chat.c src/vision.c src/serve.c
 SERVE_HDR = $(HDR) src/tok.h src/tok_unicode.h src/json.h src/chat.h src/vision.h
+ifeq ($(NO_IMAGE),1)
+SERVE_IMG = -DIE_NO_IMAGE
+else
+SERVE_IMG = -lpng -ljpeg
+endif
 $(B)/ie-serve: $(SERVE_SRC) $(SERVE_HDR) | $(B)
-	$(CC) $(CFLAGS) -o $@ $(SERVE_SRC) $(LDLIBS) -lpthread -lpng -ljpeg
+	$(CC) $(CFLAGS) -o $@ $(SERVE_SRC) $(LDLIBS) -lpthread $(SERVE_IMG)
 
 # The prompt cache of gen_run (also in make test, on the CPU)
 $(B)/cache_check: tools/cache_check.c $(ENGINE_SRC) $(HDR) | $(B)
@@ -61,7 +67,7 @@ tokcheck: $(B)/tok_check
 # GPU kernels: C -> LLVM IR. clang 18 does not accept the attribute
 # amdgpu_flat_work_group_size in C, so the IR gets
 # "amdgpu-flat-work-group-size"="256,256" (all kernels run with 256 threads).
-$(B)/ie_kernels.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) core/ie_core.h | $(B)
+$(B)/ie_kernels.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) $(wildcard kernels/*.h) core/ie_core.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -S -emit-llvm -o $@.tmp $<
 	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
@@ -72,12 +78,12 @@ $(B)/ie_kernels.o: $(B)/ie_kernels.ll
 $(B)/ie_kernels.hsaco: $(B)/ie_kernels.o
 	$(GPU_LD) -shared -o $@ $<
 
-$(B)/ie_kernels_q8.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) core/ie_core.h | $(B)
+$(B)/ie_kernels_q8.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) $(wildcard kernels/*.h) core/ie_core.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -DIE_KV_Q8 -I$(B) -S -emit-llvm -o $@.tmp $<
 	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
 
-$(B)/ie_kernels_q4.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) core/ie_core.h | $(B)
+$(B)/ie_kernels_q4.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) $(wildcard kernels/*.h) core/ie_core.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -DIE_KV_Q4 -I$(B) -S -emit-llvm -o $@.tmp $<
 	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp

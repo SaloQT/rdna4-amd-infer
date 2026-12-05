@@ -577,6 +577,7 @@ enum { LOOKUP_NMAX = 16 };
  * IE_VERIFY_MAX=N (2 .. 16) overrides. */
 static uint32_t spec_dmax;
 void spec_set_draft(uint32_t D) { spec_dmax = D; }
+uint32_t spec_draft_max(void) { return spec_dmax; }
 uint32_t spec_verify_max(void) {
   const uint32_t dn = spec_dmax + 1u > 8u ? spec_dmax + 1u : 8u;
   const char *vm = getenv("IE_VERIFY_MAX");
@@ -1026,6 +1027,7 @@ static uint32_t df_draft(backend *b, const model *m, const graph *g, sampler *sp
     }
     hp = g_df_hp; pc = g_df_pc; sc = g_df_sc;
   }
+  float sel_sc[16 * 64]; /* conditional selector scores [n][K] for softmax pmin & debug */
   for (int pass = 0; pass < npass; pass++) {
     b->run(b, 3, bt, B, P, 0, NULL, NULL);
     if (!b->topk(b, g->df_logits, 1, n, m->df_head.rows ? m->df_head.rows : m->vocab, K, uv, ci))
@@ -1036,7 +1038,10 @@ static uint32_t df_draft(backend *b, const model *m, const graph *g, sampler *sp
     uint32_t prev = tP;
     for (uint32_t j = 0; j < n && nosel; j++) {
       uint32_t bi = 0;
-      for (uint32_t c = 1; c < K; c++) if (uv[j * K + c] > uv[j * K + bi]) bi = c;
+      for (uint32_t c = 0; c < K; c++) {
+        sel_sc[j * K + c] = uv[j * K + c];
+        if (uv[j * K + c] > uv[j * K + bi]) bi = c;
+      }
       d[j + 1] = ci[j * K + bi];
     }
     for (uint32_t j = 0; j < n && !nosel; j++) {
@@ -1051,6 +1056,7 @@ static uint32_t df_draft(backend *b, const model *m, const graph *g, sampler *sp
         float s = 0.0f;
         for (uint32_t r = 0; r < R; r++) s += pc[r] * sc[r];
         s += uv[j * K + c];
+        sel_sc[j * K + c] = s;
         if (s > best) best = s, bi = tok;
       }
       d[j + 1] = prev = bi;
@@ -1058,20 +1064,58 @@ static uint32_t df_draft(backend *b, const model *m, const graph *g, sampler *sp
     if (pass + 1 < npass) /* the next pass reads the chain: the coarse plan, then the refinement */
       for (uint32_t j = 1; j <= (uint32_t)nfill; j++)
         if ((int)((j - 1) % (uint32_t)nstride) == 0) bt[j] = d[j];
+    const char *ddir = getenv("IE_DF_DUMP_DIR");
+    static int df_out_dumped = 0;
+    if (ddir && ddir[0] && pass + 1 == npass && !df_out_dumped) {
+      df_out_dumped = 1;
+      char pbuf[1024];
+      snprintf(pbuf, sizeof pbuf, "%s/df_topk_gpu.txt", ddir);
+      FILE *ft = fopen(pbuf, "w");
+      if (ft) {
+        fprintf(ft, "P=%u tP=%u n=%u K=%u R=%u causal=%d df_head_rows=%u\n", P, tP, n, K, R, df->is_causal, m->df_head.rows);
+        for (uint32_t j = 0; j < n; j++) {
+          fprintf(ft, "j=%u sel=%u", j, d[j + 1]);
+          for (uint32_t c = 0; c < K; c++)
+            fprintf(ft, " (%u:%.4f/%.4f)", ci[j * K + c], uv[j * K + c], sel_sc[j * K + c]);
+          fprintf(ft, "\n");
+        }
+        fclose(ft);
+      }
+      if (!nosel && hp) {
+        snprintf(pbuf, sizeof pbuf, "%s/df_sel_gpu.f32", ddir);
+        FILE *fs = fopen(pbuf, "wb");
+        if (fs) {
+          for (uint32_t j = 0; j < n; j++) fwrite(hp + (size_t)j * ss, 4, R, fs);
+          fclose(fs);
+        }
+      }
+    }
   }
-  /* Keep the drafts while the drafter's probability of each (softmax over
-   * its top K logits) is at least pmin, as the MTP drafts. */
+  /* Keep the drafts while the drafter's probability of each (softmax over top-K
+   * conditional selector scores when active, else unary logits) is at least pmin. */
+  static int df_dbg_steps = 0;
+  const int df_dbg = getenv("IE_DF_DEBUG") && getenv("IE_DF_DEBUG")[0] != '0' && df_dbg_steps < 8;
+  if (df_dbg) df_dbg_steps++;
   uint32_t nd = 0;
   for (uint32_t j = 0; j < n; j++) {
     const float *u = uv + j * K;
-    float mx = u[0], z = 0.0f, pd = 0.0f;
-    for (uint32_t c = 1; c < K; c++) mx = u[c] > mx ? u[c] : mx;
-    for (uint32_t c = 0; c < K; c++) {
-      const float e = expf(u[c] - mx);
-      z += e;
-      if (ci[j * K + c] == d[j + 1]) pd = e;
+    const float *scv = sel_sc + j * K;
+    float mxu = u[0], mxs = scv[0], zu = 0.0f, zs = 0.0f, pdu = 0.0f, pds = 0.0f;
+    for (uint32_t c = 1; c < K; c++) {
+      if (u[c] > mxu) mxu = u[c];
+      if (scv[c] > mxs) mxs = scv[c];
     }
-    if (pd < pmin * z) break;
+    for (uint32_t c = 0; c < K; c++) {
+      const float eu = expf(u[c] - mxu), es = expf(scv[c] - mxs);
+      zu += eu, zs += es;
+      if (ci[j * K + c] == d[j + 1]) pdu = eu, pds = es;
+    }
+    if (df_dbg) {
+      fprintf(stderr, "df_dbg P=%u j=%u sel=%u top1=%u u=%.2f pu=%.3f s=%.2f ps=%.3f (pmin=%.2f)\n",
+              P, j, d[j + 1], ci[j * K], mxu, zu > 0.0f ? pdu / zu : 0.0f,
+              mxs, zs > 0.0f ? pds / zs : 0.0f, pmin);
+    }
+    if (pds < pmin * zs) break;
     nd = j + 1;
   }
   return nd;
@@ -1940,7 +1984,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
   uint32_t lk_n = 0;
   /* Multi-branch batched MTP tree speculation (default on when D >= 3 and b->tree_ok; IE_MTP_TREE=0 reverts to chain) */
   const char *mte = getenv("IE_MTP_TREE");
-  const int mtp_tr_allow = !(mte && mte[0] == '0') && D >= 3u && b->tree_ok && b->accept_tree && b->topk;
+  const int mtp_tr_allow = (m->arch == ARCH_QWEN4 ? (mte && mte[0] == '1') : !(mte && mte[0] == '0')) && D >= 3u && b->tree_ok && b->accept_tree && b->topk;
   uint32_t mtp_W = getenv("IE_MTP_TREE_W") ? (uint32_t)atoi(getenv("IE_MTP_TREE_W")) : 15u;
   if (mtp_W < 1u) mtp_W = 1u;
   if (mtp_W > 15u) mtp_W = 15u;
@@ -1952,7 +1996,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
   const int dfm = g->df_feat >= 0 && !(dfe && dfe[0] == '0');
   const int dsm = g->ds_feat >= 0 && m->ds != NULL;
   /* drafts per DFlash block: 15 (twice the trained block, as lucebox; measured faster than 7 on code and prose) */
-  uint32_t ing = 0, df_n = dfm ? 15u : 0u;
+  uint32_t ing = 0, df_n = dfm ? (m->arch == ARCH_QWEN4 && m->df && m->df->block > 1u ? m->df->block - 1u : 15u) : 0u;
   if (dfm && df_n > spec_verify_max() - 1u) df_n = spec_verify_max() - 1u;
   if (dfm && b->verify_max && df_n > b->verify_max - 1u) df_n = b->verify_max - 1u;
   if (dfm && df_n + 1u > g->T) df_n = g->T - 1u;
@@ -1963,7 +2007,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
   int df_mode = 1, use_df = 0, df_seen[2] = {0, 0};
   /* a DFlash step verifies a DDTree (dd_tree) where the backend can (IE_DFLASH_TREE=0: the chain): at most
    * IE_TREE_B nodes (default 15) of path probability at least IE_TREE_PMIN (default 0.05) */
-  const int tr_on = dfm && b->tree_ok && !(getenv("IE_DFLASH_TREE") && getenv("IE_DFLASH_TREE")[0] == '0');
+  const int tr_on = dfm && b->tree_ok && (m->arch == ARCH_QWEN4 ? (getenv("IE_DFLASH_TREE") && getenv("IE_DFLASH_TREE")[0] == '1') : !(getenv("IE_DFLASH_TREE") && getenv("IE_DFLASH_TREE")[0] == '0'));
   uint32_t tr_B = getenv("IE_TREE_B") ? (uint32_t)atoi(getenv("IE_TREE_B")) : 15u;
   if (tr_B > 15u) tr_B = 15u;
   if (b->verify_max && tr_B > b->verify_max - 1u) tr_B = b->verify_max - 1u;
@@ -2048,12 +2092,15 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
     if (getenv("IE_SAM_MAX_DRAFT")) sam_max_draft = (uint32_t)atoi(getenv("IE_SAM_MAX_DRAFT"));
     if (getenv("IE_SAM_MAX_TEMP")) sam_max_temp = (float)atof(getenv("IE_SAM_MAX_TEMP"));
   }
+  const int sam_only = !dsm && !dfm && g->mtp_h < 0;
+  static uint32_t sam_only_ml = 0u;
+  if (!sam_only_ml) sam_only_ml = getenv("IE_SAM_ONLY_ML") ? (uint32_t)atoi(getenv("IE_SAM_ONLY_ML")) : 3u;
   ie_sam sam;
   memset(&sam, 0, sizeof sam);
   ie_sam_persist *sam_p = NULL;
   int sam_p_owned = 0;
   int sam_on = 0;
-  if (dsm && sam_env) {
+  if ((dsm || dfm || sam_only) && sam_env) {
     if (sam_persist_env) {
       if (g_sam_p_cur) {
         sam_p = g_sam_p_cur;
@@ -2389,6 +2436,31 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
       goto verify;
     }
 
+    if (sam_only) {
+      tree_n = 0u;
+      memset(qnode, 0, sizeof qnode);
+      if (sam_on && lk_on) {
+        const uint32_t room = g->n_ctx > P + 1u ? g->n_ctx - P - 1u : 0u;
+        uint32_t cap = D < lk_max ? D : lk_max;
+        if (cap > room) cap = room;
+        uint32_t sam_ml = 0u, sam_ld[16];
+        int sam_from_t1 = 0;
+        const uint32_t sam_nl = cap > 0u
+            ? (sam_p ? psam_query(sam_p, out, n, n_prompt, cap, sam_ld, &sam_ml, &sam_from_t1)
+                     : sam_query(&sam, out, n, cap, sam_ld, &sam_ml))
+            : 0u;
+        const uint32_t min_ml = (sp && sp->temp > sam_max_temp) ? (sam_only_ml + 2u) : sam_only_ml;
+        if (sam_nl >= 1u && sam_ml >= min_ml) {
+          nd = sam_nl;
+          for (uint32_t j = 1u; j <= nd; j++) d[j] = sam_ld[j];
+          lk_n++;
+          sam_skip_n++;
+          if (sam_from_t1) sam_t1_hits++;
+        }
+      }
+      goto verify;
+    }
+
     /* the other drafter at steps 1 and 16, 32, ... (a probe) */
     const int probe = *n_steps == 1u || (*n_steps && *n_steps % 16u == 0u);
     /* a long match in the text: the MTP path, whose chain stops after the
@@ -2434,6 +2506,57 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
       fprintf(tdump, "\n");
     }
     if (use_df) {
+      const char *df_ddir = getenv("IE_DF_DUMP_DIR");
+      static int df_feat_dumped = 0;
+      if (df_ddir && df_ddir[0] && !df_feat_dumped && P == n_prompt && n_prompt <= g->T) {
+        df_feat_dumped = 1;
+        char pbuf[1024];
+        const uint32_t fdim = m->df->n_tl * m->dim;
+        const uint32_t fstr = g->bufs[g->df_feat].stride / 4u;
+        float *fbuf = malloc((size_t)n_prompt * fstr * 4u);
+        if (fbuf) {
+          b->read_rows(b, g->df_feat, 0, n_prompt, fbuf);
+          snprintf(pbuf, sizeof pbuf, "%s/df_feat.f32", df_ddir);
+          FILE *ff = fopen(pbuf, "wb");
+          if (ff) {
+            for (uint32_t r = 0; r < n_prompt; r++) fwrite(fbuf + (size_t)r * fstr, 4, fdim, ff);
+            fclose(ff);
+          }
+          free(fbuf);
+        }
+        snprintf(pbuf, sizeof pbuf, "%s/df_meta.txt", df_ddir);
+        FILE *fm = fopen(pbuf, "w");
+        if (fm) {
+          fprintf(fm, "n_prompt=%u P=%u tP=%u mask=%u dim=%u n_tl=%u block=%u causal=%d\n",
+                  n_prompt, P, tP, m->df->mask, m->dim, m->df->n_tl, m->df->block, m->df->is_causal);
+          fprintf(fm, "prompt_toks:");
+          for (uint32_t r = 0; r < n_prompt; r++) fprintf(fm, " %u", out[r]);
+          fprintf(fm, "\n");
+          fclose(fm);
+        }
+      }
+      if (sam_on && lk_on && sam_pre_env) {
+        const uint32_t room = g->n_ctx > P + 1u ? g->n_ctx - P - 1u : 0u;
+        const uint32_t sam_cap = lk_max < room ? lk_max : room;
+        uint32_t sam_ml = 0u, sam_ld[16];
+        int sam_from_t1 = 0;
+        const uint32_t sam_nl = sam_cap > 0u
+            ? (sam_p ? psam_query(sam_p, out, n, n_prompt, sam_cap, sam_ld, &sam_ml, &sam_from_t1)
+                     : sam_query(&sam, out, n, sam_cap, sam_ld, &sam_ml))
+            : 0u;
+        uint32_t min_ml = (sp && sp->temp > sam_max_temp) ? sam_hi_temp_ml : sam_min_ml;
+        if (sam_from_t1 && n_prompt >= 65536u && sam_prompt_ml < min_ml)
+          min_ml = (sp && sp->temp > sam_max_temp) ? (sam_prompt_ml + 2u) : sam_prompt_ml;
+        if (sam_nl >= sam_min_draft && sam_ml >= min_ml) {
+          nd = sam_nl < sam_max_draft ? sam_nl : sam_max_draft;
+          for (uint32_t j = 1u; j <= nd; j++) d[j] = sam_ld[j];
+          tree_n = 0u;
+          memset(qnode, 0, sizeof qnode);
+          lk_n++, sam_skip_n++;
+          if (sam_from_t1) sam_t1_hits++;
+          goto verify;
+        }
+      }
       nd = df_draft(b, m, g, sp, tP, P, df_n, d, df_pmin);
       const uint32_t lk0 = lk_n;
       if (tdump) {

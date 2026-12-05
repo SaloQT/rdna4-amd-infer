@@ -8,7 +8,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <wincodec.h>
-#else
+#elif !defined(IE_NO_IMAGE) /* make NO_IMAGE=1: no libpng/libjpeg, image input answers with an error */
 #include <jpeglib.h>
 #include <png.h>
 #include <setjmp.h>
@@ -655,6 +655,12 @@ done:
   if (stm) IWICStream_Release(stm);
   if (did_co) CoUninitialize();
   return rgb;
+}
+#elif defined(IE_NO_IMAGE)
+static uint8_t *decode_image_rgb(vision_ctx *vc, const uint8_t *data, size_t nbytes, uint32_t *ow, uint32_t *oh, char *err, size_t errn) {
+  (void)vc, (void)data, (void)nbytes, (void)ow, (void)oh;
+  snprintf(err, errn, "image input is not built in (make NO_IMAGE=1)");
+  return NULL;
 }
 #else
 /* Linux: decode PNG (libpng) and JPEG (libjpeg) to packed RGB24. */
