@@ -123,6 +123,8 @@ python scripts/inkling2_dspark_convert.py mtp.safetensors config.json \
 | Method and path | Description |
 |---|---|
 | `GET /health` | Returns `{"status":"ok"}`. The key is not checked |
+| `GET /stats` | Live counters as JSON: uptime, requests (total/queued/active), prompt and output tokens, average and live decode tok/s, TTFT, tokens per step, draft acceptance, free VRAM and the last 60 requests. No prompt or answer text. With `--api-key` it requires the key (`Authorization: Bearer`, or `?key=` for a quick look) |
+| `GET /dashboard` | A self-contained HTML page over `/stats` (one-second refresh): decode/prefill/TTFT cards, live tok/s while an answer streams, two history charts and the recent requests. With `--api-key`, open it as `/dashboard?key=KEY`; the page stores the key and sends it to `/stats` |
 | `GET /v1/models` | Returns one model, with its `context_length` (the `--ctx` value) |
 | `POST /v1/chat/completions` | Chat. Supports `messages`, `stream`, `stream_options.include_usage`, `max_tokens` (or `max_completion_tokens`), `temperature`, `top_p`, `top_k`, `seed`, `dry_multiplier`, `dry_base`, `dry_allowed_length`, `reasoning_effort` (or `chat_template_kwargs.reasoning_effort`), `reasoning_budget` (request override, 0 for unlimited; Qwen thinking only), `chat_template_kwargs.enable_thinking`, `tools`, `tool_choice` (only `"none"` is recognized). `n` other than 1 returns HTTP 400 |
 
