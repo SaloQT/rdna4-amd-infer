@@ -129,8 +129,8 @@ static void commit_output_token(sampler *sp, uint32_t token) {
   }
   dry_commit(sp, &token, 1);
 }
-/* Lower the candidates that continue a repeat; sort again (value descending, equal values smaller id first). */
-static void dry_apply(sampler *sp, float *v, uint32_t *id, uint32_t n) {
+/* Lower the candidates that continue a repeat. by_id: id[i] is i and the order stays unchanged; otherwise sort again (value descending, equal values smaller id first). */
+static void dry_apply(sampler *sp, float *v, uint32_t *id, uint32_t n, int by_id) {
   const uint32_t A = sp->dry_allowed, L = sp->dry_n + sp->dry_xn;
   uint32_t S = sp->dry_seg;
   int paused = sp->dry_paused;
@@ -152,9 +152,9 @@ static void dry_apply(sampler *sp, float *v, uint32_t *id, uint32_t n) {
   if (paused || L < S + A + 1u) return;
   const uint32_t b = dry_hash(sp, L);
   if (!(sp->dry_bits[b >> 6] >> (b & 63u) & 1u)) return; /* the last A tokens are new: no repeat that long */
-  /* best[c]: the longest match that candidate c would continue (n <= the top K, at most 1000) */
-  uint32_t best[1024];
-  if (n > 1024u) n = 1024u;
+  /* best[c]: the longest match that candidate c would continue */
+  uint32_t best_small[1024], *best = best_small;
+  if (n > 1024u && !(best = calloc(n, sizeof *best))) ie_die("dry: out of memory");
   memset(best, 0, (size_t)n * 4);
   int any = 0;
   const uint32_t last = dry_tok(sp, L - 1);
@@ -171,11 +171,15 @@ static void dry_apply(sampler *sp, float *v, uint32_t *id, uint32_t n) {
       while (m < DRY_MAX_MATCH && m <= i - S && sp->dry_h[i - m] == dry_tok(sp, L - 1 - m)) m++;
       if (m < A) continue;
       const uint32_t f = sp->dry_h[i + 1];
-      for (uint32_t c = 0; c < n; c++)
-        if (id[c] == f) {
-          if (m > best[c]) best[c] = m, any = 1;
-          break;
-        }
+      if (by_id) {
+        if (f < n && m > best[f]) best[f] = m, any = 1;
+      } else {
+        for (uint32_t c = 0; c < n; c++)
+          if (id[c] == f) {
+            if (m > best[c]) best[c] = m, any = 1;
+            break;
+          }
+      }
     }
   } else {
     for (uint32_t i = S + A - 1u; i + 1u < sp->dry_n && i + 1u < L; i++) {
@@ -184,27 +188,33 @@ static void dry_apply(sampler *sp, float *v, uint32_t *id, uint32_t n) {
       while (m < DRY_MAX_MATCH && m <= i - S && sp->dry_h[i - m] == dry_tok(sp, L - 1 - m)) m++;
       if (m < A) continue;
       const uint32_t f = sp->dry_h[i + 1];
-      for (uint32_t c = 0; c < n; c++)
-        if (id[c] == f) {
-          if (m > best[c]) best[c] = m, any = 1;
-          break;
-        }
+      if (by_id) {
+        if (f < n && m > best[f]) best[f] = m, any = 1;
+      } else {
+        for (uint32_t c = 0; c < n; c++)
+          if (id[c] == f) {
+            if (m > best[c]) best[c] = m, any = 1;
+            break;
+          }
+      }
     }
   }
-  if (!any) return;
-  for (uint32_t c = 0; c < n; c++)
-    if (best[c]) {
-      const uint32_t e = best[c] - A < 40u ? best[c] - A : 40u;
-      v[c] -= sp->dry_mult * powf(sp->dry_base, (float)e);
-      sp->dry_hits++;
+  if (any)
+    for (uint32_t c = 0; c < n; c++)
+      if (best[c]) {
+        const uint32_t e = best[c] - A < 40u ? best[c] - A : 40u;
+        v[c] -= sp->dry_mult * powf(sp->dry_base, (float)e);
+        sp->dry_hits++;
+      }
+  if (!by_id)
+    for (uint32_t i = 1; i < n; i++) { /* insertion sort: n <= K */
+      const float x = v[i];
+      const uint32_t t = id[i];
+      uint32_t j = i;
+      while (j && (v[j - 1] < x || (v[j - 1] == x && id[j - 1] > t))) v[j] = v[j - 1], id[j] = id[j - 1], j--;
+      v[j] = x, id[j] = t;
     }
-  for (uint32_t i = 1; i < n; i++) { /* insertion sort: n <= K */
-    const float x = v[i];
-    const uint32_t t = id[i];
-    uint32_t j = i;
-    while (j && (v[j - 1] < x || (v[j - 1] == x && id[j - 1] > t))) v[j] = v[j - 1], id[j] = id[j - 1], j--;
-    v[j] = x, id[j] = t;
-  }
+  if (best != best_small) free(best);
 }
 
 /* Sample from n candidates (values v, ids id) in the order value
@@ -233,7 +243,7 @@ uint32_t sample_cands(sampler *sp, float *v, uint32_t *id, uint32_t n) {
     return 0;
   }
   n = vn;
-  if (sp->dry_mult > 0.0f && sp->dry_allowed && sp->dry_bits) dry_apply(sp, v, id, n);
+  if (sp->dry_mult > 0.0f && sp->dry_allowed && sp->dry_bits) dry_apply(sp, v, id, n, 0);
   if (sp->temp <= 0.0f) return id[0];
   const float mx = v[0];
   double z = 0;
@@ -273,9 +283,15 @@ uint32_t sample(sampler *sp, const float *lg, uint32_t V) {
   uint32_t n = 0;
   if (K == V && !(sp->top_p < 1.0f)) {
     if (!V) return 0;
+    const float *vals = lg;
+    if (sp->dry_mult > 0.0f && sp->dry_allowed && sp->dry_bits) {
+      for (uint32_t i = 0; i < V; i++) sp->pr[i] = lg[i], sp->idx[i] = i;
+      dry_apply(sp, sp->pr, sp->idx, V, 1);
+      vals = sp->pr;
+    }
     float mx = -INFINITY;
     for (uint32_t i = 0; i < V; i++)
-      if (isfinite(lg[i]) && lg[i] > mx) mx = lg[i];
+      if (isfinite(vals[i]) && vals[i] > mx) mx = vals[i];
     if (!isfinite(mx)) {
       static unsigned warn_s0;
       if (warn_s0 < 8u) {
@@ -287,7 +303,7 @@ uint32_t sample(sampler *sp, const float *lg, uint32_t V) {
     const float th = mx - 104.0f * sp->temp;
     double z = 0;
     for (uint32_t i = 0; i < V; i++) {
-      const float x = lg[i];
+      const float x = vals[i];
       float w = 0.0f;
       if (x >= th && isfinite(x)) {
         w = expf((x - mx) / sp->temp);
@@ -1425,9 +1441,10 @@ static void mtp_draft_tree(backend *b, const model *m, const graph *g, const sam
    *    Keeping ci[0] deterministic on the primary trunk prevents random draws from truncating the trunk, while
    *    spec_rej_step's without-replacement conditional verification preserves the exact target distribution and
    *    accepts any drafted child at a node with full sum_r p_target(child_r) probability. */
+  const float p0_min = m->had_bs > 0u ? 0.28f : (P >= 16384u ? 0.32f : 0.58f);
+  const uint32_t d_cap = (P >= 16384u || m->had_bs > 0u) ? 5u : 4u;
   uint32_t max_d = max_d_env > 0 ? (uint32_t)max_d_env
-                                 : (samp ? (P >= 16384u ? (ep0_arr[0] >= 0.32f ? D : (D > 5u ? 5u : D))
-                                                        : (ep0_arr[0] >= 0.58f ? D : (D > 4u ? 4u : D)))
+                                 : (samp ? (ep0_arr[0] >= p0_min ? D : (D > d_cap ? d_cap : D))
                                          : (D >= 5u ? D + 1u : D));
   if (max_d + 1u > mtp_cap) max_d = mtp_cap - 1u;
   const uint32_t lk_cap = (mp_q8 && (P >= 32768u || nl < 11u) && max_tn > 8u) ? 8u : max_tn;
@@ -1511,7 +1528,8 @@ static void mtp_draft_tree(backend *b, const model *m, const graph *g, const sam
       break;
     }
 
-    const int keep_trunk = (dep < D) ? (ep0 >= p_keep) : (ep0 >= p_keep && cp0 >= p_deep_eff);
+    const float cp_min = (m->had_bs > 0u && samp) ? (nt == 4u ? 0.28f : 0.20f) : 0.0f;
+    const int keep_trunk = (dep < D) ? (ep0 >= p_keep && cp0 >= cp_min) : (ep0 >= p_keep && cp0 >= p_deep_eff);
     if (!keep_trunk) {
       for (uint32_t r = 0u; r < 3u && r < cnt0 && nsib < 48u; r++) {
         const uint32_t rtok = qd_u0.n > 0u ? qd_u0.id[r] : ci[r];
@@ -1598,7 +1616,7 @@ static void mtp_draft_tree(backend *b, const model *m, const graph *g, const sam
       const uint32_t npg_nxt = (grp * (nt + 1u) + kv_pgrp - 1u) / kv_pgrp;
       float p_req = p_ch_eff;
       if (nt == 4u) {
-        const float g8 = samp ? 0.09f : p_t9;
+        const float g8 = samp ? (m->had_bs > 0u ? 0.16f : 0.09f) : p_t9;
         if (p_req < g8) p_req = g8;
       }
       if (nt == 8u || nt == 9u) {
@@ -1785,7 +1803,7 @@ static uint32_t spec_rej_step(sampler *sp, float *cv_row, uint32_t *ci_row, uint
     }
   }
   if (!m) return 0u;
-  if (sp->dry_mult > 0.0f && sp->dry_allowed && sp->dry_bits) dry_apply(sp, v_buf, id_buf, m);
+  if (sp->dry_mult > 0.0f && sp->dry_allowed && sp->dry_bits) dry_apply(sp, v_buf, id_buf, m, 0);
   if (sp->temp <= 0.0f) return id_buf[0];
 
   double pd[1024], z = 0.0;
@@ -5484,6 +5502,33 @@ static uint32_t dp_places(const gen_ctx *c, const gen_params *p, const uint32_t 
   return n;
 }
 
+static void rope_row(const model *m, const double *inv_f, uint32_t pos, float *rc, float *rs) {
+  const uint32_t h2 = m->n_rot / 2u;
+  for (uint32_t i = 0; i < h2; i++) {
+    const double th = (double)pos * inv_f[i];
+    rc[i] = (float)cos(th);
+    rs[i] = (float)sin(th);
+  }
+}
+
+/* Restore canonically computed RoPE rows. The CPU backend's table is also its only
+ * backing store, so copying g->rope_cos back onto itself cannot undo a custom image range. */
+static void rope_restore(backend *b, const model *m, uint32_t pos0, uint32_t n) {
+  const uint32_t h2 = m->n_rot / 2u, chunk = 1024u;
+  double *inv_f = malloc((size_t)h2 * sizeof(double));
+  float *cs = malloc((size_t)chunk * h2 * 4u), *sn = malloc((size_t)chunk * h2 * 4u);
+  if (!inv_f || !cs || !sn) ie_die("mrope: out of memory");
+  for (uint32_t i = 0; i < h2; i++) inv_f[i] = pow((double)m->rope_base, -2.0 * (double)i / (double)m->n_rot);
+  for (uint32_t off = 0; off < n;) {
+    const uint32_t nr = n - off < chunk ? n - off : chunk;
+    for (uint32_t r = 0; r < nr; r++)
+      rope_row(m, inv_f, pos0 + off + r, cs + (size_t)r * h2, sn + (size_t)r * h2);
+    b->set_rope(b, pos0 + off, nr, cs, sn);
+    off += nr;
+  }
+  free(inv_f), free(sn), free(cs);
+}
+
 static void gen_setup_mrope(gen_ctx *c, const gen_params *p, uint32_t n_prompt) {
   backend *b = c->b;
   const model *m = c->m;
@@ -5492,7 +5537,7 @@ static void gen_setup_mrope(gen_ctx *c, const gen_params *p, uint32_t n_prompt) 
   const uint32_t h2 = m->n_rot / 2u;
   if (!p->n_imgs) {
     if (c->rope_custom_n) {
-      b->set_rope(b, 0, c->rope_custom_n, g->rope_cos, g->rope_sin);
+      rope_restore(b, m, 0, c->rope_custom_n);
       c->rope_custom_n = 0;
     }
     return;
@@ -5527,18 +5572,15 @@ static void gen_setup_mrope(gen_ctx *c, const gen_params *p, uint32_t n_prompt) 
       }
       plog += im->ny > im->nx ? im->ny : im->nx;
     } else {
-      memcpy(cs + (size_t)kv * h2, g->rope_cos + (size_t)plog * h2, (size_t)h2 * 4u);
-      memcpy(sn + (size_t)kv * h2, g->rope_sin + (size_t)plog * h2, (size_t)h2 * 4u);
+      rope_row(m, inv_f, plog, cs + (size_t)kv * h2, sn + (size_t)kv * h2);
       kv++, plog++;
     }
   }
-  for (uint32_t kv = n_prompt; kv < n_rope; kv++, plog++) {
-    memcpy(cs + (size_t)kv * h2, g->rope_cos + (size_t)plog * h2, (size_t)h2 * 4u);
-    memcpy(sn + (size_t)kv * h2, g->rope_sin + (size_t)plog * h2, (size_t)h2 * 4u);
-  }
+  for (uint32_t kv = n_prompt; kv < n_rope; kv++, plog++)
+    rope_row(m, inv_f, plog, cs + (size_t)kv * h2, sn + (size_t)kv * h2);
   b->set_rope(b, 0, n_rope, cs, sn);
   if (c->rope_custom_n > n_rope)
-    b->set_rope(b, n_rope, c->rope_custom_n - n_rope, g->rope_cos + (size_t)n_rope * h2, g->rope_sin + (size_t)n_rope * h2);
+    rope_restore(b, m, n_rope, c->rope_custom_n - n_rope);
   c->rope_custom_n = n_rope;
   free(inv_f), free(sn), free(cs);
 }
@@ -5962,7 +6004,7 @@ void gen_run(gen_ctx *c, const uint32_t *prompt, uint32_t n_prompt, const gen_pa
       tok = next;
       commit_output_token(sp, tok);
       if (ov) ov[st->n_out] = tok;
-      if (p->emit(p->ctx, &tok, 1)) { st->n_out++; break; }
+      if (p->emit && p->emit(p->ctx, &tok, 1)) { st->n_out++; break; }
     }
   }
   st->gen_ms = now_ms() - t1;

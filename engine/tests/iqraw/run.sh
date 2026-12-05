@@ -3,6 +3,10 @@
 #
 #   sh tests/iqraw/run.sh [MODEL.gguf] [LLAMA.CPP dir]
 #
+# MODEL "-" slices nothing and runs only the Q2_0 checks on blocks the harness
+# makes itself (a model with Q2_0 tensors, e.g. Ternary Bonsai, also adds its
+# real Q2_0 blocks to the sliced checks).
+#
 # The oracle is ggml's ggml-quants.c, compiled on its own with contraction off
 # (so the float results do not depend on whether the target fuses a*b+c), and
 # linked against tests/iqraw/iqraw_test.c + src/common.c (the engine's exact
@@ -17,7 +21,12 @@ out=$here/build
 cc=${CC:-clang}
 
 mkdir -p "$out"
-${PYTHON:-python} "$here/slice_iqraw.py" --model "$model" --out "$out"
+slices=$out
+if [ "$model" = - ]; then
+  slices=-
+else
+  ${PYTHON:-python} "$here/slice_iqraw.py" --model "$model" --out "$out"
+fi
 
 "$cc" -std=c11 -O1 -ffp-contract=off -I"$llama/ggml/src" -I"$llama/ggml/include" \
       -c "$llama/ggml/src/ggml-quants.c" -o "$out/ggml-quants.o"
@@ -26,7 +35,7 @@ ${PYTHON:-python} "$here/slice_iqraw.py" --model "$model" --out "$out"
 "$cc" -std=c11 -O2 -c "$here/../../src/common.c" -o "$out/common.o"
 "$cc" -std=c11 -O2 -Wall -Wextra -ffp-contract=off \
       -o "$out/iqraw_test.exe" "$here/iqraw_test.c" "$out/ggml-quants.o" "$out/common.o" -lm
-"$out/iqraw_test.exe" "$out"
+"$out/iqraw_test.exe" "$slices"
 
 # the amdgcn build of the .inc on its own (the ticket's command, on a TU that
 # defines IE_RQP/IE_RQF/IE_RQU as address space 1 pointers): no error, and the

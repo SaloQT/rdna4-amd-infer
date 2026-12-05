@@ -1,9 +1,11 @@
 #!/bin/sh
 # build-win.sh -- build amd-infer on Windows with no ROCm installed.
 #
-#   sh build-win.sh          all: build/ie-run.exe, build/ie-serve.exe and the five gfx1201 code
-#                            objects (ie_kernels, ie_mk, ie_mk_mtp,
-#                            ie_mk_flint, ie_mk_flintl) + the objdump check
+#   sh build-win.sh          all: build/ie-run.exe, build/ie-serve.exe, build/ie-lab.exe and the
+#                            twelve gfx1201 code objects (ie_kernels, ie_kernels_q8, ie_kernels_q4,
+#                            ie_saluki_kernels, ie_inkling_kernels, ie_vision_kernels, ie_mk,
+#                            ie_mk_mtp, ie_mk_flint, ie_mk_flintl, ie_mk_inkling,
+#                            ie_mk_inkling_ver) + the objdump check
 #   sh build-win.sh test     all, then the CPU-only half of `make test`
 #                            (tiny GGUFs, CPU backend vs numpy reference,
 #                            kernel_test, ext_test, vocab_shortlist_test, cache_check, laws_test)
@@ -14,8 +16,8 @@
 #   unable to create target: 'No available targets are compatible with
 #   triple "amdgcn-amd-amdhsa"'
 # and llvm-objdump of the same package cannot disassemble the result
-# ('cannot find target').  The ROCm wheel that setup.ps1 already installs
-# for the HIP runtime ships a full AMD LLVM (amdclang 24, AMDGPU + lld +
+# ('cannot find target').  The ROCm wheel in .rocm-venv, installed
+# for the HIP runtime, ships a full AMD LLVM (amdclang 24, AMDGPU + lld +
 # objdump): that is a user-space pip package, not a ROCm install, and
 # -nogpulib keeps it from looking for device bitcode.  Override LLVM_BIN to
 # use a system ROCm/LLVM instead.
@@ -196,7 +198,7 @@ echo "== kernel_test (CPU GEMV vs plain dot products, repack vs GGUF)"
 "$GCC" $HOST_CFLAGS -o "$B/kernel_test.exe" tests/kernel_test.c src/common.c src/gguf.c src/model.c src/cpu.c -lm
 "$(w "$ROOT/$B/kernel_test.exe")"
 
-echo "== ext_test (Q5_K, IQ4_XS: core/ie_ext.h)"
+echo "== ext_test (Q5_K, IQ4_XS: core/ie_ext.h; Q2_0 raw blocks)"
 "$GCC" $HOST_CFLAGS -o "$B/ext_test.exe" tests/ext_test.c src/common.c src/gguf.c src/model.c src/cpu.c -lm
 "$(w "$ROOT/$B/ext_test.exe")"
 

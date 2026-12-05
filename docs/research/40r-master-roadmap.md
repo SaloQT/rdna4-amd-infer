@@ -2,7 +2,7 @@
 
 **Target:** AMD Radeon RX 9070 XT (`gfx1201`, RDNA4, `wave32`, 64 CUs, 640 GB/s, 16 GiB VRAM, Windows WDDM/PAL) running `amd-infer` (`ref/tr8-team-merge`).  
 **Baseline (`R00`, measured #191):** Phase 7 defaults (`IE_INKLING_KERNEL_MASK=0x67dfc0369c3ffff`, `DCACHE_VERSION=3`): `T=1` `109.19 tok/s` (`9.158 ms/tok` wall, GPU `7.14 ms`, `2.005 ms` WDDM retirement gap, `1,574` launches/step), DSpark `5x0.6` 4K `172.50 tok/s` (prefill `4,644.2 tok/s`, TTFT `882.0 ms`), 16K `138.60 tok/s` (prefill `4,368.0 tok/s`, TTFT `3,750.9 ms`), live `ie-serve` sampled `146.67 tok/s`, `sampling 0.399 ms/step` (`topk_prefetch` 100%-miss `200058 != 201024`!), `multi_req_hit_ttft 2,113.0 ms`, warm `.iec` TTFT `220.0 ms` (`disk 171.0 ms`).  
-**Research Backing:** `research/inkling2/40r-research-bank.md` (Waves 1–4), `research/inkling2/40r-research-wave5-8.md` (Waves 5–8), and `research/inkling2/r00-phase7-trace.md` (live trace #191).
+**Research Backing:** `40r-research-bank.md` (Waves 1–4), `40r-research-wave5-8.md` (Waves 5–8), and `r00-phase7-trace.md` (live trace #191), all in this folder.
 
 ---
 
@@ -39,7 +39,7 @@ const int bit_on = (bi < 64u)  ? (((ink_mask  >> bi)         & 1ULL) != 0ULL)
 
 ## 2. Harness Flag Legend & Parity Rules
 
-- **Harness Modes (`bench/inkling2_40r_harness.py`):**
+- **Harness Modes (`scripts/inkling2_40r_harness.py`):**
   - `core`: `t1_233`, `ds5_233`, `ds5_4k`, `long_16k` (~48s trace-off wall clock + exact SHA parity against R00).
   - `+cache`: add `--with-cache` (4K disk-cache cold restart TTFT, `.iec` size, exact SHA).
   - `+serve`: add `--with-serve` (live `ie-serve` sampled chat `temp=1.0`, `sampling_ms_step`, 3-req side-request prefix retention TTFT).

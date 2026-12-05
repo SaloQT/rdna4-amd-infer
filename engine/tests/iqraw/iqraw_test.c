@@ -11,9 +11,19 @@
  *      block, xq, nb = 16, qb) equals the reference
  *        sum over the 8 sub-blocks of sum_j w[32s+j] * q8[256qb+32s+j] * da[8qb+s]
  *      computed in double, for every block, at qb = 0 and qb = 1.
+ *  (q) Q2_0 (GGUF type 42, engine tag IE_RQ_Q2_0 = 31, four 18-byte ggml
+ *      blocks per 256 weights) on blocks made here, so no model is needed:
+ *      random code bytes (all four codes, code 3 included) with random f16
+ *      scales, plus blocks from ggml's quantize_row_q2_0_ref. ie_rq_dequant
+ *      and ie_rq_dequant_row are bit-identical to dequantize_row_q2_0;
+ *      ie_rq_dot and ggml's ggml_vec_dot_q2_0_q8_0 (the generic C path,
+ *      transcribed below) both match the double reference within 1e-6 of
+ *      the summed term magnitudes; the per-sub-block ie_rq_dot_row summed in
+ *      ascending order is bit-identical to ie_rq_dot. A sliced Q2_0 tensor
+ *      from a real GGUF (manifest type 31) also goes through (a) and (b).
  *
  * Usage: iqraw_test <slice-dir>   (the dir holding iqraw_<type>.bin and
- *          iqraw_manifest.txt; default ".")
+ *          iqraw_manifest.txt; default "."; "-" runs only (q))
  */
 #include <stdbool.h>
 #include <math.h>
@@ -40,6 +50,9 @@ void dequantize_row_iq3_xxs(const void *, float *, int64_t);
 void dequantize_row_iq1_s(const void *, float *, int64_t);
 void dequantize_row_iq1_m(const void *, float *, int64_t);
 void dequantize_row_iq3_s(const void *, float *, int64_t);
+/* Q2_0 works on ggml blocks of 64: 256 floats are four blocks (72 bytes) */
+void dequantize_row_q2_0(const void *, float *, int64_t);
+void quantize_row_q2_0_ref(const float *, void *, int64_t);
 
 /* The four ggml symbols ggml-quants.c leaves undefined: only its quantizers
  * (and ggml_validate_row_data) call them, which this harness never runs. */
@@ -76,6 +89,7 @@ static const qinfo QT[] = {
     {IE_RQ_IQ2_XS, "IQ2_XS", 74u, dequantize_row_iq2_xs}, {IE_RQ_IQ2_S, "IQ2_S", 82u, dequantize_row_iq2_s},
     {IE_RQ_IQ3_XXS, "IQ3_XXS", 98u, dequantize_row_iq3_xxs}, {IE_RQ_IQ1_S, "IQ1_S", 50u, dequantize_row_iq1_s},
     {IE_RQ_IQ1_M, "IQ1_M", 56u, dequantize_row_iq1_m}, {IE_RQ_IQ3_S, "IQ3_S", 110u, dequantize_row_iq3_s},
+    {IE_RQ_Q2_0, "Q2_0", 72u, dequantize_row_q2_0},
 };
 #define NQT (sizeof(QT) / sizeof(QT[0]))
 #define MAXB 16u   /* blocks read per type (the slicer writes 8) */
@@ -130,15 +144,144 @@ static void fill_q8(uint32_t round, int8_t *qv, float *da, uint32_t *as) {
   }
 }
 
+/* ggml_vec_dot_q2_0_q8_0_generic (ggml/src/ggml-cpu/quants.c) over the four
+ * ggml blocks of one 256-weight Q2_0 block p, against the Q8_0 blocks
+ * 8 qb .. 8 qb + 7 of the activations: the same float operations in the same
+ * order. ggml-cpu cannot be linked on its own (it needs the rest of the CPU
+ * backend), so its generic C path is transcribed here. The Q8_0 block scales
+ * are the da values, which fill_q8 makes exact in f16. */
+static float ggml_q2_0_dot(const uint8_t *p, const int8_t *qv, const float *da, uint32_t qb) {
+  float sumf = 0.0f;
+  for (uint32_t i = 0; i < 4u; i++) {
+    const uint8_t *x = p + 18u * i;
+    const float d0 = ie_rq_h2f((ie_rq_u32)x[0] | ((ie_rq_u32)x[1] << 8u));
+    float sumi = 0.0f;
+    for (uint32_t k = 0; k < 2u; k++) {
+      const uint32_t yb = 8u * qb + 2u * i + k;
+      const float d1 = da[yb];
+      const int8_t *qy = qv + 32u * yb;
+      const uint8_t *qs = x + 2u + 8u * k;
+      int sumi_block = 0;
+      for (int b = 0; b < 8; ++b) {
+        const uint8_t byte = qs[b];
+        sumi_block += ((int)((byte >> 0) & 3) - 1) * qy[b * 4 + 0];
+        sumi_block += ((int)((byte >> 2) & 3) - 1) * qy[b * 4 + 1];
+        sumi_block += ((int)((byte >> 4) & 3) - 1) * qy[b * 4 + 2];
+        sumi_block += ((int)((byte >> 6) & 3) - 1) * qy[b * 4 + 3];
+      }
+      sumi += d1 * sumi_block;
+    }
+    sumf += d0 * sumi;
+  }
+  return sumf;
+}
+
+#define Q2N 12u /* Q2_0 blocks of 256 weights made by (q): 10 from random bytes, 2 from quantize_row_q2_0_ref */
+
+/* (q): returns the number of failed checks. */
+static int q2_0_check(uint8_t *xq) {
+  int8_t *qv = (int8_t *)xq;
+  float *da = (float *)(xq + 32u * NB);
+  uint32_t *as = (uint32_t *)(xq + 36u * NB);
+  static uint8_t q2[Q2N * 72u];
+  int bad = 0;
+
+  /* random code bytes give all four codes; the scales are positive normal
+   * f16 values 2^-6 .. 2 (a file stores d = max |w| >= 0; with a negative d
+   * code 1 would make ggml's -0.0 against a +0.0 of an equivalent formula) */
+  rng = 0x2545f491u;
+  for (uint32_t k = 0; k < Q2N - 2u; k++)
+    for (uint32_t i = 0; i < 4u; i++) {
+      uint8_t *blk = q2 + 72u * k + 18u * i;
+      const uint32_t h = ((9u + rnd() % 7u) << 10u) | (rnd() & 0x3ffu);
+      blk[0] = (uint8_t)h, blk[1] = (uint8_t)(h >> 8u);
+      for (uint32_t j = 0; j < 16u; j++) blk[2u + j] = (uint8_t)rnd();
+    }
+  /* ggml's own quantizer on random floats (codes 0..2 only: |w| <= d) */
+  for (uint32_t k = Q2N - 2u; k < Q2N; k++) {
+    float x[256];
+    for (uint32_t j = 0; j < 256u; j++)
+      x[j] = ((float)(rnd() & 0xffffu) / 32768.0f - 1.0f) * (k == Q2N - 1u ? 0.03f : 1.5f);
+    quantize_row_q2_0_ref(x, q2 + 72u * k, 256);
+  }
+  uint32_t code3 = 0;
+  for (uint32_t k = 0; k < Q2N * 4u; k++)
+    for (uint32_t j = 0; j < 64u; j++) code3 += ((q2[18u * k + 2u + j / 4u] >> (2u * (j % 4u))) & 3u) == 3u;
+  if (ie_rq_bs(IE_RQ_Q2_0) != 72u) {
+    printf("   Q2_0: ie_rq_bs %u, expected 72   <-- FAIL\n", ie_rq_bs(IE_RQ_Q2_0));
+    return 1;
+  }
+  if (code3 == 0u) {
+    printf("   Q2_0: no weight with code 3 in the test blocks   <-- FAIL\n");
+    bad++;
+  }
+
+  /* dequantization: each 256-weight block, then the whole row */
+  uint32_t deq_ok = 0;
+  for (uint32_t k = 0; k < Q2N; k++) {
+    float ref[256], got[256];
+    dequantize_row_q2_0(q2 + 72u * k, ref, 256);
+    ie_rq_dequant(IE_RQ_Q2_0, q2 + 72u * k, got);
+    uint32_t i = 0;
+    while (i < 256u && same_bits(ref[i], got[i])) i++;
+    if (i == 256u) deq_ok++;
+    else
+      printf("   Q2_0 block %u: first mismatch at %u: ggml %.9g (0x%08x) / ie %.9g (0x%08x)\n", k, i, ref[i], fbits(ref[i]),
+             got[i], fbits(got[i]));
+  }
+  static float rref[Q2N * 256u], rgot[Q2N * 256u];
+  dequantize_row_q2_0(q2, rref, (int64_t)Q2N * 256);
+  ie_rq_dequant_row(IE_RQ_Q2_0, q2, Q2N * 256u, rgot);
+  const int row_ok = memcmp(rref, rgot, sizeof rref) == 0;
+  if (deq_ok != Q2N || !row_ok) bad++;
+  printf("   Q2_0     72 B  blocks=%2u  bit-identical=%2u  row-of-%u=%s  weights with code 3: %u%s\n", Q2N, deq_ok, Q2N,
+         row_ok ? "same" : "DIFF", code3, deq_ok == Q2N && row_ok ? "" : "   <-- FAIL");
+
+  /* the dot product at qb = 0 and 1 (nb = 16), NROUND activation sets */
+  uint32_t n = 0, ie_ok = 0, gg_ok = 0, row_same = 0;
+  double ie_max = 0.0, gg_max = 0.0;
+  for (uint32_t round = 0; round < NROUND; round++) {
+    fill_q8(round, qv, da, as);
+    for (uint32_t k = 0; k < Q2N; k++) {
+      const uint32_t qb = k & 1u;
+      const uint8_t *p = q2 + 72u * k;
+      float w[256];
+      dequantize_row_q2_0(p, w, 256);
+      double ref = 0.0, absref = 0.0;
+      for (uint32_t i = 0; i < 256u; i++) {
+        const double term = (double)w[i] * (double)qv[256u * qb + i] * (double)da[8u * qb + i / 32u];
+        ref += term;
+        absref += fabs(term);
+      }
+      const float got = ie_rq_dot(IE_RQ_Q2_0, p, xq, NB, qb);
+      const float gg = ggml_q2_0_dot(p, qv, da, qb);
+      /* the row form: sub-block b = 8 qb + s of the row that holds p at qb */
+      const uint8_t *row = p - 72u * qb;
+      float rs = 0.0f;
+      for (uint32_t s = 0; s < 8u; s++) rs += ie_rq_dot_row(IE_RQ_Q2_0, row, xq, NB, 8u * qb + s);
+      const double tol = 1e-6 * absref, ie_err = fabs((double)got - ref), gg_err = fabs((double)gg - ref);
+      n++;
+      if (ie_err <= tol) ie_ok++;
+      else printf("   Q2_0 block %u qb %u round %u: ie_rq_dot %.9g ref %.9g err %.3g (sum|terms| %.3g)\n", k, qb, round, got, ref,
+                  ie_err, absref);
+      if (gg_err <= tol) gg_ok++;
+      else printf("   Q2_0 block %u qb %u round %u: ggml dot %.9g ref %.9g err %.3g (sum|terms| %.3g)\n", k, qb, round, gg, ref,
+                  gg_err, absref);
+      if (same_bits(rs, got)) row_same++;
+      else printf("   Q2_0 block %u qb %u round %u: ie_rq_dot_row sum %.9g != ie_rq_dot %.9g\n", k, qb, round, rs, got);
+      const double ie_rel = absref > 0.0 ? ie_err / absref : ie_err, gg_rel = absref > 0.0 ? gg_err / absref : gg_err;
+      if (ie_rel > ie_max) ie_max = ie_rel;
+      if (gg_rel > gg_max) gg_max = gg_rel;
+    }
+  }
+  if (ie_ok != n || gg_ok != n || row_same != n) bad++;
+  printf("   Q2_0     dots=%2u  ie_rq_dot ok=%2u (max err/sum|terms| %.3g)  ggml dot ok=%2u (%.3g)  dot_row sum = dot: %2u%s\n", n,
+         ie_ok, ie_max, gg_ok, gg_max, row_same, ie_ok == n && gg_ok == n && row_same == n ? "" : "   <-- FAIL");
+  return bad;
+}
+
 int main(int argc, char **argv) {
   const char *dir = argc > 1 ? argv[1] : ".";
-  char mpath[1024];
-  snprintf(mpath, sizeof mpath, "%s/iqraw_manifest.txt", dir);
-  FILE *mf = fopen(mpath, "rb");
-  if (!mf) {
-    fprintf(stderr, "iqraw_test: cannot open %s (run slice_iqraw.py first)\n", mpath);
-    return 2;
-  }
 
   /* the Q8 activation buffer of one row: int8 at xq[0, 32 nb), the per-32
    * scales at 32 nb, the per-32 int8 sums at 36 nb (src/common.h q8_bytes) */
@@ -146,6 +289,21 @@ int main(int argc, char **argv) {
   int8_t *qv = (int8_t *)xq;
   float *da = (float *)(xq + 32u * NB);
   uint32_t *as = (uint32_t *)(xq + 36u * NB);
+
+  printf("== (q) Q2_0 (tag %u) vs ggml dequantize_row_q2_0 / ggml_vec_dot_q2_0_q8_0, blocks made here\n", IE_RQ_Q2_0);
+  const int q2bad = q2_0_check(xq);
+  if (strcmp(dir, "-") == 0) {
+    printf("%s\n", q2bad ? "RESULT: FAIL" : "RESULT: PASS");
+    return q2bad ? 1 : 0;
+  }
+
+  char mpath[1024];
+  snprintf(mpath, sizeof mpath, "%s/iqraw_manifest.txt", dir);
+  FILE *mf = fopen(mpath, "rb");
+  if (!mf) {
+    fprintf(stderr, "iqraw_test: cannot open %s (run slice_iqraw.py first)\n", mpath);
+    return 2;
+  }
   for (uint32_t round = 0; round < NROUND; round++) fill_q8(round, qv, da, as);   /* the last round stays for the report */
 
   static uint8_t blkbuf[MAXB * 128]; /* the sliced blocks, back to back */
@@ -293,7 +451,7 @@ int main(int argc, char **argv) {
          n_b_blocks, n_b_ulp, n_b_blocks);
   if (n_a_row_ok != n_a_row) bad = 1;
   if (n_b_ok + n_b_cancel != n_b_blocks) bad = 1;
-  const int fail = bad != 0 || n_a_ok != n_a_blocks;
+  const int fail = bad != 0 || n_a_ok != n_a_blocks || q2bad != 0;
   printf("%s\n", fail ? "RESULT: FAIL" : "RESULT: PASS");
   return fail ? 1 : 0;
 }

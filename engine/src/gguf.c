@@ -102,26 +102,31 @@ static void rd_value(rd *r, uint32_t t, gguf_kv *kv, int depth) {
   }
 }
 
+static uint64_t ggml_nb_mul(uint64_t n, uint64_t b) {
+  return n > UINT64_MAX / b ? UINT64_MAX : n * b;
+}
+
 uint64_t ggml_nbytes(uint32_t type, uint64_t n) {
   switch (type) {
-    case GGML_F32: return n * 4;
-    case GGML_F16: return n * 2;
-    case GGML_BF16: return n * 2;
-    case GGML_Q4_0: return n % 32 ? 0 : n / 32 * 18;
-    case GGML_Q8_0: return n % 32 ? 0 : n / 32 * 34;
-    case GGML_Q4_K: return n % 256 ? 0 : n / 256 * 144;
-    case GGML_Q5_K: return n % 256 ? 0 : n / 256 * 176;
-    case GGML_Q6_K: return n % 256 ? 0 : n / 256 * 210;
-    case GGML_IQ4_NL: return n % 32 ? 0 : n / 32 * 18;
-    case GGML_IQ3_S: return n % 256 ? 0 : n / 256 * 110;
-    case GGML_IQ4_XS: return n % 256 ? 0 : n / 256 * 136;
-    case GGML_Q2_K: return n % 256 ? 0 : n / 256 * 84;
-    case GGML_IQ2_XXS: return n % 256 ? 0 : n / 256 * 66;
-    case GGML_IQ2_XS: return n % 256 ? 0 : n / 256 * 74;
-    case GGML_IQ3_XXS: return n % 256 ? 0 : n / 256 * 98;
-    case GGML_IQ1_S: return n % 256 ? 0 : n / 256 * 50;
-    case GGML_IQ2_S: return n % 256 ? 0 : n / 256 * 82;
-    case GGML_IQ1_M: return n % 256 ? 0 : n / 256 * 56;
+    case GGML_F32: return ggml_nb_mul(n, 4);
+    case GGML_F16: return ggml_nb_mul(n, 2);
+    case GGML_BF16: return ggml_nb_mul(n, 2);
+    case GGML_Q4_0: return n % 32 ? 0 : ggml_nb_mul(n / 32, 18);
+    case GGML_Q8_0: return n % 32 ? 0 : ggml_nb_mul(n / 32, 34);
+    case GGML_Q4_K: return n % 256 ? 0 : ggml_nb_mul(n / 256, 144);
+    case GGML_Q5_K: return n % 256 ? 0 : ggml_nb_mul(n / 256, 176);
+    case GGML_Q6_K: return n % 256 ? 0 : ggml_nb_mul(n / 256, 210);
+    case GGML_IQ4_NL: return n % 32 ? 0 : ggml_nb_mul(n / 32, 18);
+    case GGML_IQ3_S: return n % 256 ? 0 : ggml_nb_mul(n / 256, 110);
+    case GGML_IQ4_XS: return n % 256 ? 0 : ggml_nb_mul(n / 256, 136);
+    case GGML_Q2_K: return n % 256 ? 0 : ggml_nb_mul(n / 256, 84);
+    case GGML_IQ2_XXS: return n % 256 ? 0 : ggml_nb_mul(n / 256, 66);
+    case GGML_IQ2_XS: return n % 256 ? 0 : ggml_nb_mul(n / 256, 74);
+    case GGML_IQ3_XXS: return n % 256 ? 0 : ggml_nb_mul(n / 256, 98);
+    case GGML_IQ1_S: return n % 256 ? 0 : ggml_nb_mul(n / 256, 50);
+    case GGML_IQ2_S: return n % 256 ? 0 : ggml_nb_mul(n / 256, 82);
+    case GGML_IQ1_M: return n % 256 ? 0 : ggml_nb_mul(n / 256, 56);
+    case GGML_Q2_0: return n % 64 ? 0 : ggml_nb_mul(n / 64, 18);
     default: return 0;
   }
 }
@@ -146,6 +151,7 @@ const char *ggml_type_name(uint32_t type) {
     case GGML_IQ1_S: return "IQ1_S";
     case GGML_IQ2_S: return "IQ2_S";
     case GGML_IQ1_M: return "IQ1_M";
+    case GGML_Q2_0: return "Q2_0";
     default: return "?";
   }
 }
