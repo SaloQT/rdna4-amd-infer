@@ -120,15 +120,20 @@ static int reasoning_exhausted(const sampler *sp) {
   return sp->reasoning_end_plus_one && !sp->reasoning_left;
 }
 
-static void commit_output_token(sampler *sp, uint32_t token) {
+void ie_commit_output_token(sampler *sp, uint32_t token) {
   if (sp->reasoning_end_plus_one) {
     if (token == sp->reasoning_end_plus_one - 1u) {
-      sp->reasoning_limited = !sp->reasoning_left;
-      if (sp->reasoning_next_plus_one) { /* Inkling: <|end_message|> then <|content_text|> */
+      const int forced = !sp->reasoning_left; /* the budget forced this end token */
+      sp->reasoning_limited = forced;
+      if (forced && sp->reasoning_next_plus_one) { /* Inkling: force <|content_text|> next */
         sp->reasoning_end_plus_one = sp->reasoning_next_plus_one;
         sp->reasoning_next_plus_one = 0;
       } else {
+        /* The model ended thinking by itself: disarm. Otherwise the counter
+         * keeps running through a tool call or the answer and injects the
+         * content token there when it reaches zero. */
         sp->reasoning_end_plus_one = 0;
+        sp->reasoning_next_plus_one = 0;
       }
     } else if (sp->reasoning_left) sp->reasoning_left--;
   }
@@ -2103,7 +2108,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
     else ds_tree_p2 = (ds_tree_env >= 3) ? 0.08f : 0.12f;
   }
   out[n++] = tP;
-  commit_output_token(sp, tP);
+  ie_commit_output_token(sp, tP);
   /* out[n_prompt .. sent) went to emit; a nonzero return ends the loop */
   uint32_t sent = first_already_emitted ? (n_prompt + 1u) : n_prompt;
   int ended = 0;
@@ -2548,7 +2553,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
             if (tpar[y] == cur) ctok[nc] = tk[y], cnode[nc] = y, nc++;
           tok = spec_rej_step(sp, sp->cv + (size_t)cur * KS, sp->ci + (size_t)cur * KS, KS, cands,
                               (!cands && lg) ? lg + (size_t)cur * lst : NULL, V, &qnode[cur], ctok, cnode, nc, &c);
-          commit_output_token(sp, tok);
+          ie_commit_output_token(sp, tok);
           int st = (stop && (int64_t)tok == eos) || (n + kk + 1u >= total);
           for (uint32_t s = 0; s < n_stops; s++) st |= stops[s] >= 0 && (int64_t)tok == stops[s];
           if (st) c = 0;
@@ -2558,7 +2563,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
             tok = cands ? sample_cands(sp, sp->cv + (size_t)cur * KS, sp->ci + (size_t)cur * KS, KS)
                         : sample(sp, lg + (size_t)cur * lst, V);
           }
-          commit_output_token(sp, tok);
+          ie_commit_output_token(sp, tok);
           int st = (stop && (int64_t)tok == eos) || (n + kk + 1u >= total);
           for (uint32_t s = 0; s < n_stops; s++) st |= stops[s] >= 0 && (int64_t)tok == stops[s];
           for (uint32_t y = cur + 1u; !st && y < tree_n; y++)
@@ -2614,7 +2619,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
           acc_c = (j < nd && a[j] == d[j + 1]) ? (j + 1u) : 0u;
         }
         const uint32_t tok = a[j];
-        commit_output_token(sp, tok);
+        ie_commit_output_token(sp, tok);
         int st = (stop && (int64_t)tok == eos) || (n + j + 1u >= total);
         for (uint32_t s = 0; s < n_stops; s++) st |= stops[s] >= 0 && (int64_t)tok == stops[s];
         if (st || j == nd || !acc_c) { k = j; break; }
@@ -5896,7 +5901,7 @@ void gen_run(gen_ctx *c, const uint32_t *prompt, uint32_t n_prompt, const gen_pa
     const int stop0 = dck.pending ? defer_ck_emit(&dck, &first, 1u)
                                   : (p->emit ? p->emit(p->ctx, &first, 1u) : 0);
     if (stop0 || p->max_new <= 1u) {
-      commit_output_token(sp, first);
+      ie_commit_output_token(sp, first);
       st->n_out = 1u;
       st->dry_hits = sp->dry_hits;
       st->reasoning_limited = sp->reasoning_limited;
@@ -5995,7 +6000,7 @@ void gen_run(gen_ctx *c, const uint32_t *prompt, uint32_t n_prompt, const gen_pa
   uint32_t tok = first, pos = n_prompt, *ov = cache_run ? malloc((size_t)p->max_new * 4) : NULL;
   if (ov) ov[0] = first;
   st->n_out = 1;
-  commit_output_token(sp, first);
+  ie_commit_output_token(sp, first);
   const int stop0 = p->emit ? p->emit(p->ctx, &tok, 1) : 0;
   if (dck.pending) {
     dck.pending = 0;
@@ -6016,7 +6021,7 @@ void gen_run(gen_ctx *c, const uint32_t *prompt, uint32_t n_prompt, const gen_pa
         }
       }
       tok = next;
-      commit_output_token(sp, tok);
+      ie_commit_output_token(sp, tok);
       if (ov) ov[st->n_out] = tok;
       if (p->emit && p->emit(p->ctx, &tok, 1)) { st->n_out++; break; }
     }

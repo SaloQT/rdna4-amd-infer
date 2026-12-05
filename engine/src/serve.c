@@ -200,12 +200,13 @@ static job *QH, *QT;
 static int QN, BUSY, IS_READY;
 static unsigned long NEXT_RID;
 
-/* IE_MAX_NEW: the hard cap on output tokens of one request (default 8192; 0
- * disables it). Without it a client that asks for the whole context can let a
- * looping model run for tens of thousands of tokens (seen: 37k). */
+/* IE_MAX_NEW=N: an opt-in hard cap on the output tokens of one request
+ * (default 0: off, so an explicit max_tokens from a client is not narrowed).
+ * Without it a client that asks for the whole context can let a looping model
+ * run for tens of thousands of tokens (seen: 37k); set it to bound that. */
 static uint32_t max_new_limit(void) {
   const char *e = getenv("IE_MAX_NEW");
-  if (!e || !*e) return 8192u;
+  if (!e || !*e) return 0u;
   const long v = atol(e);
   return v > 0 ? (uint32_t)v : 0u;
 }
@@ -1815,13 +1816,17 @@ static void handle_chat(int fd, const request *r) {
   }
   j->think = FLINT || MIMO || INKLING2 ? 0 : think, j->auto_think = FLINT || (MIMO && think); /* MiMo: the model opens <think> */
   if ((j->think || (INKLING2 && ink_think)) && THINK_END_ID >= 0) {
-    j->gp.reasoning_budget = O.reasoning_budget;
-    if (num_field(root, "reasoning_budget", &v) && v >= 0 && v <= O.ctx) j->gp.reasoning_budget = (uint32_t)v;
-    /* Inkling has no <think> block: THINK_END_ID is <|content_text|>, and a
-     * budget closes the reasoning by forcing that token (IE_INK_BUDGET). */
-    if (INKLING2 && !j->gp.reasoning_budget) {
-      const char *ib = getenv("IE_INK_BUDGET");
-      j->gp.reasoning_budget = (ib && *ib) ? (uint32_t)strtoul(ib, NULL, 10) : 8192u;
+    const int req_budget = num_field(root, "reasoning_budget", &v) && v >= 0 && v <= O.ctx;
+    if (req_budget) {
+      j->gp.reasoning_budget = (uint32_t)v; /* an explicit 0 means off, also for Inkling */
+    } else {
+      j->gp.reasoning_budget = O.reasoning_budget; /* --reasoning-budget, 0 = off */
+      /* Inkling has no <think> block: THINK_END_ID is <|content_text|>, and a
+       * budget closes the reasoning by forcing it. Opt-in: IE_INK_BUDGET. */
+      if (INKLING2 && !j->gp.reasoning_budget) {
+        const char *ib = getenv("IE_INK_BUDGET");
+        if (ib && *ib) j->gp.reasoning_budget = (uint32_t)strtoul(ib, NULL, 10);
+      }
     }
   }
   if (INKLING2) { /* the ids a reasoning budget forces at the end of the thinking block */
