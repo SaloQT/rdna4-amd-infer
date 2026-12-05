@@ -323,6 +323,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_Q4_SHEXP_DOWN, /* decode: fused shared-expert swiglu + wdown + gate (qwen4_shexp_fuse) */
        K_Q4_ROUTER_ROUTE, /* decode: fused router f32 GEMV + moe_route (qwen4_router_fuse) */
        K_GDN_WY_BF16, K_GDN_SEQ_BF16, /* gfx11: single-pass BF16 WMMA GDN WY + seq */
+       K_GEMM_F32_BF16, K_GEMM_F32_BF16P, /* gfx11: 256x32 BF16 / BF16-pair WMMA F32 GEMM */
        K_SALUKI_LORA_B, K_SALUKI_IQ2XXS_TR8, K_SALUKI_ATTN_LONG_MP, K_SALUKI_IQ1S_Q8_TR8, K_SALUKI_GDN1P,
        K_SALUKI_IQ2S_TR8, K_SALUKI_IQ1S_TR8, K_SALUKI_IQ1S_DOWN_TR8, K_SALUKI_LORA_B_T32, K_SALUKI_IQ2XXS_TR9,
        K_SALUKI_LORA_A_T4, K_SALUKI_LORA_A_T1, K_SALUKI_LORA_A_V4,
@@ -486,6 +487,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_q4_shexp_down",
                "ie_q4_router_route",
                "ie_gdn_wy_bf16", "ie_gdn_seq_bf16",
+               "ie_gemm_f32_bf16", "ie_gemm_f32_bf16p",
                "ie_saluki_lora_b", "ie_saluki_iq2xxs_tr8_r4", "ie_saluki_attn_long_mp", "ie_saluki_iq1s_q8_tr8", "ie_saluki_gdn1p",
                "ie_saluki_iq2s_tr8", "ie_saluki_iq1s_tr8", "ie_saluki_iq1s_down_tr8", "ie_saluki_lora_b_t32", "ie_saluki_iq2xxs_tr9",
                "ie_saluki_lora_a_t4", "ie_saluki_lora_a_t1", "ie_saluki_lora_a_v4",
@@ -3290,7 +3292,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_hadq = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
     }
-    if (i == K_ATTN_DEC_F16 || i == K_EMBED_Q8_T || i == K_GEXP_DNL_R4T || i == K_HC_UPMIX_T || i == K_HC_NORM_RN_T || i == K_HC_UPMIX_RN_T || i == K_PF_RUN || i == K_GEMM_Q8W64 || i == K_GEMM_X8_GUL || i == K_GEXP_VT || i == K_GEMV_Q8_XT8 || i == K_GEMV_Q8_XT16 || i == K_GDN_PREP_RING_S || i == K_ATTN_FA_FAST || i == K_GEMM_F32_T64 || i == K_GEMM_Q8W64_K4 || i == K_GEXP_GUL || i == K_GEXP_DNL || i == K_GDN1_T1 || i == K_GDN1_T1_V6_F16R || i == K_GDN1_T1_V6_F16R_T || i == K_HC_NORM_DOWN || i == K_HC_POST_X || i == K_Q4_SHEXP_DOWN || i == K_GDN_WY_BF16 || i == K_GDN_SEQ_BF16 || i == K_Q4_ROUTER_ROUTE) { /* optional: without them, one launch per token / the GEMM and mix apart */
+    if (i == K_ATTN_DEC_F16 || i == K_EMBED_Q8_T || i == K_GEXP_DNL_R4T || i == K_HC_UPMIX_T || i == K_HC_NORM_RN_T || i == K_HC_UPMIX_RN_T || i == K_PF_RUN || i == K_GEMM_Q8W64 || i == K_GEMM_X8_GUL || i == K_GEXP_VT || i == K_GEMV_Q8_XT8 || i == K_GEMV_Q8_XT16 || i == K_GDN_PREP_RING_S || i == K_ATTN_FA_FAST || i == K_GEMM_F32_T64 || i == K_GEMM_Q8W64_K4 || i == K_GEXP_GUL || i == K_GEXP_DNL || i == K_GDN1_T1 || i == K_GDN1_T1_V6_F16R || i == K_GDN1_T1_V6_F16R_T || i == K_HC_NORM_DOWN || i == K_HC_POST_X || i == K_Q4_SHEXP_DOWN || i == K_GDN_WY_BF16 || i == K_GDN_SEQ_BF16 || i == K_GEMM_F32_BF16 || i == K_GEMM_F32_BF16P || i == K_Q4_ROUTER_ROUTE) { /* optional: without them, one launch per token / the GEMM and mix apart */
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -6725,6 +6727,21 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
               u32 TT = T;
               void *sa[] = {&w0, &A, &B, &rows, &cols, &bias, &R, &xs, &ys, &rs, &TT};
               launch_t(b, K_INK_GEMM_F32_ROUTER_R2, (rows + 31u) / 32u, (T + 63u) / 64u, sa);
+            } else if ((b->k[K_GEMM_F32_BF16] || b->k[K_GEMM_F32_BF16P]) && !mk.rec && T >= 1024u && rows >= 64u &&
+                       cols >= 16u && (cols & 15u) == 0u && (xs & 15u) == 0u &&
+                       (((uintptr_t)w0) & 15u) == 0u && (((uintptr_t)A) & 15u) == 0u) {
+              static int f32_wmma = -1;
+              if (f32_wmma < 0) { const char *e = getenv("IE_F32_WMMA"); f32_wmma = (e && *e) ? atoi(e) : 1; }
+              u32 TT = T;
+              void *sa[] = {&w0, &A, &B, &rows, &cols, &bias, &R, &xs, &ys, &rs, &TT};
+              if (f32_wmma > 0) {
+                const int kw = (f32_wmma == 2 && b->k[K_GEMM_F32_BF16P]) ? K_GEMM_F32_BF16P : K_GEMM_F32_BF16;
+                launch_t(b, kw, (rows + 255u) / 256u, (T + 31u) / 32u, sa);
+              } else if (b->k[K_GEMM_F32_T64] && T >= 256u) {
+                launch_t(b, K_GEMM_F32_T64, (rows + 63u) / 64u, (T + 63u) / 64u, sa);
+              } else {
+                launch(b, K_GEMM_F32_S, ((rows + 8u * IE_GS_R - 1u) / (8u * IE_GS_R)) * ((T + 7u) / 8u), sa);
+              }
             } else if (b->k[K_GEMM_F32_T64] && !mk.rec && T >= 256u && rows >= 64u && (cols & 3u) == 0u &&
                        (xs & 15u) == 0u && (((uintptr_t)w0) & 15u) == 0u && (((uintptr_t)A) & 15u) == 0u) {
               static int f32_t64 = -1;

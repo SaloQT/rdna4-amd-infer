@@ -3036,6 +3036,224 @@ KERNEL ie_gemm_f32_t64(const G float *w, const G float *x, G float *y, u32 rows,
   }
 }
 
+
+#if defined(__GFX11__)
+/* BF16 WMMA F32 GEMM (rows=256 x toks=32 x K=16 per WG, gfx11 native WMMA).
+ * Exact 11-arg drop-in for ie_gemm_f32_t64 / ie_gemm_f32_s (xs, ys, rs in bytes). */
+typedef short gf_s16 __attribute__((ext_vector_type(16)));
+typedef float gf_f8 __attribute__((ext_vector_type(8)));
+typedef unsigned int gf_u2 __attribute__((ext_vector_type(2)));
+
+static inline __attribute__((always_inline)) u32 gf_rne_bf16_hi32(float x) {
+  const u32 u = __builtin_bit_cast(u32, x);
+  return (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+}
+
+static inline __attribute__((always_inline)) gf_u2 gf_f4_bf16(f32x4 x) {
+  const u32 h0 = gf_rne_bf16_hi32(x.x), h1 = gf_rne_bf16_hi32(x.y);
+  const u32 h2 = gf_rne_bf16_hi32(x.z), h3 = gf_rne_bf16_hi32(x.w);
+  return (gf_u2){(h0 >> 16) | h1, (h2 >> 16) | h3};
+}
+
+static inline __attribute__((always_inline)) void gf_split_f4(f32x4 x, gf_u2 *hi, gf_u2 *lo) {
+  const u32 h0 = gf_rne_bf16_hi32(x.x), h1 = gf_rne_bf16_hi32(x.y);
+  const u32 h2 = gf_rne_bf16_hi32(x.z), h3 = gf_rne_bf16_hi32(x.w);
+  const u32 l0 = gf_rne_bf16_hi32(x.x - __builtin_bit_cast(float, h0));
+  const u32 l1 = gf_rne_bf16_hi32(x.y - __builtin_bit_cast(float, h1));
+  const u32 l2 = gf_rne_bf16_hi32(x.z - __builtin_bit_cast(float, h2));
+  const u32 l3 = gf_rne_bf16_hi32(x.w - __builtin_bit_cast(float, h3));
+  *hi = (gf_u2){(h0 >> 16) | h1, (h2 >> 16) | h3};
+  *lo = (gf_u2){(l0 >> 16) | l1, (l2 >> 16) | l3};
+}
+
+static inline __attribute__((always_inline)) gf_f8 gf_wmma1(gf_s16 a, gf_s16 b, gf_f8 acc) {
+  acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
+  __asm__ volatile("" : "+v"(acc));
+  return acc;
+}
+
+static inline __attribute__((always_inline)) gf_f8 gf_wmma3(gf_s16 ah, gf_s16 al, gf_s16 bh, gf_s16 bl, gf_f8 acc) {
+  acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ah, bh, acc);
+  acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ah, bl, acc);
+  acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(al, bh, acc);
+  __asm__ volatile("" : "+v"(acc));
+  return acc;
+}
+
+/* 1-WMMA BF16 F32 GEMM: double-buffered 256x32x16 LDS = 27,648 B (2 WGs/CU). */
+static LDS __bf16 gf1_w[2][256u][24u] __attribute__((aligned(16)));
+static LDS __bf16 gf1_x[2][32u][24u] __attribute__((aligned(16)));
+
+KERNEL ie_gemm_f32_bf16(const G float *w, const G float *x, G float *y, u32 rows, u32 cols, const G float *bias,
+                        const G float *res, u32 xs, u32 ys, u32 rs, u32 T) {
+  const u32 r0 = wgid() * 256u, t0 = tokid() * 32u;
+  if (r0 >= rows || t0 >= T) return;
+  const u32 t = tid(), wv = t >> 5, l = lane(), h = l >> 4, c = l & 15u;
+  const u32 lr = t >> 2, lc = (t & 3u) << 2;
+
+  const G float *wrow[4];
+#pragma unroll
+  for (u32 p = 0u; p < 4u; p++) {
+    const u32 gr = r0 + p * 64u + lr;
+    wrow[p] = w + (unsigned long)(gr < rows ? gr : rows - 1u) * cols;
+  }
+  const int x_active = lr < 32u;
+  const u32 gt = t0 + (x_active ? lr : 0u);
+  const G float *xrow = (const G float *)((const G u8 *)x + (unsigned long)(gt < T ? gt : T - 1u) * xs);
+
+  /* Stage k = 0..15 into buffer 0 */
+  {
+    f32x4 rw[4];
+#pragma unroll
+    for (u32 p = 0u; p < 4u; p++) rw[p] = *(const G f32x4 *)(wrow[p] + lc);
+    const f32x4 rx = x_active ? *(const G f32x4 *)(xrow + lc) : (f32x4)(0.0f);
+#pragma unroll
+    for (u32 p = 0u; p < 4u; p++) *(LDSP gf_u2 *)&gf1_w[0][p * 64u + lr][lc] = gf_f4_bf16(rw[p]);
+    if (x_active) *(LDSP gf_u2 *)&gf1_x[0][lr][lc] = gf_f4_bf16(rx);
+  }
+  lbarrier();
+
+  gf_f8 acc00 = (gf_f8)(0.0f), acc01 = (gf_f8)(0.0f), acc10 = (gf_f8)(0.0f), acc11 = (gf_f8)(0.0f);
+  u32 bf = 0u;
+  for (u32 c0 = 0u; c0 < cols; c0 += 16u) {
+    const int more = c0 + 16u < cols;
+    f32x4 rwn[4];
+    f32x4 rxn = (f32x4)(0.0f);
+    if (more) {
+      const u32 nc = c0 + 16u + lc;
+#pragma unroll
+      for (u32 p = 0u; p < 4u; p++) rwn[p] = *(const G f32x4 *)(wrow[p] + nc);
+      if (x_active) rxn = *(const G f32x4 *)(xrow + nc);
+    }
+
+    const gf_s16 a0 = *(const LDSP gf_s16 *)&gf1_x[bf][c][0];
+    const gf_s16 a1 = *(const LDSP gf_s16 *)&gf1_x[bf][16u + c][0];
+    const gf_s16 b0 = *(const LDSP gf_s16 *)&gf1_w[bf][32u * wv + c][0];
+    const gf_s16 b1 = *(const LDSP gf_s16 *)&gf1_w[bf][32u * wv + 16u + c][0];
+    acc00 = gf_wmma1(a0, b0, acc00);
+    acc01 = gf_wmma1(a0, b1, acc01);
+    acc10 = gf_wmma1(a1, b0, acc10);
+    acc11 = gf_wmma1(a1, b1, acc11);
+
+    if (more) {
+      const u32 nb = bf ^ 1u;
+#pragma unroll
+      for (u32 p = 0u; p < 4u; p++) *(LDSP gf_u2 *)&gf1_w[nb][p * 64u + lr][lc] = gf_f4_bf16(rwn[p]);
+      if (x_active) *(LDSP gf_u2 *)&gf1_x[nb][lr][lc] = gf_f4_bf16(rxn);
+    }
+    lbarrier();
+    bf ^= 1u;
+  }
+
+  const u32 n0 = r0 + 32u * wv + c, n1 = n0 + 16u;
+#pragma unroll
+  for (u32 v = 0u; v < 8u; v++) {
+    const u32 tk0 = t0 + 2u * v + h;
+    if (tk0 < T) {
+      G float *yp = (G float *)((G u8 *)y + (unsigned long)tk0 * ys);
+      const G float *rp = res ? (const G float *)((const G u8 *)res + (unsigned long)tk0 * rs) : 0;
+      if (n0 < rows) yp[n0] = epilogue(acc00[v], n0, bias, rp);
+      if (n1 < rows) yp[n1] = epilogue(acc01[v], n1, bias, rp);
+    }
+    const u32 tk1 = t0 + 16u + 2u * v + h;
+    if (tk1 < T) {
+      G float *yp = (G float *)((G u8 *)y + (unsigned long)tk1 * ys);
+      const G float *rp = res ? (const G float *)((const G u8 *)res + (unsigned long)tk1 * rs) : 0;
+      if (n0 < rows) yp[n0] = epilogue(acc10[v], n0, bias, rp);
+      if (n1 < rows) yp[n1] = epilogue(acc11[v], n1, bias, rp);
+    }
+  }
+}
+
+/* Lossless 3-WMMA BF16-pair F32 GEMM: single-buffered 256x32x16 hi+lo LDS = 27,648 B (2 WGs/CU). */
+static LDS __bf16 gf3_wh[256u][24u] __attribute__((aligned(16)));
+static LDS __bf16 gf3_wl[256u][24u] __attribute__((aligned(16)));
+static LDS __bf16 gf3_xh[32u][24u] __attribute__((aligned(16)));
+static LDS __bf16 gf3_xl[32u][24u] __attribute__((aligned(16)));
+
+KERNEL ie_gemm_f32_bf16p(const G float *w, const G float *x, G float *y, u32 rows, u32 cols, const G float *bias,
+                         const G float *res, u32 xs, u32 ys, u32 rs, u32 T) {
+  const u32 r0 = wgid() * 256u, t0 = tokid() * 32u;
+  if (r0 >= rows || t0 >= T) return;
+  const u32 t = tid(), wv = t >> 5, l = lane(), h = l >> 4, c = l & 15u;
+  const u32 lr = t >> 2, lc = (t & 3u) << 2;
+
+  const G float *wrow[4];
+#pragma unroll
+  for (u32 p = 0u; p < 4u; p++) {
+    const u32 gr = r0 + p * 64u + lr;
+    wrow[p] = w + (unsigned long)(gr < rows ? gr : rows - 1u) * cols;
+  }
+  const int x_active = lr < 32u;
+  const u32 gt = t0 + (x_active ? lr : 0u);
+  const G float *xrow = (const G float *)((const G u8 *)x + (unsigned long)(gt < T ? gt : T - 1u) * xs);
+
+  f32x4 rwc[4];
+#pragma unroll
+  for (u32 p = 0u; p < 4u; p++) rwc[p] = *(const G f32x4 *)(wrow[p] + lc);
+  f32x4 rxc = x_active ? *(const G f32x4 *)(xrow + lc) : (f32x4)(0.0f);
+
+  gf_f8 acc00 = (gf_f8)(0.0f), acc01 = (gf_f8)(0.0f), acc10 = (gf_f8)(0.0f), acc11 = (gf_f8)(0.0f);
+  for (u32 c0 = 0u; c0 < cols; c0 += 16u) {
+#pragma unroll
+    for (u32 p = 0u; p < 4u; p++) {
+      gf_u2 wh, wl;
+      gf_split_f4(rwc[p], &wh, &wl);
+      *(LDSP gf_u2 *)&gf3_wh[p * 64u + lr][lc] = wh;
+      *(LDSP gf_u2 *)&gf3_wl[p * 64u + lr][lc] = wl;
+    }
+    if (x_active) {
+      gf_u2 xh, xl;
+      gf_split_f4(rxc, &xh, &xl);
+      *(LDSP gf_u2 *)&gf3_xh[lr][lc] = xh;
+      *(LDSP gf_u2 *)&gf3_xl[lr][lc] = xl;
+    }
+    lbarrier();
+
+    const int more = c0 + 16u < cols;
+    if (more) {
+      const u32 nc = c0 + 16u + lc;
+#pragma unroll
+      for (u32 p = 0u; p < 4u; p++) rwc[p] = *(const G f32x4 *)(wrow[p] + nc);
+      if (x_active) rxc = *(const G f32x4 *)(xrow + nc);
+    }
+
+    const gf_s16 a0h = *(const LDSP gf_s16 *)&gf3_xh[c][0];
+    const gf_s16 a0l = *(const LDSP gf_s16 *)&gf3_xl[c][0];
+    const gf_s16 a1h = *(const LDSP gf_s16 *)&gf3_xh[16u + c][0];
+    const gf_s16 a1l = *(const LDSP gf_s16 *)&gf3_xl[16u + c][0];
+    const gf_s16 b0h = *(const LDSP gf_s16 *)&gf3_wh[32u * wv + c][0];
+    const gf_s16 b0l = *(const LDSP gf_s16 *)&gf3_wl[32u * wv + c][0];
+    const gf_s16 b1h = *(const LDSP gf_s16 *)&gf3_wh[32u * wv + 16u + c][0];
+    const gf_s16 b1l = *(const LDSP gf_s16 *)&gf3_wl[32u * wv + 16u + c][0];
+    acc00 = gf_wmma3(a0h, a0l, b0h, b0l, acc00);
+    acc01 = gf_wmma3(a0h, a0l, b1h, b1l, acc01);
+    acc10 = gf_wmma3(a1h, a1l, b0h, b0l, acc10);
+    acc11 = gf_wmma3(a1h, a1l, b1h, b1l, acc11);
+    lbarrier();
+  }
+
+  const u32 n0 = r0 + 32u * wv + c, n1 = n0 + 16u;
+#pragma unroll
+  for (u32 v = 0u; v < 8u; v++) {
+    const u32 tk0 = t0 + 2u * v + h;
+    if (tk0 < T) {
+      G float *yp = (G float *)((G u8 *)y + (unsigned long)tk0 * ys);
+      const G float *rp = res ? (const G float *)((const G u8 *)res + (unsigned long)tk0 * rs) : 0;
+      if (n0 < rows) yp[n0] = epilogue(acc00[v], n0, bias, rp);
+      if (n1 < rows) yp[n1] = epilogue(acc01[v], n1, bias, rp);
+    }
+    const u32 tk1 = t0 + 16u + 2u * v + h;
+    if (tk1 < T) {
+      G float *yp = (G float *)((G u8 *)y + (unsigned long)tk1 * ys);
+      const G float *rp = res ? (const G float *)((const G u8 *)res + (unsigned long)tk1 * rs) : 0;
+      if (n0 < rows) yp[n0] = epilogue(acc10[v], n0, bias, rp);
+      if (n1 < rows) yp[n1] = epilogue(acc11[v], n1, bias, rp);
+    }
+  }
+}
+#endif
+
 /* ---------------------------------------------------------- elementwise */
 
 KERNEL ie_bias(G float *a, const G float *w, u32 n) {
