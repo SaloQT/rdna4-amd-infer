@@ -297,6 +297,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_HADQ, /* OP_HADQ: the rotated Q8 input of Hadamard-folded weights */
        K_HC_INIT, K_GRMSNORM, K_HC_SILU, K_HC_MIX, K_HC_COMBINE, K_SHEXP_GATE, K_PLE_GATE, K_PLE_CONV,
        K_HC_NORM, K_HC_POST, /* Qwen4 HC blocks fused at decode (qwen4_hc_fuse) */
+       K_HC_NORM_T,          /* ie_hc_norm for prompt chunks */
        K_GEMV_Q8_X, /* one-token Q8 GEMV, grid-stride on few workgroups, for long rows (gemv_x_groups) */
        K_GEMM_X8, /* gfx11: MAT_Q8 prompt-chunk expert GEMM with native WMMA (kernels/ie_gemm_x8.inc) */
        K_GEMM_Q8W, /* gfx11: the same for one MAT_Q8 matrix, in place of ie_gemm_q8r */
@@ -453,7 +454,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_sconv_ring_store", "ie_rel_attn", "ie_rel_attn_pf", "ie_situ", "ie_logit_cap",
                "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
                "ie_hc_init", "ie_grmsnorm", "ie_hc_silu", "ie_hc_mix", "ie_hc_combine", "ie_shexp_gate", "ie_ple_gate", "ie_ple_conv",
-               "ie_hc_norm", "ie_hc_post",
+               "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t",
                "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w",
                "ie_saluki_lora_b", "ie_saluki_iq2xxs_tr8_r4", "ie_saluki_attn_long_mp", "ie_saluki_iq1s_q8_tr8", "ie_saluki_gdn1p",
                "ie_saluki_iq2s_tr8", "ie_saluki_iq1s_tr8", "ie_saluki_iq1s_down_tr8", "ie_saluki_lora_b_t32", "ie_saluki_iq2xxs_tr9",
@@ -3241,9 +3242,10 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_hadq = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
     }
-    if (i == K_HC_NORM || i == K_HC_POST) { /* optional: without them the HC ops launch apart */
+    if (i == K_HC_NORM || i == K_HC_POST || i == K_HC_NORM_T) { /* optional: without them the HC ops launch apart */
       const int ok = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
-      b->has_hc_fuse = i == K_HC_NORM ? ok : b->has_hc_fuse && ok;
+      if (!ok) b->k[i] = NULL;
+      if (i != K_HC_NORM_T) b->has_hc_fuse = i == K_HC_NORM ? ok : b->has_hc_fuse && ok;
       continue;
     }
     if (i == K_GEMV_Q8_X || i == K_GEMM_X8 || i == K_GEMM_Q8W) { /* optional: without them the Q8 GEMVs and GEMMs keep the older kernels */
@@ -11679,9 +11681,9 @@ static u32 bonsai_hadq_fuse(gpu_backend *b, uint32_t i, uint32_t i1, u32 T) {
   return 0u;
 }
 
-/* Qwen4 HC blocks at decode (T = 1, IE_HC_FUSE=0: off): OP_HC_COMBINE OP_GRMSNORM in one launch of ie_hc_norm,
- * OP_HC_SILU OP_GEMV_Q8 (w_up) OP_HC_MIX in one of ie_hc_post (bitwise the same results). Returns the ops done, 0
- * when the ops at i are not one of the two shapes. */
+/* Qwen4 HC blocks (IE_HC_FUSE=0: off): OP_HC_COMBINE OP_GRMSNORM in one launch of ie_hc_norm (ie_hc_norm_t for T
+ * tokens), and at decode OP_HC_SILU OP_GEMV_Q8 (w_up) OP_HC_MIX in one of ie_hc_post (bitwise the same results).
+ * Returns the ops done, 0 when the ops at i are not one of the two shapes. */
 static int hc_fuse_on(void) {
   static int on = -1;
   if (on < 0) on = !(getenv("IE_HC_FUSE") && getenv("IE_HC_FUSE")[0] == '0');
@@ -11698,7 +11700,7 @@ static int hc_disjoint(const graph *g, const int *in, int nin, const int *out, i
     }
   return 1;
 }
-static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1) {
+static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
   const graph *g = b->g;
   const op *o = &g->ops[i];
 #define HP(id, off_) ((id) >= 0 ? (void *)(b->arena + g->bufs[id].off + (off_)) : NULL)
@@ -11713,13 +11715,20 @@ static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1) {
     void *A = HP(o->a, 0), *C = HP(o->c, 0), *INJ = HP(o->gt, o->gtoff), *RN = HP(o->b, 0), *XN = HP(on->b, 0);
     void *XQ = HP(on->qo, 0), *NW = b->d[i + 1u].w0;
     float esc = o->escale, eps = b->m->eps;
-    void *args[] = {&A, &C, &INJ, &esc, &RN, &NW, &XN, &XQ, &eps};
     tr_span(g, i, 2u);
-    launch(b, K_HC_NORM, on->nh, args);
+    if (T > 1u) {
+      u32 as = g->bufs[o->a].stride, cs = g->bufs[o->c].stride, is = g->bufs[o->gt].stride, rs = g->bufs[o->b].stride;
+      u32 xs = g->bufs[on->b].stride, qs = g->bufs[on->qo].stride;
+      void *args[] = {&A, &C, &INJ, &esc, &RN, &NW, &XN, &XQ, &eps, &as, &cs, &is, &rs, &xs, &qs};
+      launch_t(b, K_HC_NORM_T, on->nh, T, args);
+    } else {
+      void *args[] = {&A, &C, &INJ, &esc, &RN, &NW, &XN, &XQ, &eps};
+      launch(b, K_HC_NORM, on->nh, args);
+    }
     return 2u;
   }
   if (o->kind == OP_HC_SILU) {
-    if (i + 3u > i1) return 0;
+    if (i + 3u > i1 || T > 1u) return 0;
     const op *og = &g->ops[i + 1u], *om = &g->ops[i + 2u];
     if (og->kind != OP_GEMV_Q8 || om->kind != OP_HC_MIX || o->qo < 0 || og->a != o->qo || om->c != og->b) return 0;
     const mat *w = og->w;
@@ -11862,10 +11871,10 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
         continue;
       }
     }
-    /* Qwen4 HC blocks at decode: combine + norm in one launch, silu + w_up + mix in another (qwen4_hc_fuse) */
-    if (b->m->arch == ARCH_QWEN4 && T == 1u && b->has_hc_fuse && hc_fuse_on() && !nobatch && !mk.rec && !gdump_on() &&
-        (k == OP_HC_COMBINE || k == OP_HC_SILU)) {
-      const u32 nf = qwen4_hc_fuse(b, i, i1);
+    /* Qwen4 HC blocks: combine + norm in one launch, at decode silu + w_up + mix in another (qwen4_hc_fuse) */
+    if (b->m->arch == ARCH_QWEN4 && (T == 1u ? b->has_hc_fuse : b->k[K_HC_NORM_T] && k == OP_HC_COMBINE) &&
+        hc_fuse_on() && !nobatch && !mk.rec && !gdump_on() && (k == OP_HC_COMBINE || k == OP_HC_SILU)) {
+      const u32 nf = qwen4_hc_fuse(b, i, i1, T);
       if (nf) {
         if (b->prof)
           for (u32 j = i; j < i + nf; j++)

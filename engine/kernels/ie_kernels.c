@@ -9234,8 +9234,9 @@ static inline void hc_quant_lds(float v, u32 b) {
  * with the arithmetic of the two kernels in the same order, so bitwise their results. */
 #define HC_NH 4u
 #define HC_N 2048u
-KERNEL ie_hc_norm(const G float *a, const G float *c, const G float *inj, float escale, G float *res_next,
-                  const G float *nw, G float *xn, G u8 *xq, float eps) {
+static inline __attribute__((always_inline)) void hc_norm_body(const G float *a, const G float *c, const G float *inj,
+                                                               float escale, G float *res_next, const G float *nw,
+                                                               G float *xn, G u8 *xq, float eps) {
   const u32 s = wgid(), t0 = tid(), wid = t0 >> 5, l = lane();
   const u32 kn = HC_N / NT, nbt = (HC_NH * HC_N) >> 5;
   const float ws = c ? 2.0f * sigmoidf(inj[s] * escale) : 0.0f;
@@ -9263,6 +9264,17 @@ KERNEL ie_hc_norm(const G float *a, const G float *c, const G float *inj, float 
     xn[j] = y;
     quant_wave(y, j >> 5, xq, nbt);
   }
+}
+KERNEL ie_hc_norm(const G float *a, const G float *c, const G float *inj, float escale, G float *res_next,
+                  const G float *nw, G float *xn, G u8 *xq, float eps) {
+  hc_norm_body(a, c, inj, escale, res_next, nw, xn, xq, eps);
+}
+/* ie_hc_norm for a prompt chunk: grid (HC_NH, T), token t = grid y, its rows as .. qs bytes apart (the strides of
+ * the batched ie_hc_combine and ie_grmsnorm, whose results these are bitwise) */
+KERNEL ie_hc_norm_t(const G float *a, const G float *c, const G float *inj, float escale, G float *res_next,
+                    const G float *nw, G float *xn, G u8 *xq, float eps, u32 as, u32 cs, u32 is, u32 rs, u32 xs, u32 qs) {
+  hc_norm_body(TOKC(a, as), c ? TOKC(c, cs) : c, TOKC(inj, is), escale, TOK(res_next, rs), nw, TOK(xn, xs), TOK(xq, qs),
+               eps);
 }
 
 /* Grid n / 32, block 256, T = 1; lo has 256 values (the w_up GEMV: nb = 8, one block per lane, 8 lanes per row) and
