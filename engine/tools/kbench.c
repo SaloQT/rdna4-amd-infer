@@ -1,7 +1,7 @@
 /* kbench.c -- replay one captured kernel launch (IE_KCAP, src/hip.c) from one or two code objects: check the outputs
  * and time the kernel alone, with the real arguments and the real input bytes of the engine run it came from.
  *   kbench CAPTURE REF.hsaco [CAND.hsaco] [-n LAUNCHES] [-r ROUNDS] [-k CAND_KERNEL_NAME] [--cold COPIES] [--tol R]
- *          [--force] [--grid X[,Y[,Z]]] (--grid: the candidate on its own grid, same block, LDS and arguments)
+ *          [--force] [--grid X[,Y[,Z]]] [--arg I=V]... (the candidate on its own grid; with V for scalar argument I)
  * 1. REF is launched once on the captured inputs and every allocation is hashed: "replay matches engine" says the
  *    replay reproduced the bytes the engine produced (it checks the capture, not the kernel). If it does not, kbench
  *    stops there with exit code 3. REF runs twice first: if the two runs differ (atomics deciding an order), the
@@ -145,10 +145,14 @@ static void restore(void) {
 }
 static hipFunction_t cand_fn;  /* --grid: the candidate's own grid (same block, LDS and arguments) */
 static unsigned cand_grid[3]; /* 0: the captured grid */
+/* --arg I=V: the candidate gets V for scalar argument I (its own copy of the argument slots) */
+static unsigned n_set, set_i[MAX_ARGS];
+static uint64_t set_v[MAX_ARGS], cvals[MAX_COPY][MAX_ARGS];
+static void *cslots[MAX_COPY][MAX_ARGS];
 static void launch(hipFunction_t fn, unsigned c) {
   const int own = fn == cand_fn && cand_grid[0];
   CK(H.ModuleLaunchKernel(fn, own ? cand_grid[0] : geo[0], own ? cand_grid[1] : geo[1], own ? cand_grid[2] : geo[2], geo[3],
-                          geo[4], geo[5], geo[6], NULL, slots[c], NULL));
+                          geo[4], geo[5], geo[6], NULL, fn == cand_fn && n_set ? cslots[c] : slots[c], NULL));
 }
 static hipFunction_t load_fn(const char *path, const char *name) {
   FILE *f = fopen(path, "rb");
@@ -293,7 +297,12 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[i], "-n") && i + 1 < argc) n = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--tol") && i + 1 < argc) tol = atof(argv[++i]);
     else if (!strcmp(argv[i], "--force")) force = 1;
-    else if (!strcmp(argv[i], "--grid") && i + 1 < argc) {
+    else if (!strcmp(argv[i], "--arg") && i + 1 < argc) {
+      unsigned ai;
+      unsigned long long av;
+      if (n_set == MAX_ARGS || sscanf(argv[++i], "%u=%llu", &ai, &av) != 2 || ai >= MAX_ARGS) die("--arg I=V");
+      set_i[n_set] = ai, set_v[n_set++] = av;
+    } else if (!strcmp(argv[i], "--grid") && i + 1 < argc) {
       cand_grid[1] = cand_grid[2] = 1;
       if (sscanf(argv[++i], "%u,%u,%u", &cand_grid[0], &cand_grid[1], &cand_grid[2]) < 1 || !cand_grid[0]) die("--grid X[,Y[,Z]]");
     }
@@ -307,7 +316,7 @@ int main(int argc, char **argv) {
   }
   if (!cap || !refp || n < 1 || n > 10000 || rounds < 1 || rounds > 100 || cold < 1 || cold > MAX_COPY) {
     fprintf(stderr, "usage: kbench CAPTURE REF.hsaco [CAND.hsaco] [-n 1..10000] [-r 1..100] [-k CAND_KERNEL] "
-                    "[--cold 1..%d] [--tol R] [--force] [--grid X[,Y[,Z]]]\n", MAX_COPY);
+                    "[--cold 1..%d] [--tol R] [--force] [--grid X[,Y[,Z]]] [--arg I=V]...\n", MAX_COPY);
     return 2;
   }
   ncopy = (unsigned)cold;
@@ -357,6 +366,11 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < nargs; i++) {
       vals[c][i] = areg[i] == ~0u ? aval[i] : (uint64_t)(uintptr_t)(dev[c][areg[i]] + aoff[i]);
       slots[c][i] = &vals[c][i];
+      cvals[c][i] = vals[c][i], cslots[c][i] = &cvals[c][i];
+    }
+    for (unsigned s = 0; s < n_set; s++) {
+      if (set_i[s] >= nargs || areg[set_i[s]] != ~0u) die("--arg: not a scalar argument");
+      cvals[c][set_i[s]] = set_v[s];
     }
   }
   printf("kernel %s: grid %u x %u x %u, block %u, LDS %u, %u arguments, %u allocations (%.1f MB", kname, geo[0],
