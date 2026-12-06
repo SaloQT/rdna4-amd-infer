@@ -821,7 +821,10 @@ int main(int argc, char **argv) {
           if (memcmp(h, khd, sizeof h)) ie_die("--suite kld: %s mismatch (prompt/vocab/ppl_first)", c_kld_base);
         }
         const double t0 = now_ms();
-        uint32_t first = prefill_at_vis(b, &gr, m.vocab, c_prompt, c_np, c_synth, c_chunk, c_draft > 0, &pa, &c_hrow, gimgs, n_imgs, m.dim);
+        const char *dfe_pf = getenv("IE_DFLASH");
+        const int dfm_pf = gr.df_feat >= 0 && !(dfe_pf && dfe_pf[0] == '0');
+        const int c_pf_mtp = (c_draft > 0) && (!dfm_pf || gen_dflash_auto(&m, &gr) || getenv("IE_TREE_DUMP") || getenv("IE_MTP_CAPTURE") || ie_mtp_cap_file);
+        uint32_t first = prefill_at_vis(b, &gr, m.vocab, c_prompt, c_np, c_synth, c_chunk, c_pf_mtp, &pa, &c_hrow, gimgs, n_imgs, m.dim);
         if (pa.ksave) fclose(pa.ksave);
         if (pa.kbase) {
           fclose(pa.kbase);
@@ -999,7 +1002,10 @@ int main(int argc, char **argv) {
       if (memcmp(h, khd, sizeof h)) ie_die("--kld: %s is of another prompt, vocab or --ppl-first", kld_base);
     }
     const double t0 = now_ms();
-    uint32_t first = prefill_at_vis(b, &gr, m.vocab, prompt, n_prompt, synth_pos, chunk, draft > 0, &pa, &hrow, gimgs, n_imgs, m.dim);
+    const char *dfe_pf = getenv("IE_DFLASH");
+    const int dfm_pf = gr.df_feat >= 0 && !(dfe_pf && dfe_pf[0] == '0');
+    const int pf_mtp = (draft > 0) && (!dfm_pf || gen_dflash_auto(&m, &gr) || getenv("IE_TREE_DUMP") || getenv("IE_MTP_CAPTURE") || ie_mtp_cap_file);
+    uint32_t first = prefill_at_vis(b, &gr, m.vocab, prompt, n_prompt, synth_pos, chunk, pf_mtp, &pa, &hrow, gimgs, n_imgs, m.dim);
     if (pa.ksave) fclose(pa.ksave);
     if (pa.kbase) {
       fclose(pa.kbase);

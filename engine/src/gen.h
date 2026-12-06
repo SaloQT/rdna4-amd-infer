@@ -93,6 +93,8 @@ uint32_t spec_verify_max(void);
 void spec_set_draft(uint32_t D);
 uint32_t spec_draft_max(void);
 uint32_t spec_room(uint32_t draft);
+/* DFlash/MTP auto-switch default: 0 on Qwen4 (opt-in via IE_DFLASH_AUTO=1), 1 on other arches (opt-out =0). */
+int gen_dflash_auto(const model *m, const graph *g);
 uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out, uint32_t n_prompt, uint32_t total, uint32_t D,
                        int64_t eos, int stop, uint32_t first, uint32_t hrow, sampler *sp, uint32_t V, double *gen_ms,
                        uint32_t *n_steps, uint32_t *n_acc, float pmin, uint32_t *n_drafted, gen_emit emit, void *ectx,

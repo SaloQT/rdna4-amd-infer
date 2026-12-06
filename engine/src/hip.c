@@ -7074,7 +7074,8 @@ static int df_kv_f16_on(const gpu_backend *b) {
     if (e && *e) on = atoi(e) != 0;
     else {
       const char *t = getenv("IE_DF_TURBO");
-      on = (t && *t && atoi(t) > 0) ? 1 : 0;
+      if (t && *t) on = atoi(t) > 0 ? 1 : 0;
+      else on = (b && b->m && b->m->arch == ARCH_QWEN4) ? 1 : 0;
     }
   }
   return on && b && b->m && b->m->df && b->m->df->hd == 128u && b->k[K_DF_QKV_V2_F16] &&
@@ -7098,7 +7099,7 @@ static int df_trim_on(void) {
     if (e && *e) on = atoi(e) != 0;
     else {
       const char *t = getenv("IE_DF_TURBO");
-      on = (t && *t && atoi(t) > 0) ? 1 : 0;
+      on = (t && *t && atoi(t) == 0) ? 0 : 1;
     }
   }
   return on;
