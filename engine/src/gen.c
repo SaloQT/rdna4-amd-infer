@@ -4000,7 +4000,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
     b->copy_rows(b, g->mtp_h, 0, g->h_out, 0, k);
     b->run(b, 4, &out[P - k], k, P - k, 1, NULL, NULL);
   }
-  if (p_done && *n_steps && dsm && ing) {
+  if (p_done && *n_steps && (dsm || dfm) && ing) {
     b->run(b, 2, &out[P - ing], ing, P - ing, 0, NULL, NULL);
   }
   if (p_done) *p_done = P, *h_row = hrow ? hrow : k; /* the last verify's row k holds h(P - 1) */

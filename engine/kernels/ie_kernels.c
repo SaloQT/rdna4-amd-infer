@@ -11364,7 +11364,7 @@ KERNEL ie_gdn1p_f16_wy(const G float *in, G float *out, G u8 *oq, G float *ring,
     const float o1 = gwy_u.p3.o0[t][32u + l];
     const float o2 = gwy_u.p3.o0[t][64u + l];
     const float o3 = gwy_u.p3.o0[t][96u + l];
-    const float n3 = wave_tree_f(o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3);
+    const float n3 = wave_sum_all(o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3);
     const float inv_rms = gwy_fast_rsqrt(n3 * (1.0f / 128.0f) + aeps);
     const G float *zin = in + (unsigned long)t * is + cd + (unsigned long)h * 128u;
 #pragma clang loop unroll(disable)

@@ -1083,6 +1083,7 @@ typedef struct {
   u32 snap_ple_toks[IE_SNAP_MAX][8];
   u32 snap_ple_pos[IE_SNAP_MAX];
   char *snap_dfkv[IE_SNAP_MAX];
+  size_t snap_dfkv_bytes[IE_SNAP_MAX];
   float *sc_ring_keep; /* the ring as a small prompt chunk found it (ink_sp_keep_ring), allocated at the first one */
   int sc_ring_kept;    /* 1: the current gpu_run copied the ring to sc_ring_keep */
   u32 *ink_ctx_dev;         /* inkling2 HIP Graph T=1 decode device ctx: [0]=tok, [1]=pos */
@@ -7199,6 +7200,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         u32 nb = n / 32u, xs = g->bufs[o->a].stride, qs = g->bufs[o->b].stride;
         void *args[] = {&A, &B, &nb, &xs, &qs};
         static int q_f4 = -1;
+        { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; q_f4 = -1; } }
         if (q_f4 < 0) q_f4 = tail_p2_env("IE_TAIL_MISC", 1);
         if (q_f4 > 0 && !mk.rec && b->k[K_QUANT_Q8_F4] && T >= 32u && (unsigned long)nb * (unsigned long)T >= 4096ul &&
             (xs & 15u) == 0u && (qs & 3u) == 0u &&
@@ -8412,6 +8414,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         void *EB = b->d[i].w0; /* the router bias (o->v), or NULL */
         u32 ls = g->bufs[o->a].stride, ost = g->bufs[o->b].stride;
         static int moe_rs_v2 = -1;
+        { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; moe_rs_v2 = -1; } }
         if (moe_rs_v2 < 0) moe_rs_v2 = tail_p1_env("IE_MOE_RS_V2", 1);
         if (moe_rs_v2 > 0 && T >= 17u && !mk.rec && b->k[K_MOE_ROUTE_V2] && n == 256u && K <= 16u &&
             (ls & 15u) == 0u && (((uintptr_t)A) & 15u) == 0u &&
@@ -8945,6 +8948,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           ys >>= 1u;
           void *args4[] = {&A, &B, &C, &R, &SG, &n, &K, &ys, &os, &rts, &rs};
           static int ms_v8 = -1;
+          { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; ms_v8 = -1; } }
           if (ms_v8 < 0) ms_v8 = p17_env("IE_MOE_SUM_V8", 1, 0);
           if (ms_v8 > 0 && T >= 1024u && (n & 7u) == 0u && (ys & 15u) == 0u && (os & 15u) == 0u &&
               (!R || (rs & 15u) == 0u) && b->k[K_MOE_SUM_F16V8_NT])
@@ -8985,6 +8989,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
       case OP_COPY: {
         u32 as = g->bufs[o->a].stride / 4u, bs = g->bufs[o->b].stride / 4u;
         static int copy_f4 = -1;
+        { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; copy_f4 = -1; } }
         if (copy_f4 < 0) copy_f4 = tail_p1_env("IE_COPY_F4", 1);
         if (copy_f4 > 0 && !mk.rec && b->k[K_COPY_ROWS_F4] && (n & 3u) == 0u && (as & 3u) == 0u &&
             (bs & 3u) == 0u && (((uintptr_t)A) & 15u) == 0u && (((uintptr_t)B) & 15u) == 0u) {
@@ -9276,6 +9281,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           }
         }
         static int qkn_v2 = -1;
+        { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; qkn_v2 = -1; } }
         if (qkn_v2 < 0) qkn_v2 = tail_p1_env("IE_QKN_V2", 1);
         if (qkn_v2 > 0 && !b->kvq8 && !b->kvq4 && !b->kvrot && !mk.rec && b->k[K_QKN_ROPE_KV_V2] &&
             hd == 256u && (nrot == 0u || nrot == 64u || nrot == 128u || nrot == 256u) && (qstr & 3u) == 0u &&
@@ -10730,6 +10736,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; sd_v2 = -1; } }
           if (sd_v2 < 0) sd_v2 = !(getenv("IE_SHEXP_DOT_V2") && getenv("IE_SHEXP_DOT_V2")[0] == '0');
           static int sd_sm = -1;
+          { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; sd_sm = -1; } }
           if (sd_sm < 0) sd_sm = tail_ttft_env("IE_SHEXP_DOT_SM", 1);
           if (sd_v2 && T >= 1024u && b->k[K_SHEXP_DOT_V2])
             launch(b, K_SHEXP_DOT_V2, (T + 31u) / 32u, da);
@@ -10756,6 +10763,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         u32 rs = g->bufs[o->res].stride / 4u, bs = g->bufs[o->b].stride / 4u;
         float *pring = b->ple_ring + (size_t)o->scoff * 32u * n;
         static int ple_conv_v2 = -1;
+        { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; ple_conv_v2 = -1; } }
         if (ple_conv_v2 < 0) ple_conv_v2 = tail_p1_env("IE_PLE_FUSE", 1);
         const int ple_f4_ok = ple_conv_v2 > 0 && !mk.rec && (n & 3u) == 0u && (as & 3u) == 0u &&
                               (cs & 3u) == 0u && (rs & 3u) == 0u && (bs & 3u) == 0u &&
@@ -14321,6 +14329,7 @@ static int hc_buf_dead_after(const graph *g, u32 after_idx, int bid) {
 /* Fuses [OP_GRMSNORM(key), OP_GRMSNORM(qry), OP_PLE_GATE, OP_GRMSNORM(gated)] in qwen4_ple_block. */
 static u32 qwen4_ple_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
   static int ple_on = -1;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; ple_on = -1; } }
   if (ple_on < 0) ple_on = tail_p1_env("IE_PLE_FUSE", 1);
   if (ple_on <= 0 || i + 4u > i1 || !b->k[K_PLE_NORM_GATE_NORM]) return 0;
   const graph *g = b->g;
@@ -14500,6 +14509,7 @@ static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
         const int in_h = (b->hc_rn_half_buf >= 0 && o->a == b->hc_rn_half_buf);
         const int hm = in_h ? b->hc_rn_half_mode : hc_half;
         static int hc_n2 = -1;
+        { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; hc_n2 = -1; } }
         if (hc_n2 < 0) hc_n2 = p17_env("IE_HC_NORM_V2", 1, 1);
         const int k_h2h = hm == 2 ? ((hc_n2 > 0 && b->k[K_HC_NORM_RN_H2H_BF16_V2]) ? K_HC_NORM_RN_H2H_BF16_V2 : K_HC_NORM_RN_H2H_BF16) : K_HC_NORM_RN_H2H_F16;
         const int k_edg = hm == 2 ? K_HC_NORM_RN_HEDGE_BF16 : K_HC_NORM_RN_HEDGE_F16;
@@ -15383,6 +15393,7 @@ static int hc_buf_dead_after_p2(const graph *g, u32 after_idx, int bid) {
 /* L0 & L2 standalone OP_GRMSNORM -> r_inv[0..3] + Q8 (unlocks fast hc_upmix_rn_t8/t16/v2, -268 MB hc_xn!). */
 static u32 qwen4_grmsnorm_rn_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
   static int l0_rn = -1;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; l0_rn = -1; } }
   if (l0_rn < 0) l0_rn = tail_p2_env("IE_L0_GRMS_RN", 1);
   if (l0_rn <= 0 || T <= 1u || i + 5u > i1 || !b->k[K_GRMSNORM_RN_F4] || !b->k[K_HC_UPMIX_RN_T] || !hc_xn_recomp_on())
     return 0;
@@ -18001,12 +18012,13 @@ static void gpu_snap(backend *bk, int save, int k, int hbuf, uint32_t pos) {
   if (pp.on) HIP(H.StreamSynchronize(cur_stream));
   float *snap_ring = b->snap_ring[k], *snap_st = b->snap_st[k];
   char *snap_h = b->snap_h[k];
+  const size_t st_b = gdn_st_f16_mode(b) > 0 ? per / 2u : per;
   if (b->ns == 1u && m->n_rec) {
     snap_copy_pipe(b, save ? (void *)snap_st : (void *)b->st, save ? (void *)b->st : (void *)snap_st, (size_t)m->n_rec * per, save, &pp);
   } else {
     for (uint32_t l = 0; l < m->n_rec; l++) {
-      char *live = (char *)b->st + ((size_t)l * b->ns + b->slot) * per, *keep = (char *)snap_st + (size_t)l * per;
-      snap_copy_pipe(b, save ? keep : live, save ? live : keep, per, save, &pp);
+      char *live = (char *)b->st + (size_t)l * b->ns * per + (size_t)b->slot * st_b, *keep = (char *)snap_st + (size_t)l * per;
+      snap_copy_pipe(b, save ? keep : live, save ? live : keep, st_b, save, &pp);
     }
   }
   if (rbytes) snap_copy_pipe(b, save ? (void *)snap_ring : (void *)b->ring, save ? (void *)b->ring : (void *)snap_ring, rbytes, save, &pp);
@@ -18069,13 +18081,20 @@ static void gpu_snap(backend *bk, int save, int k, int hbuf, uint32_t pos) {
       HIP(H.Malloc((void **)&b->snap_dskv[k], ds_bytes));
     }
   }
-  if (df_bytes && !b->snap_dfkv[k]) {
+  if (df_bytes && (!b->snap_dfkv[k] || b->snap_dfkv_bytes[k] < df_bytes)) {
+    if (b->snap_dfkv[k]) {
+      if (snap_host()) free(b->snap_dfkv[k]);
+      else H.Free(b->snap_dfkv[k]);
+      b->snap_dfkv[k] = NULL;
+      b->snap_dfkv_bytes[k] = 0;
+    }
     if (snap_host()) {
       b->snap_dfkv[k] = malloc(df_bytes);
       if (!b->snap_dfkv[k]) ie_die("out of memory (dflash KV ring snapshot)");
     } else {
       HIP(H.Malloc((void **)&b->snap_dfkv[k], df_bytes));
     }
+    b->snap_dfkv_bytes[k] = df_bytes;
   }
   int used_frnn_prev = 0;
 #ifdef _WIN32
@@ -18825,14 +18844,15 @@ static void gdn_state_check(gpu_backend *b, uint32_t k) {
   if (!(hash || dump_at >= 0) || !m->n_rec) return;
   gpu_flush_gdn_replay(b);
   const size_t per = (size_t)m->n_vh * m->sd * m->sd * 4;
-  unsigned char *buf = malloc(per);
+  const size_t st_b = gdn_st_f16_mode(b) > 0 ? per / 2u : per;
+  unsigned char *buf = malloc(st_b);
   FILE *f = (int)n_acc == dump_at ? fopen(dump_file, "wb") : NULL;
   uint64_t hs = 1469598103934665603ull;
   HIP(H.DeviceSynchronize());
   for (uint32_t l = 0; l < m->n_rec; l++) {
-    HIP(H.Memcpy(buf, (char *)b->st + ((size_t)l * b->ns + b->slot) * per, per, hipMemcpyDeviceToHost));
-    for (size_t i = 0; i < per; i++) hs = (hs ^ buf[i]) * 1099511628211ull;
-    if (f) fwrite(buf, 1, per, f);
+    HIP(H.Memcpy(buf, (char *)b->st + (size_t)l * b->ns * per + (size_t)b->slot * st_b, st_b, hipMemcpyDeviceToHost));
+    for (size_t i = 0; i < st_b; i++) hs = (hs ^ buf[i]) * 1099511628211ull;
+    if (f) fwrite(buf, 1, st_b, f);
   }
   if (f) fclose(f);
   free(buf);
@@ -19273,6 +19293,7 @@ static float *topk_launch(gpu_backend *b, int id, uint32_t r0, uint32_t n, uint3
     float *smax = cv + (size_t)TK_ROWS * TF_CAP;
     u32 *cnt = ci + (size_t)TK_ROWS * TF_CAP, *fin = cnt + TK_ROWS;
     static int tk_v2 = -1;
+    { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; tk_v2 = -1; } }
     if (tk_v2 < 0) tk_v2 = tail_p2_env("IE_TAIL_MISC", 1);
     if (tk_v2 > 0 && !mk.rec && b->k[K_TOPK_MAX_V2] && (xs & 3u) == 0u && (((uintptr_t)x) & 15u) == 0u) {
       u32 nlse = need_lse ? 1u : 0u;
@@ -19712,6 +19733,7 @@ static void gpu_suite_reset(backend *bk, uint32_t synth_pos) {
   b->slot = 0;
   b->rec_n = 0;
   b->rec_idx = 0;
+  b->rec = b->rec_buf[0];
   b->lazy_rec = NULL;
   b->lazy_mask = 0;
   b->lazy_rls = 0;
