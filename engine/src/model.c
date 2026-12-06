@@ -4059,6 +4059,8 @@ static int qwen4_moe_block(gb *B, const model *m, const layer *L, int hn, int hq
   int mq = new_buf(g, "exp_mid_q8", K * qstr);
   o = emit(B, OP_MOE_SWIGLU, ye, -1, -1), o->n = eff, o->nh = K, o->astr = gstr, o->bstr = qstr, o->qo = mq;
   use_last(B, mq);
+  if (!(getenv("IE_MOE_HQ_FIX") && getenv("IE_MOE_HQ_FIX")[0] == '0'))
+    use_last(B, hq); /* keep hc_mixed_q8 disjoint from exp_mid_q8 for fused GEMV_EXP+MOE_SWIGLU (all 40 layers) */
   int yd = new_buf(g, "exp_down", K * dim * 4u);
   o = emit(B, OP_GEMV_EXP, mq, yd, rt), o->w = &L->ed, o->n = eff, o->nh = K, o->astr = qstr, o->bstr = dim * 4u;
   if (L->ed.kind == MAT_F32) ie_die("qwen4: f32 down experts are not supported");
