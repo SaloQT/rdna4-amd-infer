@@ -1061,7 +1061,7 @@ static uint32_t df_draft(backend *b, const model *m, const graph *g, sampler *sp
   }
   float sel_sc[16 * 64]; /* conditional selector scores [n][K] for softmax pmin & debug */
   for (int pass = 0; pass < npass; pass++) {
-    b->run(b, 3, bt, B, P, 0, NULL, NULL);
+    b->run(b, 3, bt, B, P, nosel ? 1 : 0, NULL, NULL);
     if (!b->topk(b, g->df_logits, 1, n, m->df_head.rows ? m->df_head.rows : m->vocab, K, uv, ci))
       ie_die("dflash: top k on the GPU failed");
     if (m->df_head.rows) /* draft vocabulary rows -> token ids */
@@ -1542,11 +1542,12 @@ static uint32_t dd_tree_sel(const model *m, const float *uv, const uint32_t *ci,
     cq[bi] = cq[--nc];
     if (c.p < pmin) break;
     np[n] = c.p, npar[n] = c.par, ndep[n] = c.dep, nrank[n] = c.rank, ntok[n] = c.tok;
-    if (use_stoch && surp_env > 0) {
+    const int surp_eff = (surp_env == 3) ? ((sp && sp->temp >= 0.95f) ? 1 : 0) : surp_env;
+    if (use_stoch && surp_eff > 0) {
       const float qsv = cqself[c.par][c.rank] > 0.02f ? cqself[c.par][c.rank] : 0.02f;
       float s_add = -logf(qsv);
       if (c.tok == cmode[c.par]) s_add *= 0.55f;
-      nhcum[n] = nhcum[c.par] + (surp_env == 2 ? (0.35f * ch_node[c.par] + 0.65f * s_add) : s_add);
+      nhcum[n] = nhcum[c.par] + (surp_eff == 2 ? (0.35f * ch_node[c.par] + 0.65f * s_add) : s_add);
     } else {
       nhcum[n] = nhcum[c.par] + ch_node[c.par];
     }

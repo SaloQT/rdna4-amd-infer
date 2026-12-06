@@ -333,6 +333,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_ATTN_DEC_F16, /* T=1 hd=256 grp=8 FP16 KV Flash-Decoding (IE_ATTN_DEC) */
        K_ATTN_VER_F16, K_GDN1P_NT, K_GDN1P_F16, K_GDN1P_F16_WY, K_GDN_REPLAY_F16,
        K_DF_ATTN_G2, K_DF_ATTN_WMMA, K_DF_CONV_Q8, K_DF_CONV_RN_Q8,
+       K_DF_QKV_V2_F16, K_DF_ATTN_G2_F16, K_DF_ATTN_WMMA_F16, K_DF_ATTN_RED_Q8, K_GEMV_Q8_XT16_K64_R2,
        K_GEXP_GUL, K_GEXP_GUL_R4T, K_GEXP_DNL, /* decode: expert gate/up + SwiGLU, expert down + moe_sum */
        K_GDN1_T1, K_GDN1_T1_V6_F16R, K_GDN1_T1_V6_F16R_T, /* decode: T=1 ie_gdn1 (f32 / DAMP f16 NT / f16 temporal) */
        K_HC_NORM_DOWN, K_HC_NORM_DOWN_X, /* decode: fused ie_hc_norm + w_down */
@@ -534,7 +535,8 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
               "ie_qsa_qk_proj_bf16_wmma", "ie_qsa_union_pf32_u32", "ie_attn_pf_f16_dsa",
               "ie_qsa_union_pf4_u8", "ie_attn_pf4x8_f16_dsa",
                "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t", "ie_embed_q8_t", "ie_hc_upmix_t", "ie_hc_norm_rn_t", "ie_hc_upmix_rn_t",
-               "ie_gemv_q8q8_x", "ie_gemv_q8q8_x64r2", "ie_gemv_q8q8_x128", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_gemm_x8_gul", "ie_gexp_vt", "ie_gexp_vt_gul", "ie_gexp_vt_gul_t", "ie_gexp_vt_gul_c4", "ie_gexp_vt_dn_sum_c4", "ie_gexp_vt_gul_c", "ie_gexp_vt_gul_c_nt", "ie_gexp_vt_gul_v2_nt", "ie_gexp_vt_gul_v2_t", "ie_gexp_vt_gul_act8", "ie_gexp_vt_gul_act16", "ie_gexp_vt_dn", "ie_gexp_vt_dn_t", "ie_gexp_vt_dn_sum", "ie_gexp_vt_dn_sum_nt", "ie_gexp_vt_dn_sum_t", "ie_gemv_q8q8_xt8", "ie_gemv_q8q8_xt8_64", "ie_gemv_q8q8_xt8_64r2", "ie_gemv_q8q8_xt8_64r2_v2", "ie_gemv_q8q8_xt8_128", "ie_gemv_q8q8_xt8_128sk2", "ie_gemv_q8q8_xt8_k", "ie_gemv_q8q8_xt8_k2", "ie_gemv_q8q8_xt8_sk4", "ie_hc_norm_down_xt8", "ie_hc_norm_down_xt16", "ie_gemv_q8q8_xt16", "ie_gemv_q8q8_xt16_64r2", "ie_gemv_q8q8_xt16_k64", "ie_gemv_q8q8_xt16_128sk2", "ie_gemv_q8q8_xt16_sk4", "ie_q4_router_route_xt8", "ie_q4_router_route_xt8_v2", "ie_q4_router_route_xt16_v2", "ie_q4_router_route_xt8_v3", "ie_q4_router_route_xt16_v3", "ie_gdn_prep_ring_s", "ie_attn_fa_fast", "ie_gemm_f32_t64", "ie_gemm_q8w64_k4", "ie_gexp_dnl_r4t", "ie_attn_dec_f16", "ie_attn_ver_f16", "ie_gdn1p_nt", "ie_gdn1p_f16", "ie_gdn1p_f16_wy", "ie_gdn_replay_f16", "ie_df_attn_g2", "ie_df_attn_wmma", "ie_df_conv_q8", "ie_df_conv_rn_q8", "ie_gexp_gul", "ie_gexp_gul_r4t", "ie_gexp_dnl",
+               "ie_gemv_q8q8_x", "ie_gemv_q8q8_x64r2", "ie_gemv_q8q8_x128", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_gemm_x8_gul", "ie_gexp_vt", "ie_gexp_vt_gul", "ie_gexp_vt_gul_t", "ie_gexp_vt_gul_c4", "ie_gexp_vt_dn_sum_c4", "ie_gexp_vt_gul_c", "ie_gexp_vt_gul_c_nt", "ie_gexp_vt_gul_v2_nt", "ie_gexp_vt_gul_v2_t", "ie_gexp_vt_gul_act8", "ie_gexp_vt_gul_act16", "ie_gexp_vt_dn", "ie_gexp_vt_dn_t", "ie_gexp_vt_dn_sum", "ie_gexp_vt_dn_sum_nt", "ie_gexp_vt_dn_sum_t", "ie_gemv_q8q8_xt8", "ie_gemv_q8q8_xt8_64", "ie_gemv_q8q8_xt8_64r2", "ie_gemv_q8q8_xt8_64r2_v2", "ie_gemv_q8q8_xt8_128", "ie_gemv_q8q8_xt8_128sk2", "ie_gemv_q8q8_xt8_k", "ie_gemv_q8q8_xt8_k2", "ie_gemv_q8q8_xt8_sk4", "ie_hc_norm_down_xt8", "ie_hc_norm_down_xt16", "ie_gemv_q8q8_xt16", "ie_gemv_q8q8_xt16_64r2", "ie_gemv_q8q8_xt16_k64", "ie_gemv_q8q8_xt16_128sk2", "ie_gemv_q8q8_xt16_sk4", "ie_q4_router_route_xt8", "ie_q4_router_route_xt8_v2", "ie_q4_router_route_xt16_v2", "ie_q4_router_route_xt8_v3", "ie_q4_router_route_xt16_v3", "ie_gdn_prep_ring_s", "ie_attn_fa_fast", "ie_gemm_f32_t64", "ie_gemm_q8w64_k4", "ie_gexp_dnl_r4t", "ie_attn_dec_f16", "ie_attn_ver_f16", "ie_gdn1p_nt", "ie_gdn1p_f16", "ie_gdn1p_f16_wy", "ie_gdn_replay_f16", "ie_df_attn_g2", "ie_df_attn_wmma", "ie_df_conv_q8", "ie_df_conv_rn_q8",
+               "ie_df_qkv_v2_f16", "ie_df_attn_g2_f16", "ie_df_attn_wmma_f16", "ie_df_attn_red_q8", "ie_gemv_q8q8_xt16_k64_r2", "ie_gexp_gul", "ie_gexp_gul_r4t", "ie_gexp_dnl",
                "ie_gdn1_t1",
                "ie_gdn1_t1_v6_f16r",
                "ie_gdn1_t1_v6_f16r_t",
@@ -3602,7 +3604,9 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       continue;
     }
     if (i == K_ATTN_VER_F16 || i == K_GDN1P_NT || i == K_GDN1P_F16 || i == K_GDN1P_F16_WY || i == K_GDN_REPLAY_F16 ||
-        i == K_DF_ATTN_G2 || i == K_DF_ATTN_WMMA || i == K_DF_CONV_Q8 || i == K_DF_CONV_RN_Q8) {
+        i == K_DF_ATTN_G2 || i == K_DF_ATTN_WMMA || i == K_DF_CONV_Q8 || i == K_DF_CONV_RN_Q8 ||
+        i == K_DF_QKV_V2_F16 || i == K_DF_ATTN_G2_F16 || i == K_DF_ATTN_WMMA_F16 || i == K_DF_ATTN_RED_Q8 ||
+        i == K_GEMV_Q8_XT16_K64_R2) {
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -6968,6 +6972,52 @@ static int df_conv_fuse_on(void) {
   if (on < 0) on = !(getenv("IE_DF_CONV_FUSE") && getenv("IE_DF_CONV_FUSE")[0] == '0');
   return on;
 }
+static int df_kv_f16_on(const gpu_backend *b) {
+  static int on = -1;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; on = -1; } }
+  if (on < 0) {
+    const char *e = getenv("IE_DF_KV_F16");
+    if (e && *e) on = atoi(e) != 0;
+    else {
+      const char *t = getenv("IE_DF_TURBO");
+      on = (t && *t && atoi(t) > 0) ? 1 : 0;
+    }
+  }
+  return on && b && b->m && b->m->df && b->m->df->hd == 128u && b->k[K_DF_QKV_V2_F16] &&
+         b->k[K_DF_ATTN_WMMA_F16] && b->k[K_DF_ATTN_RED_Q8] && b->k[K_DF_ATTN_G2_F16];
+}
+static u32 df_attn_f16_wg(void) {
+  static int wg = -1;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; wg = -1; } }
+  if (wg < 0) {
+    const char *e = getenv("IE_DF_ATTN_F16_WG");
+    wg = (e && *e) ? atoi(e) : 32;
+    if (wg < 2) wg = 2;
+  }
+  return (u32)wg;
+}
+static int df_trim_on(void) {
+  static int on = -1;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; on = -1; } }
+  if (on < 0) {
+    const char *e = getenv("IE_DF_TRIM");
+    if (e && *e) on = atoi(e) != 0;
+    else {
+      const char *t = getenv("IE_DF_TURBO");
+      on = (t && *t && atoi(t) > 0) ? 1 : 0;
+    }
+  }
+  return on;
+}
+static int xt16_k64_r2_mode(void) {
+  static int m = -1;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; m = -1; } }
+  if (m < 0) {
+    const char *e = getenv("IE_XT16_K64_R2");
+    m = (e && *e) ? atoi(e) : 0;
+  }
+  return m;
+}
 
 static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T, u32 slot, u32 wfrom) {
   const model *m = b->m;
@@ -7231,6 +7281,11 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         u32 rows = o->w->rows, nb = o->w->nb;
         if (T > 1) { /* all tokens, the weights read once */
           if (NW) ie_die("a GEMV with a fused norm (IE_NORM_FUSE) cannot do several tokens");
+          if (o->b == g->df_logits && g->df_logits >= 0 && t == 0u && T >= 3u && o->res < 0 && !mk.rec && df_trim_on()) {
+            A = (char *)A + g->bufs[o->a].stride;
+            B = (char *)B + g->bufs[o->b].stride;
+            T--;
+          }
           u32 xs = g->bufs[o->a].stride, ys = g->bufs[o->b].stride / 4u, rs = o->res >= 0 ? g->bufs[o->res].stride / 4u : 0u;
           void *args[] = {&w0, &w1, &A, &B, &rows, &nb, &bias, &R, &T, &xs, &ys, &rs};
           /* many tokens (prompt chunks): 4 rows per wave, 4 times less
@@ -7636,6 +7691,11 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
                 unsigned gr2 = xt2wg > 0 ? (unsigned)xt2wg : 40u;
                 if (gr2 > maxg2) gr2 = maxg2;
                 launch(b, K_GEMV_Q8_XT16_64R2, gr2, args);
+              } else if (xt16_on && b->k[K_GEMV_Q8_XT16_K64_R2] && nb > 64u &&
+                         ((xt16_k64_r2_mode() >= 2) || (xt16_k64_r2_mode() == 1 && nb > 128u))) {
+                unsigned gr2 = maxg2;
+                if (gr2 >= 253u && gr2 <= 256u) gr2 = 257u;
+                launch(b, K_GEMV_Q8_XT16_K64_R2, gr2, args);
               } else if (xt16_on && nb > 64u && nb <= 128u && b->k[K_GEMV_Q8_XT16_128SK2]) {
                 static int sk128_on = -1, sk128_wg = -1;
                 { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; sk128_on = -1; sk128_wg = -1; } }
@@ -8783,7 +8843,9 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
       case OP_DF_QKV: {
         const dflash *d = m->df;
         const size_t lofs = (size_t)o->layer * b->df_ring * d->n_kv * d->hd;
+        const int df_f16 = df_kv_f16_on(b);
         float *kc = b->dfk + lofs, *vc = b->dfv + lofs;
+        void *kc_f16 = (char *)b->dfk + lofs * 2u, *vc_f16 = (char *)b->dfv + lofs * 2u;
         u32 xs = g->bufs[o->a].stride / 4u, nh = o->nh, nk = d->n_kv, dh = d->hd, ring = b->df_ring;
         float de = d->eps, rb = d->rope_base;
         void *qw = w0;
@@ -8796,7 +8858,13 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           T_eff = ring;
         }
         const int df_qkv_v2 = tail_df_sub_env("IE_DF_QKV_V2");
-        if (df_qkv_v2 > 0 && !mk.rec && b->k[K_DF_QKV_V2] && dh == 128u && (xs & 1u) == 0u &&
+        if (df_f16 && !mk.rec && dh == 128u && (xs & 1u) == 0u &&
+            (((uintptr_t)A_eff) & 7u) == 0u && (((uintptr_t)kc_f16) & 3u) == 0u && (((uintptr_t)vc_f16) & 3u) == 0u &&
+            (!qw || (((uintptr_t)qw) & 7u) == 0u) && (((uintptr_t)NW) & 7u) == 0u) {
+          float log2_step = -2.0f * log2f(rb) / 128.0f;
+          void *a2[] = {&A_eff, &xs, &qw, &NW, &kc_f16, &vc_f16, &log2_step, &nh, &nk, &pos_eff, &de, &ring, &T_eff};
+          launch_t(b, K_DF_QKV_V2_F16, nh + 2u * nk, (T_eff + 7u) / 8u, a2);
+        } else if (df_qkv_v2 > 0 && !mk.rec && b->k[K_DF_QKV_V2] && dh == 128u && (xs & 1u) == 0u &&
             (((uintptr_t)A_eff) & 7u) == 0u && (((uintptr_t)kc) & 7u) == 0u && (((uintptr_t)vc) & 7u) == 0u &&
             (!qw || (((uintptr_t)qw) & 7u) == 0u) && (((uintptr_t)NW) & 7u) == 0u) {
           float log2_step = -2.0f * log2f(rb) / 128.0f;
@@ -8820,6 +8888,36 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         static int dfg = -1;
         { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; dfg = -1; } }
         if (dfg < 0) dfg = !(getenv("IE_DFLASH_ATTN") && getenv("IE_DFLASH_ATTN")[0] == '0');
+        if (df_kv_f16_on(b) && !mk.rec && dh == 128u) {
+          void *kc_f16 = (char *)b->dfk + lofs * 2u, *vc_f16 = (char *)b->dfv + lofs * 2u;
+          void *oq_nil = NULL;
+          u32 qstr0 = 0u;
+          if (df_attn_wmma_on() && b->at_part && T >= 2u && T <= 16u && nk > 0u && nh == 8u * nk) {
+            const size_t area = b->at_part_max ? b->at_part_max : ((size_t)b->at_lstride * b->at_ltmax);
+            const u32 wlen = d->window, k_hi = pos + T;
+            u32 k_lo0 = (pos + 1u > wlen) ? (pos + 1u - wlen) : 0u;
+            if (k_hi - k_lo0 > 4096u) k_lo0 = k_hi - 4096u;
+            const u32 ntiles = (k_hi - k_lo0 + 31u) >> 5;
+            const u32 max_ns = (u32)(area / ((size_t)T * nh * 132u));
+            u32 ns_df = (df_attn_f16_wg() + nk - 1u) / nk;
+            if (ns_df > ntiles) ns_df = ntiles;
+            if (ns_df > max_ns) ns_df = max_ns;
+            if (ns_df >= 1u) {
+              at_part_ensure(b, (size_t)T * nh * ns_df * 132u, area);
+              void *PL = (void *)b->at_part;
+              void *wa[] = {&A, &qs, &kc_f16, &vc_f16, &PL, &pos, &T, &nh, &nk, &win, &ring, &ns_df};
+              launch(b, K_DF_ATTN_WMMA_F16, nk * ns_df, wa);
+              void *ra[] = {&PL, &B, &os, &oq_nil, &qstr0, &T, &nh, &ns_df};
+              launch(b, K_DF_ATTN_RED_Q8, (T * nh + 7u) / 8u, ra);
+              break;
+            }
+          }
+          if (nh % (4u * nk) == 0u) {
+            void *g2a[] = {&A, &qs, &B, &os, &oq_nil, &qstr0, &kc_f16, &vc_f16, &pos, &T, &nh, &nk, &dh, &win, &ring};
+            launch_t(b, K_DF_ATTN_G2_F16, nh / 4u, T, g2a);
+            break;
+          }
+        }
         if (df_attn_wmma_on() && b->k[K_DF_ATTN_WMMA] && b->at_part && b->at_count && !mk.rec &&
             T >= 2u && T <= 16u && dh == 128u && nk > 0u && nh == 8u * nk) {
           const size_t area = b->at_part_max ? b->at_part_max : ((size_t)b->at_lstride * b->at_ltmax);
@@ -15029,6 +15127,32 @@ static u32 dflash_fuse_p2(gpu_backend *b, u32 i, u32 i1, u32 T, u32 pos) {
     u32 qs = g->bufs[o->a].stride / 4u, os = g->bufs[o->b].stride / 4u, qstr = g->bufs[on->b].stride;
     u32 nh = o->nh, nk = d->n_kv, dh = d->hd, win = d->window | (d->is_causal ? 0x80000000u : 0u), ring = b->df_ring;
     tr_span(g, i, 2u);
+    if (df_kv_f16_on(b) && !mk.rec) {
+      void *kc_f16 = (char *)b->dfk + lofs * 2u, *vc_f16 = (char *)b->dfv + lofs * 2u;
+      if (df_attn_wmma_on() && b->at_part && T >= 2u && T <= 16u && nk > 0u && nh == 8u * nk) {
+        const size_t area = b->at_part_max ? b->at_part_max : ((size_t)b->at_lstride * b->at_ltmax);
+        const u32 wlen = d->window, k_hi = pos + T;
+        u32 k_lo0 = (pos + 1u > wlen) ? (pos + 1u - wlen) : 0u;
+        if (k_hi - k_lo0 > 4096u) k_lo0 = k_hi - 4096u;
+        const u32 ntiles = (k_hi - k_lo0 + 31u) >> 5;
+        const u32 max_ns = (u32)(area / ((size_t)T * nh * 132u));
+        u32 ns_df = (df_attn_f16_wg() + nk - 1u) / nk;
+        if (ns_df > ntiles) ns_df = ntiles;
+        if (ns_df > max_ns) ns_df = max_ns;
+        if (ns_df >= 1u) {
+          at_part_ensure(b, (size_t)T * nh * ns_df * 132u, area);
+          void *PL = (void *)b->at_part;
+          void *wa[] = {&A, &qs, &kc_f16, &vc_f16, &PL, &pos, &T, &nh, &nk, &win, &ring, &ns_df};
+          launch(b, K_DF_ATTN_WMMA_F16, nk * ns_df, wa);
+          void *ra[] = {&PL, &B, &os, &OQ, &qstr, &T, &nh, &ns_df};
+          launch(b, K_DF_ATTN_RED_Q8, (T * nh + 7u) / 8u, ra);
+          return 2u;
+        }
+      }
+      void *g2a[] = {&A, &qs, &B, &os, &OQ, &qstr, &kc_f16, &vc_f16, &pos, &T, &nh, &nk, &dh, &win, &ring};
+      launch_t(b, K_DF_ATTN_G2_F16, nh / 4u, T, g2a);
+      return 2u;
+    }
     if (df_attn_wmma_on() && b->k[K_DF_ATTN_WMMA] && b->at_part && b->at_count && !mk.rec &&
         T >= 2u && T <= 16u && nk > 0u && nh == 8u * nk) {
       const size_t area = b->at_part_max ? b->at_part_max : ((size_t)b->at_lstride * b->at_ltmax);
@@ -16934,8 +17058,12 @@ static void gpu_run_once(backend *bk, int sec, const uint32_t *toks, uint32_t T,
     }
     if (g->df_feat < 0) ie_die("the graph has no DFlash ops");
     tr_run(sec == 2 ? "df_ctx" : "df_block", pos, T);
-    run_ops(b, sec == 2 ? g->i_dfc : g->i_dfb, sec == 2 ? g->i_dfb : g->n_ops, toks, T, pos, 0);
-    (void)last_only, (void)out, (void)prob;
+    u32 df_end = (sec == 2) ? g->i_dfb : g->n_ops;
+    if (sec == 3 && last_only && df_trim_on() && g->df_sel >= 0 && df_end > g->i_dfb &&
+        g->ops[df_end - 1u].b == g->df_sel)
+      df_end--;
+    run_ops(b, sec == 2 ? g->i_dfc : g->i_dfb, df_end, toks, T, pos, 0);
+    (void)out, (void)prob;
     return;
   }
   /* IE_PROFILE=2: the ops of the prompt chunks (ms per chunk in the report) */
@@ -17373,7 +17501,8 @@ static inline u32 df_snap_rows(const gpu_backend *b) {
 static size_t df_snap_bytes(const gpu_backend *b) {
   if (!b->dfk || !b->dfv || !b->m->df || !b->df_ring) return 0;
   const dflash *d = b->m->df;
-  return 2u * (size_t)d->n_layer * df_snap_rows(b) * d->n_kv * d->hd * 4u;
+  const size_t el = df_kv_f16_on(b) ? 2u : 4u;
+  return 2u * (size_t)d->n_layer * df_snap_rows(b) * d->n_kv * d->hd * el;
 }
 #ifdef _WIN32
 static int snap_async_on(void) {
@@ -17697,7 +17826,8 @@ static void gpu_snap(backend *bk, int save, int k, int hbuf, uint32_t pos) {
   if (df_bytes) {
     const dflash *d = m->df;
     const u32 w = df_snap_rows(b), len = b->df_ring;
-    const size_t rowb = (size_t)d->n_kv * d->hd * 4u, lbytes = (size_t)len * rowb, wn = (size_t)w * rowb;
+    const size_t el = df_kv_f16_on(b) ? 2u : 4u;
+    const size_t rowb = (size_t)d->n_kv * d->hd * el, lbytes = (size_t)len * rowb, wn = (size_t)w * rowb;
     char *sp = b->snap_dfkv[k];
     for (u32 il = 0; il < d->n_layer; il++) {
       snap_ring_slice(b, sp, (char *)b->dfk + (size_t)il * lbytes, rowb, len, w, pos, save, &pp);
