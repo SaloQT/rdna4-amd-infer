@@ -618,7 +618,32 @@ static void cpu_set_rope(backend *bk, uint32_t pos0, uint32_t n, const float *co
   memcpy(b->g->rope_sin + (size_t)pos0 * h2, sin_tab, (size_t)n * h2 * 4u);
 }
 
+static void cpu_suite_reset(backend *bk, uint32_t synth_pos) {
+  cpu_backend *b = (cpu_backend *)bk;
+  const model *m = b->m;
+  const graph *g = b->g;
+  (void)synth_pos;
+  b->base.all_logits = 0;
+  b->base.sample_k = 0;
+  b->base.tree_par = NULL;
+  b->base.ext_rows = NULL;
+  b->base.ds_samp = NULL;
+  {
+    const char *dv = getenv("IE_DUMP_OPS");
+    b->dump = dv && *dv && strcmp(dv, "0") != 0;
+  }
+  const size_t kv = (size_t)g->kv_total * m->n_kv * m->hd;
+  if (b->kc) memset(b->kc, 0, kv * 4u);
+  if (b->vc) memset(b->vc, 0, kv * 4u);
+  if (b->ring && m->n_rec) memset(b->ring, 0, (size_t)m->n_rec * 4u * m->conv_dim * 4u);
+  if (b->st && m->n_rec) memset(b->st, 0, (size_t)m->n_rec * m->n_vh * m->sd * m->sd * 4u);
+  if (b->sc_ring && m->sc_tot) memset(b->sc_ring, 0, (size_t)m->sc_tot * 4u * 4u);
+  if (b->ple_ring && m->n_ple) memset(b->ple_ring, 0, (size_t)m->n_ple * 32u * m->hc_dim * 4u);
+  if (b->ple_toks) memset(b->ple_toks, 0, (size_t)g->n_ctx * 4u + 4u);
+}
+
 backend *cpu_open(const model *m, const graph *g) {
+  graph_ensure_rope((graph *)(uintptr_t)g, m);
   cpu_backend *b = calloc(1, sizeof *b);
   b->base.step = cpu_step;
   b->base.close = cpu_close;
@@ -626,6 +651,7 @@ backend *cpu_open(const model *m, const graph *g) {
   b->base.snap_io = cpu_snap_io;
   b->base.kv_io = cpu_kv_io;
   b->base.set_rope = cpu_set_rope;
+  b->base.suite_reset = cpu_suite_reset;
   b->base.snap_f32b = (size_t)m->n_rec * m->n_vh * m->sd * m->sd * 4;
   b->base.host_alloc = cpu_host_alloc;
   b->base.host_free = cpu_host_free;
@@ -643,7 +669,7 @@ backend *cpu_open(const model *m, const graph *g) {
   b->ring = ie_alloc((size_t)m->n_rec * 4 * m->conv_dim * 4 + 4);
   b->st = ie_alloc((size_t)m->n_rec * m->n_vh * m->sd * m->sd * 4 + 4);
   b->sc_ring = ie_alloc((size_t)m->sc_tot * 4u * 4u + 4u);
-  b->ple_ring = ie_alloc((size_t)m->n_ple * 16u * m->hc_dim * 4u + 4u);
+  b->ple_ring = ie_alloc((size_t)m->n_ple * 32u * m->hc_dim * 4u + 4u);
   b->ple_toks = m->n_ple ? ie_alloc((size_t)g->n_ctx * 4u + 4u) : NULL;
   u32 hq_n = 0;
   for (u32 i = 0; i < g->n_ops; i++)
@@ -677,7 +703,8 @@ static uint32_t cpu_step(backend *bk, uint32_t tok, uint32_t pos, float *logits,
   if (tok >= m->vocab) ie_die("token %u >= vocab %u", tok, m->vocab);
   if (pos >= g->n_ctx) ie_die("position %u >= context %u", pos, g->n_ctx);
   if (m->n_ple && g->ple_emb >= 0) {
-    B->ple_toks[pos] = tok;
+    const uint32_t ple_img = m->ple_img ? m->ple_img : m->ple_eos;
+    B->ple_toks[pos] = (B->base.ext_rows && B->base.ext_rows[0]) ? ple_img : tok;
     model_ple_gather(m, B->ple_toks, pos, 1, (float *)BUF(B, g->ple_emb), m->ple_dim);
   }
   for (u32 i = 0; i < g->n_ops; i++) {
@@ -947,6 +974,9 @@ static uint32_t cpu_step(backend *bk, uint32_t tok, uint32_t pos, float *logits,
         for (u32 j = 0; j < o->nh; j++) bb[j] = o->clamp > 0.0f ? o->clamp * tanhf(a[j] / o->clamp) : a[j];
         for (u32 j = o->nh; j < o->n; j++) bb[j] = -1e30f;
         break;
+      case OP_QSA_INDEX:
+        ie_die("IE_DSA=1 (OP_QSA_INDEX) requires the GPU backend");
+        break;
       case OP_HC_INIT:
         for (u32 s = 0; s < o->nh; s++) memcpy(bb + (size_t)s * o->n, a, (size_t)o->n * 4u);
         break;
@@ -998,17 +1028,26 @@ static uint32_t cpu_step(backend *bk, uint32_t tok, uint32_t pos, float *logits,
       }
       case OP_PLE_CONV: {
         const u32 dil = o->nh;
-        float *pring = B->ple_ring + (size_t)o->scoff * 16u * o->n;
+        float *pring = B->ple_ring + (size_t)o->scoff * 32u * o->n;
         for (u32 c = 0; c < o->n; c++) {
           float acc = 0.0f;
           for (u32 k = 0; k < 4u; k++) {
             const u32 lag = (3u - k) * dil;
-            const float xv = lag == 0u ? a[c] : (pos >= lag ? pring[((pos - lag) & 15u) * o->n + c] : 0.0f);
+            const float xv = lag == 0u ? a[c] : (pos >= lag ? pring[((pos - lag) & 31u) * o->n + c] : 0.0f);
             acc += xv * o->v->f[(size_t)c * 4u + k];
           }
           bb[c] = res[c] + cc[c] + silu(acc);
         }
-        memcpy(pring + (size_t)(pos & 15u) * o->n, a, (size_t)o->n * 4u);
+        memcpy(pring + (size_t)(pos & 31u) * o->n, a, (size_t)o->n * 4u);
+        break;
+      }
+      case OP_HC_MEAN: {
+        const float inv = 1.0f / (float)o->nh;
+        for (u32 d = 0; d < o->n; d++) {
+          float s = 0.0f;
+          for (u32 h = 0; h < o->nh; h++) s += a[(size_t)h * o->n + d];
+          bb[d] = s * inv;
+        }
         break;
       }
       case OP_ARGMAX: {

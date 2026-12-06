@@ -129,22 +129,24 @@ static inline __attribute__((always_inline)) u32 vis_r14_gemm_off(u32 r, u32 c8)
 }
 
 static inline __attribute__((always_inline)) void vis_r14_gemm_mma_ks(
-    vis_r14_f8 acc[2][2], u32 wn, u32 wm, u32 rl, u32 hl, u32 ks, u32 buf) {
+    vis_r14_f8 *a00, vis_r14_f8 *a01, vis_r14_f8 *a10, vis_r14_f8 *a11,
+    u32 wn, u32 wm, u32 rl, u32 hl, u32 ks, u32 buf) {
   const u32 c8 = (ks << 1u) + hl;
   const vis_r14_h8 a0 = *(const VIS_R14_LDSP vis_r14_h8 *)(vis_r14_gemm_lds[buf].a + vis_r14_gemm_off(wn + rl, c8));
   const vis_r14_h8 a1 = *(const VIS_R14_LDSP vis_r14_h8 *)(vis_r14_gemm_lds[buf].a + vis_r14_gemm_off(wn + 16u + rl, c8));
   const vis_r14_h8 w0 = *(const VIS_R14_LDSP vis_r14_h8 *)(vis_r14_gemm_lds[buf].w + vis_r14_gemm_off(wm + rl, c8));
   const vis_r14_h8 w1 = *(const VIS_R14_LDSP vis_r14_h8 *)(vis_r14_gemm_lds[buf].w + vis_r14_gemm_off(wm + 16u + rl, c8));
   __builtin_amdgcn_sched_barrier(0);
-  acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(w0, a0, acc[0][0]);
-  acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(w1, a0, acc[0][1]);
-  acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(w0, a1, acc[1][0]);
-  acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(w1, a1, acc[1][1]);
+  *a00 = IE_WMMA_F16(w0, a0, *a00);
+  *a01 = IE_WMMA_F16(w1, a0, *a01);
+  *a10 = IE_WMMA_F16(w0, a1, *a10);
+  *a11 = IE_WMMA_F16(w1, a1, *a11);
   __builtin_amdgcn_sched_barrier(0);
 }
 
 static inline __attribute__((always_inline)) void vis_r14_gemm_epilogue(
-    vis_r14_f8 acc[2][2], const G float *bias, const G float *ls, const G float *res, G void *C,
+    vis_r14_f8 a00, vis_r14_f8 a01, vis_r14_f8 a10, vis_r14_f8 a11,
+    const G float *bias, const G float *ls, const G float *res, G void *C,
     u32 n0, u32 m0, u32 N, u32 M, u32 act, u32 out_f16) {
   const u32 t = tid();
   const u32 w = (u32)__builtin_amdgcn_readfirstlane((int)(t >> 5u));
@@ -168,7 +170,7 @@ static inline __attribute__((always_inline)) void vis_r14_gemm_epilogue(
         const vis_r14_f4 b1 = *(const G vis_r14_f4 *)(bias + gm + 4u);
         bv = (vis_r14_f8){b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
       } else {
-#pragma clang loop unroll(disable)
+#pragma unroll
         for (u32 v = 0u; v < 8u; v++)
           if (gm + v < M) bv[v] = bias[gm + v];
       }
@@ -181,7 +183,7 @@ static inline __attribute__((always_inline)) void vis_r14_gemm_epilogue(
         const vis_r14_f4 l1 = *(const G vis_r14_f4 *)(ls + gm + 4u);
         lv = (vis_r14_f8){l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
       } else {
-#pragma clang loop unroll(disable)
+#pragma unroll
         for (u32 v = 0u; v < 8u; v++)
           if (gm + v < M) lv[v] = ls[gm + v];
       }
@@ -192,8 +194,8 @@ static inline __attribute__((always_inline)) void vis_r14_gemm_epilogue(
       const u32 gn = n0 + wn + (bn << 4u) + rl;
       if (gn >= N) continue;
 
-      vis_r14_f8 val = (bn == 0u) ? (bm == 0u ? acc[0][0] : acc[0][1])
-                                  : (bm == 0u ? acc[1][0] : acc[1][1]);
+      vis_r14_f8 val = (bn == 0u) ? (bm == 0u ? a00 : a01)
+                                  : (bm == 0u ? a10 : a11);
       if (bias) val += bv;
 
       if (act == 2u) {
@@ -217,7 +219,7 @@ static inline __attribute__((always_inline)) void vis_r14_gemm_epilogue(
           const vis_r14_f4 r1 = *(const G vis_r14_f4 *)(res + row_off + 4ull);
           val += (vis_r14_f8){r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
         } else {
-#pragma clang loop unroll(disable)
+#pragma unroll
           for (u32 v = 0u; v < 8u; v++)
             if (gm + v < M) val[v] += res[row_off + v];
         }
@@ -230,7 +232,7 @@ static inline __attribute__((always_inline)) void vis_r14_gemm_epilogue(
               (f16)val[0], (f16)val[1], (f16)val[2], (f16)val[3],
               (f16)val[4], (f16)val[5], (f16)val[6], (f16)val[7]};
         } else {
-#pragma clang loop unroll(disable)
+#pragma unroll
           for (u32 v = 0u; v < 8u; v++)
             if (gm + v < M) cp[v] = (f16)val[v];
         }
@@ -240,7 +242,7 @@ static inline __attribute__((always_inline)) void vis_r14_gemm_epilogue(
           *(G vis_r14_f4 *)(cp + 0u) = (vis_r14_f4){val[0], val[1], val[2], val[3]};
           *(G vis_r14_f4 *)(cp + 4u) = (vis_r14_f4){val[4], val[5], val[6], val[7]};
         } else {
-#pragma clang loop unroll(disable)
+#pragma unroll
           for (u32 v = 0u; v < 8u; v++)
             if (gm + v < M) cp[v] = val[v];
         }
@@ -290,11 +292,10 @@ KERNEL ie_vis_gemm_wmma_f16(
   const u32 lw0_off = vis_r14_gemm_off(ra, ca8);
   const u32 lw1_off = vis_r14_gemm_off(ra + 64u, ca8);
 
-  vis_r14_f8 acc[2][2];
-  acc[0][0] = (vis_r14_f8)(0.0f);
-  acc[0][1] = (vis_r14_f8)(0.0f);
-  acc[1][0] = (vis_r14_f8)(0.0f);
-  acc[1][1] = (vis_r14_f8)(0.0f);
+  vis_r14_f8 a00 = (vis_r14_f8)(0.0f);
+  vis_r14_f8 a01 = (vis_r14_f8)(0.0f);
+  vis_r14_f8 a10 = (vis_r14_f8)(0.0f);
+  vis_r14_f8 a11 = (vis_r14_f8)(0.0f);
 
   const u32 n32 = K >> 5u;
   if (n32 > 0u) {
@@ -318,8 +319,8 @@ KERNEL ie_vis_gemm_wmma_f16(
         pw1 = w1_ok ? vis_r14_ld_u4_a4(w1_row + kn) : (vis_r14_u4)(0u);
       }
 
-      vis_r14_gemm_mma_ks(acc, wn, wm, rl, hl, 0u, cur);
-      vis_r14_gemm_mma_ks(acc, wn, wm, rl, hl, 1u, cur);
+      vis_r14_gemm_mma_ks(&a00, &a01, &a10, &a11, wn, wm, rl, hl, 0u, cur);
+      vis_r14_gemm_mma_ks(&a00, &a01, &a10, &a11, wn, wm, rl, hl, 1u, cur);
 
       if (has_next) {
         *(VIS_R14_LDSP vis_r14_u4 *)(vis_r14_gemm_lds[nxt].a + la_off) = pa;
@@ -343,10 +344,10 @@ KERNEL ie_vis_gemm_wmma_f16(
           w1_ok ? vis_r14_ld_u4_a4(w1_row + kt) : (vis_r14_u4)(0u);
     }
     lbarrier();
-    vis_r14_gemm_mma_ks(acc, wn, wm, rl, hl, 0u, tb);
+    vis_r14_gemm_mma_ks(&a00, &a01, &a10, &a11, wn, wm, rl, hl, 0u, tb);
   }
 
-  vis_r14_gemm_epilogue(acc, bias, ls, res, C, n0, m0, N, M, act, out_f16);
+  vis_r14_gemm_epilogue(a00, a01, a10, a11, bias, ls, res, C, n0, m0, N, M, act, out_f16);
 }
 
 /* ============================================================================
@@ -400,11 +401,10 @@ KERNEL ie_vis_gemm_wmma_q8(
   const u32 lw0_off = vis_r14_gemm_off(rb, (hb << 1u) + 0u);
   const u32 lw1_off = vis_r14_gemm_off(rb, (hb << 1u) + 1u);
 
-  vis_r14_f8 acc[2][2];
-  acc[0][0] = (vis_r14_f8)(0.0f);
-  acc[0][1] = (vis_r14_f8)(0.0f);
-  acc[1][0] = (vis_r14_f8)(0.0f);
-  acc[1][1] = (vis_r14_f8)(0.0f);
+  vis_r14_f8 a00 = (vis_r14_f8)(0.0f);
+  vis_r14_f8 a01 = (vis_r14_f8)(0.0f);
+  vis_r14_f8 a10 = (vis_r14_f8)(0.0f);
+  vis_r14_f8 a11 = (vis_r14_f8)(0.0f);
 
   vis_r14_u4 pa = a_ok ? vis_r14_ld_u4_a4(a_row) : (vis_r14_u4)(0u);
   f16 wd = w_ok ? *(const G f16 *)w_row : (f16)0.0f;
@@ -427,8 +427,8 @@ KERNEL ie_vis_gemm_wmma_q8(
       wq = w_ok ? vis_r14_ld_u4_a2(bn + q_byte_off) : (vis_r14_u4)(0u);
     }
 
-    vis_r14_gemm_mma_ks(acc, wn, wm, rl, hl, 0u, cur);
-    vis_r14_gemm_mma_ks(acc, wn, wm, rl, hl, 1u, cur);
+    vis_r14_gemm_mma_ks(&a00, &a01, &a10, &a11, wn, wm, rl, hl, 0u, cur);
+    vis_r14_gemm_mma_ks(&a00, &a01, &a10, &a11, wn, wm, rl, hl, 1u, cur);
 
     if (has_next) {
       *(VIS_R14_LDSP vis_r14_u4 *)(vis_r14_gemm_lds[nxt].a + la_off) = pa;
@@ -438,7 +438,7 @@ KERNEL ie_vis_gemm_wmma_q8(
     }
   }
 
-  vis_r14_gemm_epilogue(acc, bias, ls, res, C, n0, m0, N, M, act, out_f16);
+  vis_r14_gemm_epilogue(a00, a01, a10, a11, bias, ls, res, C, n0, m0, N, M, act, out_f16);
 }
 
 /* ============================================================================
@@ -597,12 +597,12 @@ static inline __attribute__((always_inline)) vis_r14_f8 vis_r14_attn_qk16(
   vis_r14_f8 sa = (vis_r14_f8)(0.0f);
   vis_r14_h8 kf0 = *(const VIS_R14_LDSP vis_r14_h8 *)(vis_r14_attn_lds[buf].k + vis_r14_attn_k_off(r, 0u + hl));
   vis_r14_h8 kf1 = *(const VIS_R14_LDSP vis_r14_h8 *)(vis_r14_attn_lds[buf].k + vis_r14_attn_k_off(r, 2u + hl));
-  sa = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kf0, qa[0], sa);
+  sa = IE_WMMA_F16(kf0, qa[0], sa);
   kf0 = *(const VIS_R14_LDSP vis_r14_h8 *)(vis_r14_attn_lds[buf].k + vis_r14_attn_k_off(r, 4u + hl));
-  sa = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kf1, qa[1], sa);
+  sa = IE_WMMA_F16(kf1, qa[1], sa);
   kf1 = *(const VIS_R14_LDSP vis_r14_h8 *)(vis_r14_attn_lds[buf].k + vis_r14_attn_k_off(r, 6u + hl));
-  sa = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kf0, qa[2], sa);
-  sa = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kf1, qa[3], sa);
+  sa = IE_WMMA_F16(kf0, qa[2], sa);
+  sa = IE_WMMA_F16(kf1, qa[3], sa);
   __builtin_amdgcn_sched_barrier(0);
   return sa;
 }
@@ -614,12 +614,12 @@ static inline __attribute__((always_inline)) void vis_r14_attn_pv16(
   const u32 c8 = (kb16 << 1u) + hl;
   vis_r14_h8 vf0 = *(const VIS_R14_LDSP vis_r14_h8 *)(vis_r14_attn_lds[buf].vt + vis_r14_attn_vt_off(0u + rl, c8));
   vis_r14_h8 vf1 = *(const VIS_R14_LDSP vis_r14_h8 *)(vis_r14_attn_lds[buf].vt + vis_r14_attn_vt_off(16u + rl, c8));
-  o[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vf0, pb, o[0]);
+  o[0] = IE_WMMA_F16(vf0, pb, o[0]);
   vf0 = *(const VIS_R14_LDSP vis_r14_h8 *)(vis_r14_attn_lds[buf].vt + vis_r14_attn_vt_off(32u + rl, c8));
-  o[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vf1, pb, o[1]);
+  o[1] = IE_WMMA_F16(vf1, pb, o[1]);
   vf1 = *(const VIS_R14_LDSP vis_r14_h8 *)(vis_r14_attn_lds[buf].vt + vis_r14_attn_vt_off(48u + rl, c8));
-  o[2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vf0, pb, o[2]);
-  o[3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vf1, pb, o[3]);
+  o[2] = IE_WMMA_F16(vf0, pb, o[2]);
+  o[3] = IE_WMMA_F16(vf1, pb, o[3]);
   __builtin_amdgcn_sched_barrier(0);
 }
 

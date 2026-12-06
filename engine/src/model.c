@@ -4,6 +4,11 @@
 
 #include <math.h>
 #include <string.h>
+#ifndef _WIN32
+#include <pthread.h>
+#include <time.h>
+#include <sys/mman.h>
+#endif
 
 #include "../core/ie_core.h"
 #include "../core/ie_ext.h"
@@ -271,30 +276,180 @@ static void dequant_raw(uint32_t type, const uint8_t *p, const char *name, uint6
 }
 static void dequant(const gguf_tensor *t, uint64_t first, uint64_t n, float *out) { dequant_raw(t->type, t->data, t->name, first, n, out); }
 
+static struct {
+  void *p;
+  size_t n;
+} main_map; /* the main GGUF file's mapping (model_load) */
+#ifndef _WIN32
+/* The PLE table is read where it lies in the mmapped file, at random rows, and a page fault there reads around it
+ * (read_ahead_kb, 4 MiB on btrfs): the first prompt after a start pulled most of the table in through thousands of
+ * such reads (2.9 s for the first 512 tokens) and a decode step waited ~11 ms for its 16 rows. A background thread
+ * reads the whole table into the page cache in file order once the weights are on the GPU. IE_PLE_WARM=0: off;
+ * IE_PLE_WARM=2: read before the first prompt (benchmarks: no reads alongside the prompt). model_free stops and joins
+ * the thread before the file is unmapped. */
+static struct {
+  const uint8_t *p;
+  size_t n;
+  pthread_t th;
+  int run;           /* th was started */
+  volatile int stop; /* model_free: give up */
+} ple_warm;
+static void *ple_warm_main(void *arg) {
+  (void)arg;
+  struct timespec t0, t1;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  /* MADV_WILLNEED alone returns at once on btrfs and reads little; a read of every page (sequential, so the kernel's
+   * readahead streams the file) is what fills the cache. The hint per block queues that block's reads first. Pages
+   * already cached (mincore) are left alone: touching them only maps them, ~5 million faults that slowed a 4K-token
+   * prefill running alongside by 0.65 s. */
+  enum { STEP = 256 << 20, PG = 4096 };
+  static unsigned char vec[STEP / PG];
+  const uintptr_t end = (uintptr_t)ple_warm.p + ple_warm.n;
+  unsigned sum = 0;
+  size_t miss = 0;
+  for (uintptr_t a = (uintptr_t)ple_warm.p & ~(uintptr_t)(PG - 1); a < end && !ple_warm.stop; a += STEP) {
+    const uintptr_t e = end - a < STEP ? end : a + STEP, np = (e - a + PG - 1) / PG;
+    size_t m = np;
+    if (!mincore((void *)a, e - a, vec)) {
+      m = 0;
+      for (uintptr_t i = 0; i < np; i++) m += !(vec[i] & 1u);
+    } else
+      memset(vec, 0, np);
+    if (!m) continue;
+    miss += m;
+    madvise((void *)a, e - a, MADV_WILLNEED);
+    for (uintptr_t i = 0; i < np; i++)
+      if (!(vec[i] & 1u)) sum += *(const volatile uint8_t *)(i ? a + i * PG : (uintptr_t)ple_warm.p > a ? (uintptr_t)ple_warm.p : a);
+  }
+  (void)sum;
+  clock_gettime(CLOCK_MONOTONIC, &t1);
+  fprintf(stderr, "qwen4: PLE table (%.1f GB): %.1f GB read into the page cache in %.1f s\n", ple_warm.n / 1e9,
+          miss * (double)PG / 1e9, (double)(t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9);
+  return NULL;
+}
+static void ple_warm_start(const uint8_t *p, size_t n) {
+  const char *e = getenv("IE_PLE_WARM");
+  const int mode = e && *e ? atoi(e) : 1;
+  if (!mode || ple_warm.p) return;
+  ple_warm.p = p, ple_warm.n = n, ple_warm.stop = 0;
+  if (mode == 2) ple_warm_main(NULL);
+  else ple_warm.run = !pthread_create(&ple_warm.th, NULL, ple_warm_main, NULL);
+}
+static void ple_warm_join(void) {
+  if (!ple_warm.run) return;
+  ple_warm.stop = 1;
+  pthread_join(ple_warm.th, NULL);
+  ple_warm.run = 0;
+}
+#endif
+
+void model_weights_uploaded(const model *m) {
+#ifndef _WIN32
+  const uint8_t *mp = main_map.p, *pp = m->ple_data;
+  const size_t pn = (size_t)m->ple_rows * m->ple_row_bytes;
+#ifdef MADV_COLD
+  /* The rest of the main file (sink_pageout dropped the layers) streamed through the page cache on its way to the
+   * device and is not read there again: first in line for reclaim, ahead of the PLE table. */
+  if (mp && !(pp >= mp && pp < mp + main_map.n)) madvise((void *)mp, main_map.n, MADV_COLD);
+#endif
+  if (m->n_ple && pp) ple_warm_start(pp, pn);
+#else
+  (void)m;
+#endif
+}
+
+/* the table rows of position p's PLE heads (ple_n_heads of them): head h of n-gram n hashes the last n tokens */
+static void ple_rows(const model *m, const uint32_t *toks, uint32_t p, uint64_t *rows) {
+  const uint32_t ngram = m->ple_ngram, hpn = m->ple_hpn, eos = m->ple_eos;
+  uint32_t ctx[8];
+  ctx[0] = toks[p];
+  int cut = 0;
+  for (uint32_t s = 1; s < ngram; s++) {
+    if (!cut && p >= s && toks[p - s] != eos) ctx[s] = toks[p - s];
+    else { cut = 1; ctx[s] = eos; }
+  }
+  for (uint32_t n = 2; n <= ngram; n++) {
+    const uint32_t base = (n - 2u) * hpn;
+    uint64_t mixed = (uint64_t)ctx[0] * m->ple_mult[0];
+    for (uint32_t j = 1; j < n; j++) mixed ^= (uint64_t)ctx[j] * m->ple_mult[j];
+    for (uint32_t g = 0; g < hpn; g++) rows[base + g] = (mixed % m->ple_head_vocab[base + g]) + m->ple_head_off[base + g];
+  }
+}
+
 void model_ple_gather(const model *m, const uint32_t *toks, uint32_t pos, uint32_t T, float *out, uint32_t out_stride_f) {
   if (!m->n_ple || !m->ple_data) return;
-  const uint32_t ngram = m->ple_ngram, hpn = m->ple_hpn, hd = m->ple_hd, eos = m->ple_eos;
-  const uint32_t rb = m->ple_row_bytes;
-  for (uint32_t t = 0; t < T; t++) {
-    const uint32_t p = pos + t;
-    uint32_t ctx[8];
-    ctx[0] = toks[p];
-    int cut = 0;
-    for (uint32_t s = 1; s < ngram; s++) {
-      if (!cut && p >= s && toks[p - s] != eos) ctx[s] = toks[p - s];
-      else { cut = 1; ctx[s] = eos; }
-    }
-    float *dst = out + (size_t)t * out_stride_f;
-    for (uint32_t n = 2; n <= ngram; n++) {
-      const uint32_t base = (n - 2u) * hpn;
-      uint64_t mixed = (uint64_t)ctx[0] * m->ple_mult[0];
-      for (uint32_t j = 1; j < n; j++) mixed ^= (uint64_t)ctx[j] * m->ple_mult[j];
-      for (uint32_t g = 0; g < hpn; g++) {
-        const uint32_t h = base + g;
-        const uint64_t row = (mixed % m->ple_head_vocab[h]) + m->ple_head_off[h];
-        dequant_raw(m->ple_type, m->ple_data + row * rb, "per_layer_token_embd.weight", 0, hd, dst + (size_t)h * hd);
+  const uint32_t hd = m->ple_hd, nh = m->ple_n_heads, rb = m->ple_row_bytes;
+  uint64_t rows[32];
+#ifndef _WIN32
+  /* The table (tens of GB) stays in the mmapped file and the rows of a prompt are random, so most are not in the page
+   * cache: read one by one, each page fault waits for its own disk read (a 1024-token prompt waited ~4 s for ~8000
+   * faults). Ask for every page of the chunk first, so the reads run in parallel while the loop below dequantizes. */
+  if (T > 1u) {
+    const uintptr_t pg = 4096u;
+    for (uint32_t t = 0; t < T; t++) {
+      ple_rows(m, toks, pos + t, rows);
+      for (uint32_t h = 0; h < nh; h++) {
+        const uintptr_t a = (uintptr_t)(m->ple_data + rows[h] * rb), a0 = a & ~(pg - 1u);
+        madvise((void *)a0, a + rb - a0, MADV_WILLNEED);
       }
     }
+  }
+#endif
+  for (uint32_t t = 0; t < T; t++) {
+    ple_rows(m, toks, pos + t, rows);
+    float *dst = out + (size_t)t * out_stride_f;
+    for (uint32_t h = 0; h < nh; h++)
+      dequant_raw(m->ple_type, m->ple_data + rows[h] * rb, "per_layer_token_embd.weight", 0, hd, dst + (size_t)h * hd);
+  }
+}
+static void ple_rows_tree(const model *m, const uint32_t *hist, const uint32_t *tree_toks, const unsigned char *tr_tab,
+                          uint32_t pos, uint32_t t, uint64_t *rows) {
+  const uint32_t ngram = m->ple_ngram, hpn = m->ple_hpn, eos = m->ple_eos;
+  const uint32_t dep = tr_tab[t]; /* TR_DEP == 0 */
+  const unsigned char *path = tr_tab + 16u + 16u * t; /* TR_PATH == 16 */
+  uint32_t ctx[8];
+  ctx[0] = tree_toks[t];
+  int cut = 0;
+  for (uint32_t s = 1; s < ngram; s++) {
+    uint32_t tok = eos;
+    if (!cut) {
+      if (s <= dep) tok = tree_toks[path[dep - s]];
+      else if (pos + dep >= s) tok = hist[pos + dep - s];
+      else cut = 1;
+      if (tok == eos) cut = 1;
+    }
+    ctx[s] = cut ? eos : tok;
+  }
+  for (uint32_t n = 2; n <= ngram; n++) {
+    const uint32_t base = (n - 2u) * hpn;
+    uint64_t mixed = (uint64_t)ctx[0] * m->ple_mult[0];
+    for (uint32_t j = 1; j < n; j++) mixed ^= (uint64_t)ctx[j] * m->ple_mult[j];
+    for (uint32_t g = 0; g < hpn; g++) rows[base + g] = (mixed % m->ple_head_vocab[base + g]) + m->ple_head_off[base + g];
+  }
+}
+
+void model_ple_gather_tree(const model *m, const uint32_t *hist, const uint32_t *tree_toks, const unsigned char *tr_tab,
+                           uint32_t pos, uint32_t T, float *out, uint32_t out_stride_f) {
+  if (!m->n_ple || !m->ple_data) return;
+  const uint32_t hd = m->ple_hd, nh = m->ple_n_heads, rb = m->ple_row_bytes;
+  uint64_t rows[32];
+#ifndef _WIN32
+  if (T > 1u) {
+    const uintptr_t pg = 4096u;
+    for (uint32_t t = 0; t < T; t++) {
+      ple_rows_tree(m, hist, tree_toks, tr_tab, pos, t, rows);
+      for (uint32_t h = 0; h < nh; h++) {
+        const uintptr_t a = (uintptr_t)(m->ple_data + rows[h] * rb), a0 = a & ~(pg - 1u);
+        madvise((void *)a0, a + rb - a0, MADV_WILLNEED);
+      }
+    }
+  }
+#endif
+  for (uint32_t t = 0; t < T; t++) {
+    ple_rows_tree(m, hist, tree_toks, tr_tab, pos, t, rows);
+    float *dst = out + (size_t)t * out_stride_f;
+    for (uint32_t h = 0; h < nh; h++)
+      dequant_raw(m->ple_type, m->ple_data + rows[h] * rb, "per_layer_token_embd.weight", 0, hd, dst + (size_t)h * hd);
   }
 }
 
@@ -1087,6 +1242,27 @@ static int ink_moe_cache_env(void) {
   return v;
 }
 
+/* Once a layer's weights are on the GPU, its tensors' pages leave the page cache (MADV_PAGEOUT) when the model has a
+ * PLE table outside the main file: read through the cache, the main file pushed the table out at every start, and
+ * each start read the table from disk again (5 s) while the first prompts ran. */
+static const gguf_file *sink_g; /* model_load_lora's file */
+static void sink_pageout(const model *m, uint32_t i) {
+#if !defined(_WIN32) && defined(MADV_PAGEOUT)
+  const uint8_t *mp = main_map.p, *pp = m->ple_data;
+  if (!sink_g || !pp || (pp >= mp && pp < mp + main_map.n)) return;
+  char pre[32];
+  const size_t pn = (size_t)snprintf(pre, sizeof pre, "blk.%u.", i);
+  for (uint64_t k = 0; k < sink_g->n_tensors; k++) {
+    const gguf_tensor *t = &sink_g->t[k];
+    if (strncmp(t->name, pre, pn) || !t->data) continue;
+    const uintptr_t a = ((uintptr_t)t->data + 4095u) & ~(uintptr_t)4095u, e = ((uintptr_t)t->data + t->nbytes) & ~(uintptr_t)4095u;
+    if (e > a) madvise((void *)a, e - a, MADV_PAGEOUT);
+  }
+#else
+  (void)m, (void)i;
+#endif
+}
+
 static void sink_layer(const model *m, layer *L, uint32_t i) {
   if (!ie_mat_sink) return;
   mat *all[] = {&L->wq, &L->wk, &L->wv, &L->wqkv, &L->wo, &L->wgate, &L->wup, &L->wdown, &L->wgu,
@@ -1113,6 +1289,7 @@ static void sink_layer(const model *m, layer *L, uint32_t i) {
       ie_mat_sink(&all[k]->lora->b);
     }
   }
+  sink_pageout(m, i);
 }
 
 static uint32_t opt_u32(gguf_file *g, const char *arch, const char *key, uint32_t def) {
@@ -1344,6 +1521,47 @@ static void qwen4_layer(model *m, layer *L, gguf_file *g, uint32_t i, uint32_t i
     load_mat(&L->wo, g, NAME("attn_output.weight"), m->dim, qd, &m->weight_bytes, 1);
     mat *qkv[3] = {&L->wq, &L->wk, &L->wv};
     concat_mats(&L->wqkv, qkv, 3);
+    /* Qwen4 QSA/DSA sparse indexer (default-ON auto; IE_DSA=0 opt-out): load [q_proj; k_proj] lossless BF16 + F32 norms */
+    const char *dsa_e = getenv("IE_DSA");
+    if (!(dsa_e && dsa_e[0] == '0') && m->idx_nh == 4u && m->idx_hd == 128u && m->idx_topk >= 4u) {
+      uint32_t kpool = 4u;
+      const gguf_kv *cr = gguf_find(g, "qwen4exp.attention.compress_ratios");
+      if (cr && cr->type == GGUF_ARR && (cr->arr_type == GGUF_U32 || cr->arr_type == GGUF_I32) && i < cr->arr_n) {
+        memcpy(&kpool, cr->arr_data + 4u * i, 4);
+      }
+      const gguf_tensor *tq = gguf_tensor_find(g, NAME("indexer.q_proj.weight"));
+      const gguf_tensor *tk = gguf_tensor_find(g, NAME("indexer.k_proj.weight"));
+      if (kpool == 4u && tq && tk && tq->ne[0] == m->dim && tq->ne[1] == m->idx_nh * m->idx_hd &&
+          tk->ne[0] == m->dim && tk->ne[1] == m->idx_hd && tq->data && tk->data) {
+        const uint32_t qrows = m->idx_nh * m->idx_hd, krows = m->idx_hd;
+        const size_t tot = (size_t)(qrows + krows) * m->dim;
+        L->idx_wqk = ie_alloc(tot * sizeof(uint16_t));
+        const gguf_tensor *ts[2] = {tq, tk};
+        const uint32_t rs[2] = {qrows, krows};
+        size_t off_e = 0;
+        for (int p = 0; p < 2; p++) {
+          const size_t ne = (size_t)rs[p] * m->dim;
+          if (ts[p]->type == GGML_BF16) {
+            memcpy(L->idx_wqk + off_e, ts[p]->data, ne * 2u);
+          } else {
+            float *tmp = ie_alloc(ne * sizeof(float));
+            dequant_raw(ts[p]->type, (const uint8_t *)ts[p]->data, ts[p]->name, 0, (uint64_t)ne, tmp);
+            for (size_t j = 0; j < ne; j++) {
+              uint32_t u;
+              memcpy(&u, &tmp[j], 4);
+              if ((u & 0x7FFFFFFFu) > 0x7F800000u) L->idx_wqk[off_e + j] = (uint16_t)((u >> 16) | 0x0040u);
+              else L->idx_wqk[off_e + j] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+            }
+            free(tmp);
+          }
+          off_e += ne;
+        }
+        load_vec(&L->idx_q_norm, g, NAME("indexer.q_norm.weight"), m->idx_hd, 0);
+        load_vec(&L->idx_k_norm, g, NAME("indexer.k_norm.weight"), m->idx_hd, 0);
+        L->idx_kpool = kpool;
+        m->n_idx_layers++;
+      }
+    }
   }
 
   /* MoE + sigmoid-gated shared expert */
@@ -1639,6 +1857,8 @@ void model_load(model *m, gguf_file *g) {
 
 void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
   memset(m, 0, sizeof *m);
+  main_map.p = g->map, main_map.n = (size_t)g->size;
+  sink_g = g;
   char *arch = gguf_get_str(g, "general.architecture");
   if (!arch) ie_die("missing general.architecture");
   if (strcmp(arch, "llama") == 0) m->arch = ARCH_LLAMA, m->rope = ROPE_NORM;
@@ -1753,6 +1973,9 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
       m->ple_rows = pt->ne[1];
       m->ple_row_bytes = (uint32_t)ggml_nbytes(pt->type, m->ple_hd);
       if (!m->ple_row_bytes) ie_die("qwen4: unsupported per_layer_token_embd type %s", ggml_type_name(pt->type));
+      m->idx_nh = opt_u32(g, arch, "attention.indexer.head_count", 0);
+      m->idx_hd = opt_u32(g, arch, "attention.indexer.key_length", 0);
+      m->idx_topk = opt_u32(g, arch, "attention.indexer.top_k", 0);
       fprintf(stderr, "qwen4: %u layers (%u full, %u GDN), hc %ux%u (lr %u), MoE %ux%u (eff %u, sff %u), PLE %llu rows (%s, host mmap 0 VRAM)\n",
               m->n_layer, m->n_layer / interval, m->n_layer - m->n_layer / interval, m->hc_count, m->dim, m->hc_lr,
               m->n_exp, m->n_used, m->eff, m->sff, (unsigned long long)m->ple_rows, ggml_type_name(m->ple_type));
@@ -2110,7 +2333,7 @@ int gguf_has_mtp(const gguf_file *g) {
   char *arch = gguf_get_str(g, "general.architecture");
   const int is_q4 = arch && !strcmp(arch, "qwen4exp");
   free(arch);
-  if (is_q4) return 0; /* Phase 1 qwen4exp skips blk.40 MTP to save ~464 MiB VRAM */
+  if (is_q4 && !(getenv("IE_QWEN4_MTP") && getenv("IE_QWEN4_MTP")[0] != '0')) return 0;
   for (uint64_t i = 0; i < g->n_tensors; i++) {
     unsigned n;
     char tail[64];
@@ -2120,7 +2343,7 @@ int gguf_has_mtp(const gguf_file *g) {
 }
 
 int model_load_mtp(model *m, gguf_file *g) {
-  if (m->arch != ARCH_QWEN35) return 0;
+  if (m->arch != ARCH_QWEN35 && m->arch != ARCH_QWEN4) return 0;
   int il = -1;
   for (uint64_t i = 0; i < g->n_tensors; i++) {
     unsigned n;
@@ -2128,6 +2351,45 @@ int model_load_mtp(model *m, gguf_file *g) {
     if (sscanf(g->t[i].name, "blk.%u.%63s", &n, tail) == 2 && !strcmp(tail, "nextn.eh_proj.weight")) il = (int)n;
   }
   if (il < 0) return 0;
+  if (m->arch == ARCH_QWEN4) {
+    layer *L = &m->l[m->n_layer];
+    memset(L, 0, sizeof *L);
+    char n[128];
+#define Q4M_NAME(s) (snprintf(n, sizeof n, "blk.%d." s, il), n)
+    load_vec(&m->enorm, g, Q4M_NAME("nextn.enorm.weight"), m->dim, 0);
+    load_vec(&m->hnorm, g, Q4M_NAME("nextn.hnorm.weight"), m->hc_dim, 0);
+    load_vec(&m->mtp_hc_norm, g, Q4M_NAME("nextn.hc_head_norm.weight"), m->hc_dim, 0);
+    uint64_t wb = 0;
+    const gguf_tensor *eh_t = need_tensor(g, Q4M_NAME("nextn.eh_proj.weight"));
+    if (eh_t->ne[0] != 2u * m->dim || eh_t->ne[1] != m->dim)
+      ie_die("qwen4 mtp: %s is %llu x %llu, expected %u x %u", eh_t->name, (unsigned long long)eh_t->ne[0],
+             (unsigned long long)eh_t->ne[1], 2u * m->dim, m->dim);
+    const size_t hrb = ggml_nbytes(eh_t->type, m->dim), frb = ggml_nbytes(eh_t->type, 2u * m->dim);
+    if (!hrb || frb != 2u * hrb) ie_die("qwen4 mtp: cannot split eh_proj type %s", ggml_type_name(eh_t->type));
+    uint8_t *be = ie_alloc((size_t)m->dim * hrb), *bh = ie_alloc((size_t)m->dim * hrb);
+    const int swap = getenv("IE_MTP_EH_SWAP") && getenv("IE_MTP_EH_SWAP")[0] != '0';
+    for (uint32_t r = 0; r < m->dim; r++) {
+      const uint8_t *src = (const uint8_t *)eh_t->data + (size_t)r * frb;
+      memcpy((swap ? bh : be) + (size_t)r * hrb, src, hrb);
+      memcpy((swap ? be : bh) + (size_t)r * hrb, src + hrb, hrb);
+    }
+    load_mat_src(&m->eh, eh_t->type, be, "nextn.eh_proj.emb", m->dim, m->dim, &wb, 1, 0);
+    load_mat_src(&m->eh_h, eh_t->type, bh, "nextn.eh_proj.hid", m->dim, m->dim, &wb, 1, 0);
+    free(be), free(bh);
+    if (ie_mat_sink) ie_mat_sink(&m->eh), ie_mat_sink(&m->eh_h);
+    load_mat(&m->mtp_hc_down, g, Q4M_NAME("nextn.hc_head_down.weight"), m->hc_lr, m->hc_dim, &wb, 1);
+    load_mat(&m->mtp_hc_up, g, Q4M_NAME("nextn.hc_head_up.weight"), m->hc_dim, m->hc_lr, &wb, 1);
+    if (ie_mat_sink) ie_mat_sink(&m->mtp_hc_down), ie_mat_sink(&m->mtp_hc_up);
+#undef Q4M_NAME
+    const uint64_t saved_wb = m->weight_bytes;
+    qwen4_layer(m, L, g, (uint32_t)il, 1u, 0);
+    wb += m->weight_bytes - saved_wb;
+    m->weight_bytes = saved_wb;
+    m->has_mtp = 1;
+    fprintf(stderr, "mtp: qwen4 head blk.%d loaded (%.2f MB active, kvi=%u%s)\n", il, wb / 1e6, L->kvi,
+            swap ? ", eh_swapped" : "");
+    return 1;
+  }
   if (m->had_bs) {
     const gguf_kv *nm = gguf_find(g, "prism.hadamard.weight_names");
     if (nm && nm->type == GGUF_ARR && nm->arr_type == GGUF_STR) {
@@ -2194,7 +2456,7 @@ int model_load_dflash(model *m, gguf_file *g) {
   free(arch);
   if (!ok) return 0;
   if (m->had_bs) ie_die("dflash: DFlash drafts are not supported with Hadamard-rotated weights yet");
-  if (m->arch != ARCH_QWEN35 && !m->qk_norm) ie_die("dflash: the target must be a qwen35 or qwen3 model");
+  if (m->arch != ARCH_QWEN35 && m->arch != ARCH_QWEN4 && !m->qk_norm) ie_die("dflash: the target must be a qwen35, qwen4, or qwen3 model");
   dflash *d = calloc(1, sizeof *d);
   if (!d) ie_die("out of memory");
   int64_t v;
@@ -2209,6 +2471,8 @@ int model_load_dflash(model *m, gguf_file *g) {
   /* DFlash2 has the selector and the convolutions; a v1 drafter has neither */
   d->has_sel = gguf_find(g, "dflash.selector_top_k") != NULL;
   d->has_conv = gguf_find(g, "dflash.conv_kernel_size") != NULL;
+  d->is_causal = gguf_get_int(g, "dflash.is_causal", &v) ? (v != 0) : (m->arch == ARCH_QWEN4 ? 1 : 0);
+  if (getenv("IE_DFLASH_CAUSAL")) d->is_causal = atoi(getenv("IE_DFLASH_CAUSAL")) != 0;
   if (d->has_sel) GI("selector_top_k", d->top_k), GI("selector_rank", d->rank);
   else d->top_k = 16, d->rank = 0; /* the top K for pmin (softmax over it) and the argmax */
   if (d->has_conv) GI("conv_kernel_size", d->kernel), GI("conv_group_size", d->group);
@@ -2224,11 +2488,13 @@ int model_load_dflash(model *m, gguf_file *g) {
   const gguf_kv *tl = gguf_find(g, "dflash.target_layers");
   if (!tl || tl->type != GGUF_ARR || tl->arr_n == 0 || tl->arr_n > 8) ie_die("dflash: no dflash.target_layers");
   d->n_tl = (uint32_t)tl->arr_n;
-  for (uint32_t i = 0; i < d->n_tl; i++) { /* the GGUF ids count the embedding as 0: layer id - 1 */
+  const int tl_off = (m->arch == ARCH_QWEN4) ? (getenv("IE_DF_TL_OFF") ? atoi(getenv("IE_DF_TL_OFF")) : 0) : -1;
+  for (uint32_t i = 0; i < d->n_tl; i++) { /* Qwen4 DFlash2 uses 0-based layer ids [19,23,27,31,35]; IE_DF_TL_OFF=-1 for 1-based */
     int32_t x;
     memcpy(&x, tl->arr_data + 4 * (size_t)i, 4);
-    if (x < 1 || (uint32_t)x > m->n_layer) ie_die("dflash: target layer %d", x);
-    d->tl[i] = (uint32_t)x - 1u;
+    const int32_t li = x + tl_off;
+    if (li < 0 || (uint32_t)li >= m->n_layer) ie_die("dflash: target layer %d (off %d)", x, tl_off);
+    d->tl[i] = (uint32_t)li;
   }
   if (d->dim != m->dim || (d->has_conv && (d->kernel != 2 || !d->group || d->dim % d->group)) || d->hd % 32 || d->hd > 256 ||
       d->top_k > 64 || (d->has_sel && d->rank % 32) || d->block > 16 || d->window + d->block > 4112u /* ie_df_attn DFA_MAX */)
@@ -2272,14 +2538,27 @@ int model_load_dflash(model *m, gguf_file *g) {
 #undef NAME
     mat *gu[2] = {&L->wgate, &L->wup};
     concat_mats(&L->wgu, gu, 2);
+    mat *kv2[2] = {&L->wk, &L->wv};
+    if (concat_mats(&L->wkv, kv2, 2) && L->wq.kind == L->wkv.kind && L->wq.cols == L->wkv.cols &&
+        (L->wkv.kind == MAT_Q8 || L->wkv.kind == MAT_Q4)) {
+      mat kv_dup = L->wkv;
+      const size_t words = L->wkv.kind == MAT_Q4 ? 4u : 8u;
+      const size_t qwb = (size_t)L->wkv.rows * L->wkv.nb * words * 4u;
+      const size_t qsb = (size_t)L->wkv.rows * L->wkv.nb * 2u;
+      kv_dup.qw = ie_alloc(qwb), kv_dup.qs = ie_alloc(qsb);
+      memcpy(kv_dup.qw, L->wkv.qw, qwb), memcpy(kv_dup.qs, L->wkv.qs, qsb);
+      mat *qkv2[2] = {&L->wq, &kv_dup};
+      if (!concat_mats(&L->wqkv, qkv2, 2)) free(kv_dup.qw), free(kv_dup.qs);
+    }
     if (ie_mat_sink) {
-      mat *all[] = {&L->wq, &L->wk, &L->wv, &L->wo, &L->wgate, &L->wup, &L->wdown, &L->wgu, &L->aconv, &L->fconv};
+      mat *all[] = {&L->wq, &L->wk, &L->wv, &L->wqkv, &L->wkv, &L->wo, &L->wgate, &L->wup, &L->wdown, &L->wgu, &L->aconv, &L->fconv};
       const unsigned na = d->has_conv ? sizeof all / sizeof all[0] : sizeof all / sizeof all[0] - 2u;
       for (unsigned i = 0; i < na; i++) ie_mat_sink(all[i]);
     }
   }
   m->df = d;
-  fprintf(stderr, "dflash: %s, %u layers, block %u, window %u, mask %u, target layers", d->has_conv || d->has_sel ? "DFlash2" : "v1",
+  fprintf(stderr, "dflash: %s%s, %u layers, block %u, window %u, mask %u, target layers",
+          d->has_conv || d->has_sel ? "DFlash2" : "v1", d->is_causal ? " (causal)" : "",
           d->n_layer, d->block, d->window, d->mask);
   for (uint32_t i = 0; i < d->n_tl; i++) fprintf(stderr, " %u", d->tl[i]);
   fprintf(stderr, " (%.2f MB)\n", wb / 1e6);
@@ -2708,7 +2987,7 @@ void model_make_df_head(model *m, gguf_file *g) {
   mat *w = &m->df_head;
   memset(w, 0, sizeof *w);
   const char *e = getenv("IE_DFLASH_HEAD");
-  if (!m->df || !m->out_draft.rows || (e && !strcmp(e, "full")) || (m->df->has_sel && !(e && !strcmp(e, "draft")))) return;
+  if (!m->df || !m->out_draft.rows || (e && !strcmp(e, "full")) || (m->arch != ARCH_QWEN4 && m->df->has_sel && !(e && !strcmp(e, "draft")))) return;
   const gguf_tensor *t = gguf_tensor_find(g, "output.weight");
   if (!t) t = need_tensor(g, "token_embd.weight"); /* tied */
   w->kind = MAT_Q8, w->rows = m->out_draft.rows, w->cols = m->dim, w->nb = m->dim / 32;
@@ -3027,6 +3306,9 @@ void model_make_draft_head(model *m, gguf_file *g) {
 }
 
 void model_free(model *m) {
+#ifndef _WIN32
+  ple_warm_join();
+#endif
   free_mat(&m->out_draft);
   free_mat(&m->df_head);
   free_mat(&m->ds_head);
@@ -3048,7 +3330,8 @@ void model_free(model *m) {
   free(m->dv_map);
   if (m->has_mtp) {
     m->n_layer++; /* free the MTP layer with the others */
-    free_mat(&m->eh), free(m->enorm.f), free(m->hnorm.f), free(m->head_norm.f);
+    free_mat(&m->eh), free_mat(&m->eh_h), free(m->enorm.f), free(m->hnorm.f), free(m->head_norm.f);
+    free(m->mtp_hc_norm.f), free_mat(&m->mtp_hc_down), free_mat(&m->mtp_hc_up);
   }
   free_mat(&m->tok);
   free_mat(&m->mtp_tok);
@@ -3080,6 +3363,7 @@ void model_free(model *m) {
     free_mat(&L->hc_adown), free_mat(&L->hc_aup), free_mat(&L->hc_fdown), free_mat(&L->hc_fup);
     free_mat(&L->ple_key), free_mat(&L->ple_val);
     free(L->ple_conv.f), free(L->ple_nkey.f), free(L->ple_nqry.f), free(L->ple_nconv.f);
+    free(L->idx_wqk), free(L->idx_q_norm.f), free(L->idx_k_norm.f);
   }
   free(m->l);
   for (uint32_t i = 0; i < m->n_tokens; i++) free(m->tokens[i]);
@@ -3171,8 +3455,8 @@ static int new_buf(graph *g, const char *name, uint32_t bytes) {
 
 void graph_cap_logits(graph *g) {
   if (g->T <= 16u) return;
-  const int ids[2] = {g->logits, g->mtp_logits};
-  for (int k = 0; k < 2; k++) {
+  const int ids[4] = {g->logits, g->mtp_logits, g->df_logits, g->df_sel};
+  for (int k = 0; k < 4; k++) {
     if (ids[k] < 0) continue;
     buf *b = &g->bufs[ids[k]];
     b->rows = 16u;
@@ -3233,7 +3517,23 @@ static int buf_used_outside(const graph *g, int id, uint32_t lo, uint32_t hi) {
 }
 
 void graph_cap_exp_gu(graph *g, const model *m) {
-  if (!m || m->arch != ARCH_INKLING2) return;
+  if (!m) return;
+  if ((m->arch == ARCH_QWEN4 || m->arch == ARCH_QWEN35) && ie_att_long_ok(m) && !getenv("IE_ATTN")) {
+    /* On GPU, T=1 decode uses ie_attn_dec_f16 (<= 64 splits/kv = 128 WGs) and fallback ie_attn_long
+     * uses lazy b->at_part, so shared scores only needs max(old_ctx splits, 64 * IE_ATL_PSZ) (~1.06 MiB
+     * instead of 153.4 MiB at 1M context). CPU backend never calls graph_cap_exp_gu(). */
+    const uint32_t old_ctx = ie_att_long_min() < g->n_ctx ? ie_att_long_min() : g->n_ctx;
+    const uint32_t old_need = m->n_head * ie_att_max_split(old_ctx) * (m->hd + 2u);
+    const uint32_t dec_need = m->n_head * 64u * IE_ATL_PSZ;
+    const uint32_t gpu_sc = (old_need > dec_need ? old_need : dec_need) * 4u;
+    for (uint32_t i = 0; i < g->n_ops; i++) {
+      if (g->ops[i].kind != OP_ATTN || g->ops[i].c < 0) continue;
+      buf *sb = &g->bufs[g->ops[i].c];
+      if (sb->stride == 0u && sb->size > gpu_sc) sb->size = gpu_sc;
+    }
+    return;
+  }
+  if (m->arch != ARCH_INKLING2) return;
   const char *cap_env = getenv("IE_INK_CAP_EXP_GU");
   if (cap_env && cap_env[0] == '0') return;
   /* R41 (H40): On GPU, OP_REL_ATTN T=1 caps max_sp <= 64 (T>1 uses b->at_part), so shared scores needs at most
@@ -3549,6 +3849,10 @@ static int attn_block(gb *B, const model *m, const layer *L, int x, int xn, int 
       o = emit(B, OP_ROPE_KV, qkv, qkv, qkv), o->n = qd, o->nh = m->n_head, o->kvi = L->kvi;
       o->boff = qd * 4, o->coff = (qd + kvd) * 4;
     }
+    if (m->arch == ARCH_QWEN4 && L->idx_kpool == 4u && L->idx_wqk != NULL && xn >= 0) {
+      op *oq = emit(B, OP_QSA_INDEX, xn, -1, -1);
+      oq->n = m->dim, oq->nh = m->idx_nh, oq->kvi = L->kvi;
+    }
     int att = new_buf(g, "attn", qd * 4);
     const uint32_t sc_cpu = m->n_head * n_ctx, sc_gpu = ie_att_part_floats(m, n_ctx);
     int sc = new_buf_shared(g, "scores", (sc_cpu > sc_gpu ? sc_cpu : sc_gpu) * 4);
@@ -3644,9 +3948,11 @@ static int moe_block(gb *B, const model *m, const layer *L, int x) {
  *   xn[s, d] = rmsnorm(res_hc[s, :], eps) * w_norm[s, d]
  *   lo_inject[0..lr+hc-1] = W_down_inject @ xn_flat (scaled by 1/hc in OP_HC_SILU / OP_HC_COMBINE)
  *   gate[8192] = W_up @ silu(lo / hc)
- *   mixed[d] = (1/hc) * sum_s (xn[s, d] * sigmoid(gate[s, d])) */
+ *   mixed[d] = (1/hc) * sum_s (xn[s, d] * sigmoid(gate[s, d]))
+ * keep: the inputs of the OP_HC_COMBINE just before (qwen4_hc_combine), kept live through the norm: the GPU backend
+ * runs combine and norm as one launch (ie_hc_norm), whose outputs must not take their place. */
 static int qwen4_hc_mix(gb *B, const model *m, int res_hc, const vec *w_norm, const mat *w_down, const mat *w_up,
-                        int need_q8, int *out_q8, int *out_lo_inj) {
+                        int need_q8, int *out_q8, int *out_lo_inj, int keep[7]) { /* r3_tail Pack 4: keep[7] */
   graph *g = B->g;
   const uint32_t dim = m->dim, hc = m->hc_count, hc_dim = m->hc_dim, hc_lr = m->hc_lr;
   const float inv_hc = 1.0f / (float)hc;
@@ -3656,6 +3962,7 @@ static int qwen4_hc_mix(gb *B, const model *m, int res_hc, const vec *w_norm, co
   o = emit(B, OP_GRMSNORM, res_hc, xn_hc, -1);
   o->n = dim, o->nh = hc, o->v = w_norm, o->qo = xn_q8;
   if (xn_q8 >= 0) use_last(B, xn_q8);
+  for (int k = 0; k < 7; k++) use_last(B, keep[k]), keep[k] = -1;
   int lo_inj = matvec(B, w_down, xn_hc, xn_q8, "hc_lo_inj", NULL, -1);
   int lo_silu = new_buf(g, "hc_lo_silu", hc_lr * 4u);
   int lo_q8 = reads_q8(w_up) ? new_buf(g, "hc_lo_q8", (uint32_t)q8_bytes(hc_lr / 32u)) : -1;
@@ -3673,13 +3980,14 @@ static int qwen4_hc_mix(gb *B, const model *m, int res_hc, const vec *w_norm, co
   return mixed;
 }
 
-static int qwen4_hc_combine(gb *B, const model *m, int res_hc, int block_out, int lo_inj) {
+static int qwen4_hc_combine(gb *B, const model *m, int res_hc, int block_out, int lo_inj, int keep[7]) {
   graph *g = B->g;
   int res_next = new_buf(g, "res_hc", m->hc_dim * 4u);
   op *o = emit(B, OP_HC_COMBINE, res_hc, res_next, block_out);
   o->n = m->dim, o->nh = m->hc_count, o->escale = 1.0f / (float)m->hc_count;
   o->gt = lo_inj, o->gtoff = m->hc_lr * 4u;
   use_last(B, lo_inj);
+  keep[0] = res_hc, keep[1] = block_out, keep[2] = lo_inj;
   return res_next;
 }
 
@@ -3711,12 +4019,14 @@ static int qwen4_ple_block(gb *B, const model *m, const layer *L, int res_hc) {
 }
 
 /* qwen4 MoE block: takes HC-mixed hn/hq, returns ffn_out = moe_out + sigmoid(dot(hn, shexp_gate)) * shexp_out (no residual). */
-static int qwen4_moe_block(gb *B, const model *m, const layer *L, int hn, int hq) {
+static int qwen4_moe_block(gb *B, const model *m, const layer *L, int hn, int hq, int *mkeep) {
   graph *g = B->g;
   const uint32_t K = m->n_used, eff = m->eff, dim = m->dim;
   op *o;
   int rl = matvec(B, &L->wr, hn, hq, "router", NULL, -1);
-  int gu = -1, gq = -1, sh_gated = -1;
+  int rt = new_buf(g, "route", 2u * K * 4u);
+  o = emit(B, OP_MOE_ROUTE, rl, rt, -1), o->n = m->n_exp, o->nh = K, o->v = NULL;
+  int gu = -1, gq = -1, sh_raw = -1, sh_gated = -1;
   if (m->sff) {
     if (L->wgu.rows) {
       gu = matvec(B, &L->wgu, hn, hq, "sh_gate_up", NULL, -1);
@@ -3725,18 +4035,17 @@ static int qwen4_moe_block(gb *B, const model *m, const layer *L, int hn, int hq
       matvec_into(B, &L->wgate, hn, hq, gu, 0, "sh_gate", NULL, -1);
       matvec_into(B, &L->wup, hn, hq, gu, m->sff * 4u, "sh_up", NULL, -1);
     }
-    use_last(B, hn), use_last(B, rl);
+    use_last(B, hn);
     o = emit(B, OP_SWIGLU, gu, gu, -1), o->n = m->sff, o->boff = m->sff * 4u;
     gq = reads_q8(&L->wdown) ? fuse_quant(B, m->sff, "sh_mid_q8") : -1;
     use_last(B, hq);
   }
-  int rt = new_buf(g, "route", 2u * K * 4u);
-  o = emit(B, OP_MOE_ROUTE, rl, rt, -1), o->n = m->n_exp, o->nh = K, o->v = NULL;
   if (m->sff) {
-    int sh_raw = matvec(B, &L->wdown, gu, gq, "sh_raw", NULL, -1);
+    sh_raw = matvec(B, &L->wdown, gu, gq, "sh_raw", NULL, -1);
     sh_gated = new_buf(g, "sh_gated", dim * 4u);
     o = emit(B, OP_SHEXP_GATE, sh_raw, sh_gated, hn);
     o->n = dim, o->v = &L->shexp_gate;
+    use_last(B, gu); /* hip.c ie_q4_shexp_down: reads gu while writing sh_gated */
   }
   const uint32_t gstr = 2u * eff * 4u;
   int ye = new_buf(g, "exp_gu", K * gstr);
@@ -3750,27 +4059,50 @@ static int qwen4_moe_block(gb *B, const model *m, const layer *L, int hn, int hq
   int mq = new_buf(g, "exp_mid_q8", K * qstr);
   o = emit(B, OP_MOE_SWIGLU, ye, -1, -1), o->n = eff, o->nh = K, o->astr = gstr, o->bstr = qstr, o->qo = mq;
   use_last(B, mq);
+  if (!(getenv("IE_MOE_HQ_FIX") && getenv("IE_MOE_HQ_FIX")[0] == '0'))
+    use_last(B, hq); /* keep hc_mixed_q8 disjoint from exp_mid_q8 for fused GEMV_EXP+MOE_SWIGLU (all 40 layers) */
   int yd = new_buf(g, "exp_down", K * dim * 4u);
   o = emit(B, OP_GEMV_EXP, mq, yd, rt), o->w = &L->ed, o->n = eff, o->nh = K, o->astr = qstr, o->bstr = dim * 4u;
   if (L->ed.kind == MAT_F32) ie_die("qwen4: f32 down experts are not supported");
   int xo = new_buf(g, "ffn_out", dim * 4u);
   o = emit(B, OP_MOE_SUM, yd, xo, rt), o->n = dim, o->nh = K, o->res = sh_gated;
   if (sh_gated >= 0) use_last(B, sh_gated);
+  if (sh_raw >= 0) use_last(B, sh_raw);
+  use_last(B, mq); /* hip.c ie_gexp_dnl: the down GEMV's workgroups still read it while the sums are written */
+  if (mkeep && !(getenv("IE_MOE_HC_KEEP") && getenv("IE_MOE_HC_KEEP")[0] == '0')) {
+    mkeep[0] = yd; mkeep[1] = rt; mkeep[2] = sh_raw; mkeep[3] = sh_gated;
+  }
   return xo;
 }
 
-static int qwen4_build(gb *B, const model *m, uint32_t n_ctx, int x, int *out_xq) {
+static int qwen4_build(gb *B, const model *m, uint32_t n_ctx, int x, int *out_xq, int *out_res_hc) {
   graph *g = B->g;
   const uint32_t dim = m->dim;
   int res_hc = new_buf(g, "res_hc", m->hc_dim * 4u);
   op *o = emit(B, OP_HC_INIT, x, res_hc, -1);
   o->n = dim, o->nh = m->hc_count;
+  int keep[7] = {-1, -1, -1, -1, -1, -1, -1};
   for (uint32_t l = 0; l < m->n_layer; l++) {
     const layer *L = &m->l[l];
     B->layer = (int)l;
-    if (L->has_ple) res_hc = qwen4_ple_block(B, m, L, res_hc);
+    if (L->has_ple) {
+      res_hc = qwen4_ple_block(B, m, L, res_hc);
+      for (int kk = 0; kk < 7; kk++) keep[kk] = -1;
+    }
     int attn_q8 = -1, attn_lo = -1;
-    int attn_in = qwen4_hc_mix(B, m, res_hc, &L->hc_anorm, &L->hc_adown, &L->hc_aup, layer_in_q8(L), &attn_q8, &attn_lo);
+    int attn_in =
+        qwen4_hc_mix(B, m, res_hc, &L->hc_anorm, &L->hc_adown, &L->hc_aup, layer_in_q8(L), &attn_q8, &attn_lo, keep);
+    if (g->df_feat >= 0 && m->df) {
+      const char *te = getenv("IE_DF_TAP");
+      const int tap_mode = te ? atoi(te) : 2; /* 2: attn_in of layer tl[j]+1 (SGLang PR #55182) */
+      if (tap_mode == 2) {
+        for (uint32_t j = 0; j < m->df->n_tl; j++)
+          if (m->df->tl[j] + 1u == l) {
+            op *od = emit(B, OP_COPY, attn_in, g->df_feat, -1);
+            od->n = dim, od->boff = j * dim * 4u;
+          }
+      }
+    }
     int attn_out;
     if (L->rec) {
       const uint32_t inner = m->n_vh * m->sd, cd = m->conv_dim;
@@ -3789,15 +4121,49 @@ static int qwen4_build(gb *B, const model *m, uint32_t n_ctx, int x, int *out_xq
     } else {
       attn_out = attn_block(B, m, L, -1, attn_in, attn_q8, n_ctx);
     }
-    res_hc = qwen4_hc_combine(B, m, res_hc, attn_out, attn_lo);
+    res_hc = qwen4_hc_combine(B, m, res_hc, attn_out, attn_lo, keep);
 
     int ffn_q8 = -1, ffn_lo = -1;
-    int ffn_in = qwen4_hc_mix(B, m, res_hc, &L->hc_fnorm, &L->hc_fdown, &L->hc_fup, 1, &ffn_q8, &ffn_lo);
-    int ffn_out = qwen4_moe_block(B, m, L, ffn_in, ffn_q8);
-    res_hc = qwen4_hc_combine(B, m, res_hc, ffn_out, ffn_lo);
+    int ffn_in = qwen4_hc_mix(B, m, res_hc, &L->hc_fnorm, &L->hc_fdown, &L->hc_fup, 1, &ffn_q8, &ffn_lo, keep);
+    int ffn_out = qwen4_moe_block(B, m, L, ffn_in, ffn_q8, keep + 3);
+    res_hc = qwen4_hc_combine(B, m, res_hc, ffn_out, ffn_lo, keep);
+    if (g->df_feat >= 0 && m->df) {
+      const char *te = getenv("IE_DF_TAP");
+      const int tap_mode = te ? atoi(te) : 2; /* 2: next attn_in (above), 0: mean(res_hc), 1: stream 0, 3: out_hc_mix */
+      for (uint32_t j = 0; j < m->df->n_tl; j++) {
+        if (m->df->tl[j] == l) {
+          if (tap_mode == 1) {
+            op *od = emit(B, OP_COPY, res_hc, g->df_feat, -1);
+            od->n = dim, od->boff = j * dim * 4u;
+          } else if (tap_mode == 3) {
+            int kt[7] = {-1, -1, -1, -1, -1, -1, -1};
+            int collapsed = qwen4_hc_mix(B, m, res_hc, &m->out_hc_norm, &m->out_hc_down, &m->out_hc_up, 0, NULL, NULL, kt);
+            op *od = emit(B, OP_COPY, collapsed, g->df_feat, -1);
+            od->n = dim, od->boff = j * dim * 4u;
+          } else if (tap_mode == 0) {
+            op *od = emit(B, OP_HC_MEAN, res_hc, g->df_feat, -1);
+            od->n = dim, od->nh = m->hc_count, od->boff = j * dim * 4u;
+          }
+        }
+      }
+    }
   }
   B->layer = -1;
-  return qwen4_hc_mix(B, m, res_hc, &m->out_hc_norm, &m->out_hc_down, &m->out_hc_up, reads_q8(&m->out), out_xq, NULL);
+  if (out_res_hc) *out_res_hc = res_hc;
+  int out_x = qwen4_hc_mix(B, m, res_hc, &m->out_hc_norm, &m->out_hc_down, &m->out_hc_up, reads_q8(&m->out), out_xq, NULL,
+                           keep);
+  if (g->df_feat >= 0 && m->df) {
+    const char *te = getenv("IE_DF_TAP");
+    const int tap_mode = te ? atoi(te) : 2;
+    if (tap_mode == 2) {
+      for (uint32_t j = 0; j < m->df->n_tl; j++)
+        if (m->df->tl[j] + 1u == m->n_layer) {
+          op *od = emit(B, OP_COPY, out_x, g->df_feat, -1);
+          od->n = dim, od->boff = j * dim * 4u;
+        }
+    }
+  }
+  return out_x;
 }
 
 /* The DFlash ops (see model.h): the context section, then the block. */
@@ -3822,56 +4188,75 @@ static void df_build(gb *B, const model *m) {
   int cq = fuse_quant(B, dim, "df_ctxn_q8");
   for (uint32_t il = 0; il < d->n_layer; il++) {
     const df_layer *L = &d->l[il];
-    int kv = new_buf(g, "df_kv", 2 * kvd * 4);
-    matvec_into(B, &L->wk, cn, cq, kv, 0, "df_k", NULL, -1);
-    matvec_into(B, &L->wv, cn, cq, kv, kvd * 4, "df_v", NULL, -1);
-    use_last(B, cn), use_last(B, cq);
+    int kv;
+    if (L->wkv.rows) {
+      kv = matvec(B, &L->wkv, cn, cq, "df_kv", NULL, -1);
+    } else {
+      kv = new_buf(g, "df_kv", 2 * kvd * 4);
+      matvec_into(B, &L->wk, cn, cq, kv, 0, "df_k", NULL, -1);
+      matvec_into(B, &L->wv, cn, cq, kv, kvd * 4, "df_v", NULL, -1);
+      use_last(B, cn), use_last(B, cq);
+    }
     o = emit(B, OP_DF_QKV, kv, -1, -1), o->n = kvd, o->nh = 0, o->nv = &L->k_norm, o->layer = (int)il;
   }
   g->i_dfb = g->n_ops;
+  const uint32_t df_b0 = g->n_bufs;
   int h = new_buf(g, "df_h", dim * 4);
   emit(B, OP_EMBED, h, -1, -1)->n = dim;
+  int prev_ob = -1, prev_dyn = -1, prev_res = -1;
   for (uint32_t il = 0; il < d->n_layer; il++) {
     const df_layer *L = &d->l[il];
     /* attention */
     int xn = new_buf(g, "df_xn", dim * 4);
     o = emit(B, OP_RMSNORM, h, xn, -1), o->n = dim, o->v = &L->attn_norm;
     int xq = fuse_quant(B, dim, "df_xn_q8");
+    if (prev_ob >= 0) use_last(B, prev_ob), use_last(B, prev_dyn), use_last(B, prev_res), prev_ob = prev_dyn = prev_res = -1;
     int dyn = -1, xc = xn, xcq = xq;
     if (d->has_conv) {
       dyn = matvec(B, &L->aconv, xn, xq, "df_dyn", NULL, -1);
       xc = new_buf(g, "df_xc", dim * 4);
       o = emit(B, OP_DF_CONV, xn, xc, dyn), o->n = dim, o->nh = 0, o->v = &L->aconv_base;
       xcq = quant(B, xc, dim, "df_xc_q8");
+      use_last(B, xn);
     }
-    int qkv = new_buf(g, "df_qkv", (qd + 2 * kvd) * 4);
-    matvec_into(B, &L->wq, xc, xcq, qkv, 0, "df_q", NULL, -1);
-    matvec_into(B, &L->wk, xc, xcq, qkv, qd * 4, "df_k", NULL, -1);
-    matvec_into(B, &L->wv, xc, xcq, qkv, (qd + kvd) * 4, "df_v", NULL, -1);
-    use_last(B, xc), use_last(B, xcq);
+    int qkv;
+    if (L->wqkv.rows) {
+      qkv = matvec(B, &L->wqkv, xc, xcq, "df_qkv", NULL, -1);
+    } else {
+      qkv = new_buf(g, "df_qkv", (qd + 2 * kvd) * 4);
+      matvec_into(B, &L->wq, xc, xcq, qkv, 0, "df_q", NULL, -1);
+      matvec_into(B, &L->wk, xc, xcq, qkv, qd * 4, "df_k", NULL, -1);
+      matvec_into(B, &L->wv, xc, xcq, qkv, (qd + kvd) * 4, "df_v", NULL, -1);
+      use_last(B, xc), use_last(B, xcq);
+    }
     o = emit(B, OP_DF_QKV, qkv, -1, -1), o->n = qd, o->nh = d->n_head, o->v = &L->q_norm, o->nv = &L->k_norm, o->layer = (int)il;
     int att = new_buf(g, "df_att", qd * 4);
     o = emit(B, OP_DF_ATTN, qkv, att, -1), o->n = qd, o->nh = d->n_head, o->layer = (int)il;
     int aq = quant(B, att, qd, "df_att_q8");
+    use_last(B, qkv);
     int h2;
     if (d->has_conv) {
       int ob = matvec(B, &L->wo, att, aq, "df_o", NULL, -1);
       h2 = new_buf(g, "df_h", dim * 4);
       o = emit(B, OP_DF_CONV, ob, h2, dyn), o->n = dim, o->nh = 1, o->v = &L->aconv_base, o->res = h;
-    } else
+      prev_ob = ob, prev_dyn = dyn, prev_res = h;
+    } else {
       h2 = matvec(B, &L->wo, att, aq, "df_h", NULL, h); /* h + wo att */
-    use_last(B, h);
+      use_last(B, h);
+    }
     h = h2;
     /* FFN */
     xn = new_buf(g, "df_xn", dim * 4);
     o = emit(B, OP_RMSNORM, h, xn, -1), o->n = dim, o->v = &L->ffn_norm;
     xq = fuse_quant(B, dim, "df_xn_q8");
+    if (prev_ob >= 0) use_last(B, prev_ob), use_last(B, prev_dyn), use_last(B, prev_res), prev_ob = prev_dyn = prev_res = -1;
     xc = xn, xcq = xq;
     if (d->has_conv) {
       dyn = matvec(B, &L->fconv, xn, xq, "df_dyn", NULL, -1);
       xc = new_buf(g, "df_xc", dim * 4);
       o = emit(B, OP_DF_CONV, xn, xc, dyn), o->n = dim, o->nh = 0, o->v = &L->fconv_base;
       xcq = quant(B, xc, dim, "df_xc_q8");
+      use_last(B, xn);
     }
     int gu;
     if (L->wgu.rows) {
@@ -3889,19 +4274,28 @@ static void df_build(gb *B, const model *m) {
       int dn = matvec(B, &L->wdown, gu, gq, "df_down", NULL, -1);
       h2 = new_buf(g, "df_h", dim * 4);
       o = emit(B, OP_DF_CONV, dn, h2, dyn), o->n = dim, o->nh = 1, o->v = &L->fconv_base, o->res = h;
-    } else
+      prev_ob = dn, prev_dyn = dyn, prev_res = h;
+    } else {
       h2 = matvec(B, &L->wdown, gu, gq, "df_h", NULL, h); /* h + down(swiglu) */
-    use_last(B, h);
+      use_last(B, h);
+    }
     h = h2;
   }
   int hn = new_buf(g, "df_out", dim * 4);
   o = emit(B, OP_RMSNORM, h, hn, -1), o->n = dim, o->v = &d->out_norm;
   int hq = fuse_quant(B, dim, "df_out_q8");
+  if (prev_ob >= 0) use_last(B, prev_ob), use_last(B, prev_dyn), use_last(B, prev_res);
   /* the output matrix (all tokens; one launch for the block): df_head (Q8_0, the draft vocabulary) or the target's.
    * Not the MTP draft head itself: MAT_Q4 has no multi-token GEMV, so a block read it once per row (slower) */
   g->df_logits = matvec(B, m->df_head.rows ? &m->df_head : &m->out, hn, hq, "df_logits", NULL, -1);
   g->df_sel = d->has_sel ? matvec(B, &d->sel_h, hn, hq, "df_sel", NULL, -1) : -1;
   use_last(B, hn), use_last(B, hq);
+  if (g->T > 16u) {
+    for (uint32_t bi = df_b0; bi < g->n_bufs; bi++) {
+      buf *bf = &g->bufs[bi];
+      if (!bf->rows || bf->rows > 16u) bf->rows = 16u, bf->size = bf->stride * 16u;
+    }
+  }
 }
 
 /* Ripple block (ricursive), see ricursive_layer: PeriNorm, value residual,
@@ -4319,7 +4713,7 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
   g->ple_emb = m->n_ple ? new_buf(g, "ple_emb", m->ple_dim * 4u) : -1;
   gb B = {.g = g, .cap_ops = 0, .layer = -1, .m = m};
   uint32_t dim = m->dim;
-  if (mtp && !m->has_mtp && !m->df && !m->ds) ie_die("the model has no MTP head");
+  if (mtp && !m->has_mtp && !m->df && !m->ds && m->arch != ARCH_QWEN4) ie_die("the model has no MTP head");
   if (mtp && m->had_bs && (m->df || m->ds)) ie_die("DFlash/DSpark drafts are not supported with Hadamard-rotated weights yet");
   const int df = mtp && m->df;
   const int ds = mtp && m->ds;
@@ -4334,9 +4728,9 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
   const int x0 = x;                  /* Ripple: the embedding row every layer mixes into v */
   /* the norm of layer 0; the later norms are fused into the residual GEMVs */
   B.layer = 0;
-  int xn = -1, xq = -1;
+  int xn = -1, xq = -1, q4_res_hc = -1;
   if (q4) {
-    xn = qwen4_build(&B, m, n_ctx, x, &xq);
+    xn = qwen4_build(&B, m, n_ctx, x, &xq, &q4_res_hc);
   } else if (ink) {
     int blocks_buf = -1;
     uint32_t n_blk = 0;
@@ -4418,10 +4812,62 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
   }
   g->argmax = new_buf(g, "argmax", 8); /* [index, probability (float bits)] */
   emit(&B, OP_ARGMAX, g->logits, g->argmax, -1)->n = v_unpad;
-  g->h_out = xn;
+  g->h_out = q4 ? q4_res_hc : xn;
   g->n_main = g->n_ops;
 
-  if (mtp && m->has_mtp) { /* the MTP head (see model.h); a DFlash drafter alone has none */
+  if (mtp && m->has_mtp && q4) { /* Qwen4 MTP head (blk.40): 4-stream HC full-attn + 256-exp MoE */
+    const layer *L = &m->l[m->n_layer];
+    B.layer = (int)m->n_layer;
+    g->mtp_h = new_buf(g, "mtp_h", m->hc_dim * 4u);
+    int e = new_buf(g, "mtp_e", dim * 4u);
+    o = emit(&B, OP_EMBED, e, -1, -1), o->n = dim;
+    int en = new_buf(g, "mtp_en", dim * 4u);
+    int enq = reads_q8(&m->eh) ? new_buf(g, "mtp_en_q8", (uint32_t)q8_bytes(dim / 32u)) : -1;
+    o = emit(&B, OP_RMSNORM, e, en, -1), o->n = dim, o->v = &m->enorm, o->qo = enq;
+    if (enq >= 0) use_last(&B, enq);
+    int e2 = matvec(&B, &m->eh, en, enq, "mtp_e2", NULL, -1);
+    int hn = new_buf(g, "mtp_hn", m->hc_dim * 4u);
+    o = emit(&B, OP_RMSNORM, g->mtp_h, hn, -1), o->n = m->hc_dim, o->v = &m->hnorm;
+    int Rm = new_buf(g, "mtp_res_hc", m->hc_dim * 4u);
+    const int eh_q8 = reads_q8(&m->eh_h);
+    for (uint32_t c = 0; c < m->hc_count; c++) {
+      int hq_c = -1;
+      if (eh_q8) {
+        hq_c = new_buf(g, "mtp_hn_q8", (uint32_t)q8_bytes(dim / 32u));
+        op *oq = emit(&B, OP_QUANT, hn, hq_c, -1);
+        oq->n = dim, oq->aoff = c * dim * 4u;
+      }
+      matvec_into(&B, &m->eh_h, hn, hq_c, Rm, c * dim * 4u, "mtp_h2", NULL, e2);
+      if (!eh_q8) g->ops[g->n_ops - 1u].aoff = c * dim * 4u;
+    }
+    use_last(&B, e2), use_last(&B, hn);
+    int keep[7] = {-1, -1, -1, -1, -1, -1, -1};
+    int attn_q8 = -1, attn_lo = -1;
+    int attn_in = qwen4_hc_mix(&B, m, Rm, &L->hc_anorm, &L->hc_adown, &L->hc_aup, layer_in_q8(L), &attn_q8, &attn_lo, keep);
+    int attn_out = attn_block(&B, m, L, -1, attn_in, attn_q8, n_ctx);
+    Rm = qwen4_hc_combine(&B, m, Rm, attn_out, attn_lo, keep);
+    int ffn_q8 = -1, ffn_lo = -1;
+    int ffn_in = qwen4_hc_mix(&B, m, Rm, &L->hc_fnorm, &L->hc_fdown, &L->hc_fup, 1, &ffn_q8, &ffn_lo, keep);
+    int ffn_out = qwen4_moe_block(&B, m, L, ffn_in, ffn_q8, NULL);
+    Rm = qwen4_hc_combine(&B, m, Rm, ffn_out, ffn_lo, keep);
+    g->mtp_g = Rm;
+    B.layer = -1;
+    g->i_mtp_head = g->n_ops;
+    g->i_mtp_kv = g->i_mtp_head;
+    for (uint32_t i = g->n_main; i < g->i_mtp_head; i++) {
+      const int k = g->ops[i].kind;
+      if (k == OP_QKN_ROPE_KV || k == OP_ROPE_KV || k == OP_KV) {
+        g->i_mtp_kv = i + 1u;
+        break;
+      }
+    }
+    const mat *md = m->out_draft.rows ? &m->out_draft : &m->out;
+    int head_q8 = -1, keep_h[7] = {-1, -1, -1, -1, -1, -1, -1};
+    int head_x = qwen4_hc_mix(&B, m, g->mtp_g, &m->mtp_hc_norm, &m->mtp_hc_down, &m->mtp_hc_up, reads_q8(md), &head_q8, NULL, keep_h);
+    g->mtp_logits = matvec(&B, md, head_x, head_q8, "mtp_logits", NULL, -1);
+    g->mtp_argmax = new_buf(g, "mtp_argmax", 8);
+    emit(&B, OP_ARGMAX, g->mtp_logits, g->mtp_argmax, -1)->n = md->rows;
+  } else if (mtp && m->has_mtp) { /* the MTP head (see model.h); a DFlash drafter alone has none */
     const layer *L = &m->l[m->n_layer];
     B.layer = (int)m->n_layer;
     g->mtp_h = new_buf(g, "mtp_h", dim * 4);
@@ -4487,10 +4933,10 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
   if (!(db && db[0] == '0') && !(dmp && dmp[0] != '0')) {
     for (uint32_t i = 0; i < g->n_ops; i++) {
       op *p = &g->ops[i];
-      if (p->kind != OP_RMSNORM && p->kind != OP_SWIGLU && p->kind != OP_GDN && p->kind != OP_ATTN) continue;
-      if (p->qo < 0 || p->b < 0 || p->nv != NULL) continue;
-      if (p->kind != OP_SWIGLU && p->boff != 0) continue;
-      const int b = p->b;
+      if (p->kind != OP_RMSNORM && p->kind != OP_SWIGLU && p->kind != OP_MOE_SWIGLU && p->kind != OP_GDN && p->kind != OP_ATTN) continue;
+      const int b = p->kind == OP_MOE_SWIGLU ? p->a : p->b;
+      if (p->qo < 0 || b < 0 || p->nv != NULL) continue;
+      if (p->kind != OP_SWIGLU && p->kind != OP_MOE_SWIGLU && p->boff != 0) continue;
       if (b == x0 || b == g->x) continue;
       int kept = 0;
       for (unsigned k = 0; k < sizeof keep / sizeof keep[0]; k++)
@@ -4561,19 +5007,28 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
   }
   for (uint32_t i = 0; i < nkv; i++) g->kv_off[i] = g->kv_total, g->kv_total += g->kv_len[i];
 
-  /* RoPE tables: theta_i = pos * base^(-2i/n_rot), i < n_rot / 2 */
-  uint32_t h2 = m->n_rot / 2;
-  g->rope_cos = ie_alloc((size_t)n_ctx * h2 * 4);
-  g->rope_sin = ie_alloc((size_t)n_ctx * h2 * 4);
+  /* RoPE tables: defer above 16K when GPU on-the-fly RoPE may be used (saves 268 MB + 33.5M trig calls at 1M). */
+  const char *rotf = getenv("IE_ROPE_OTF");
+  const int defer_rope = (n_ctx > 16384u) && !(rotf && rotf[0] == '0') &&
+                         m->arch != ARCH_FLINT && m->arch != ARCH_RICURSIVE;
+  if (!defer_rope) graph_ensure_rope(g, m);
+}
+
+void graph_ensure_rope(graph *g, const model *m) {
+  if (!g || !m || g->rope_cos != NULL) return;
+  const uint32_t h2 = m->n_rot / 2u;
+  const uint32_t n_ctx = g->n_ctx;
+  g->rope_cos = ie_alloc((size_t)n_ctx * h2 * 4u);
+  g->rope_sin = ie_alloc((size_t)n_ctx * h2 * 4u);
   double *inv_freq = h2 ? malloc((size_t)h2 * sizeof(double)) : NULL;
-  if (h2 && !inv_freq) ie_die("graph_build: out of memory");
+  if (h2 && !inv_freq) ie_die("graph_ensure_rope: out of memory");
   for (uint32_t i = 0; i < h2; i++)
     inv_freq[i] = pow((double)m->rope_base, -2.0 * (double)i / (double)m->n_rot);
   for (uint32_t p = 0; p < n_ctx; p++)
     for (uint32_t i = 0; i < h2; i++) {
       double th = (double)p * inv_freq[i];
-      g->rope_cos[p * h2 + i] = (float)cos(th);
-      g->rope_sin[p * h2 + i] = (float)sin(th);
+      g->rope_cos[(size_t)p * h2 + i] = (float)cos(th);
+      g->rope_sin[(size_t)p * h2 + i] = (float)sin(th);
     }
   free(inv_freq);
 }
