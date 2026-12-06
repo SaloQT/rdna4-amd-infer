@@ -402,6 +402,56 @@ void model_ple_gather(const model *m, const uint32_t *toks, uint32_t pos, uint32
       dequant_raw(m->ple_type, m->ple_data + rows[h] * rb, "per_layer_token_embd.weight", 0, hd, dst + (size_t)h * hd);
   }
 }
+static void ple_rows_tree(const model *m, const uint32_t *hist, const uint32_t *tree_toks, const unsigned char *tr_tab,
+                          uint32_t pos, uint32_t t, uint64_t *rows) {
+  const uint32_t ngram = m->ple_ngram, hpn = m->ple_hpn, eos = m->ple_eos;
+  const uint32_t dep = tr_tab[t]; /* TR_DEP == 0 */
+  const unsigned char *path = tr_tab + 16u + 16u * t; /* TR_PATH == 16 */
+  uint32_t ctx[8];
+  ctx[0] = tree_toks[t];
+  int cut = 0;
+  for (uint32_t s = 1; s < ngram; s++) {
+    uint32_t tok = eos;
+    if (!cut) {
+      if (s <= dep) tok = tree_toks[path[dep - s]];
+      else if (pos + dep >= s) tok = hist[pos + dep - s];
+      else cut = 1;
+      if (tok == eos) cut = 1;
+    }
+    ctx[s] = cut ? eos : tok;
+  }
+  for (uint32_t n = 2; n <= ngram; n++) {
+    const uint32_t base = (n - 2u) * hpn;
+    uint64_t mixed = (uint64_t)ctx[0] * m->ple_mult[0];
+    for (uint32_t j = 1; j < n; j++) mixed ^= (uint64_t)ctx[j] * m->ple_mult[j];
+    for (uint32_t g = 0; g < hpn; g++) rows[base + g] = (mixed % m->ple_head_vocab[base + g]) + m->ple_head_off[base + g];
+  }
+}
+
+void model_ple_gather_tree(const model *m, const uint32_t *hist, const uint32_t *tree_toks, const unsigned char *tr_tab,
+                           uint32_t pos, uint32_t T, float *out, uint32_t out_stride_f) {
+  if (!m->n_ple || !m->ple_data) return;
+  const uint32_t hd = m->ple_hd, nh = m->ple_n_heads, rb = m->ple_row_bytes;
+  uint64_t rows[32];
+#ifndef _WIN32
+  if (T > 1u) {
+    const uintptr_t pg = 4096u;
+    for (uint32_t t = 0; t < T; t++) {
+      ple_rows_tree(m, hist, tree_toks, tr_tab, pos, t, rows);
+      for (uint32_t h = 0; h < nh; h++) {
+        const uintptr_t a = (uintptr_t)(m->ple_data + rows[h] * rb), a0 = a & ~(pg - 1u);
+        madvise((void *)a0, a + rb - a0, MADV_WILLNEED);
+      }
+    }
+  }
+#endif
+  for (uint32_t t = 0; t < T; t++) {
+    ple_rows_tree(m, hist, tree_toks, tr_tab, pos, t, rows);
+    float *dst = out + (size_t)t * out_stride_f;
+    for (uint32_t h = 0; h < nh; h++)
+      dequant_raw(m->ple_type, m->ple_data + rows[h] * rb, "per_layer_token_embd.weight", 0, hd, dst + (size_t)h * hd);
+  }
+}
 
 /* A Hadamard-latent token embedding (prism.hadamard.inverse_weight_names): load_mat_src folds h = D (H z) into the
  * rows it loads with emb == 1, with this sign vector (width dim) and block size. Set by model_load_lora for the

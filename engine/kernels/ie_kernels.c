@@ -13819,6 +13819,82 @@ KERNEL ie_hc_norm_rn_f4_nt(const G float *a, const G float *c, const G float *in
  * quantizes silu(lo * sescale) into LDS (ie_hc_silu); the row sums follow the order of ie_gemv_q8q8's wave tree
  * (lane 0 of each group adds ((a0 + a4) + (a2 + a6)) + ((a1 + a5) + (a3 + a7)), as lane 0 of the full tree does
  * when only lanes 0-7 hold blocks); then the mix (ie_hc_mix), and wave 0 writes the 32 results and their Q8 block. */
+
+/* decode-mk: 4-WG/token temporal f32x4 HC combine + RMSNorm + Q8_0 quant for small T=2..16 (IE_HC_NORM_T8=1).
+ * Grid (HC_NH, T) = (4, 8) = 32 WGs across 20 WGPs (4x parallelism vs 8 WGs, 1 lbarrier vs 4),
+ * temporal loads/stores keep 256 KB res_next 100% hot in L2/MALL! 0-ULP BITWISE EXACT vs ie_hc_norm_rn_f4! */
+KERNEL ie_hc_norm_rn_f4_s(const G float *a, const G float *c, const G float *inj, float escale, G float *res_next,
+                          const G float *nw, G float *xn, G u8 *xq, float eps, u32 as, u32 cs, u32 is, u32 rs, u32 xs,
+                          u32 qs) {
+  a = TOKC(a, as);
+  c = c ? TOKC(c, cs) : c;
+  inj = TOKC(inj, is);
+  res_next = TOK(res_next, rs);
+  xn = TOK(xn, xs);
+  xq = TOK(xq, qs);
+
+  const u32 s = wgid(), t0 = tid(), wid = t0 >> 5, l = lane();
+  const u32 g = l >> 2, ii = l & 3u;
+  const u32 b = wid * 8u + g;       /* Q8 block 0..63 within stream */
+  const u32 e0 = b * 32u + 8u * ii; /* element offset 0..2040 within stream (8-elem aligned) */
+
+  const float ws = c ? 2.0f * sigmoidf(inj[s] * escale) : 0.0f;
+  const G f32x4 *ap = (const G f32x4 *)(a + s * HC_N + e0);
+  const f32x4 a0 = ap[0], a1 = ap[1];
+  f32x4 v0 = a0, v1 = a1;
+  if (c) {
+    const G f32x4 *cp = (const G f32x4 *)(c + e0);
+    v0 = a0 + cp[0] * ws;
+    v1 = a1 + cp[1] * ws;
+    G f32x4 *rp = (G f32x4 *)(res_next + s * HC_N + e0);
+    rp[0] = v0;
+    rp[1] = v1;
+  }
+  float ss = v0.x * v0.x + v0.y * v0.y + v0.z * v0.z + v0.w * v0.w
+           + v1.x * v1.x + v1.y * v1.y + v1.z * v1.z + v1.w * v1.w;
+  ss = wave_sum_all(ss);
+  if (l == 0u) q4_red[wid] = ss;
+  lbarrier();
+  const float tot = ((q4_red[0] + q4_red[1]) + (q4_red[2] + q4_red[3]))
+                  + ((q4_red[4] + q4_red[5]) + (q4_red[6] + q4_red[7]));
+  const float r = 1.0f / __builtin_sqrtf(tot * (1.0f / (float)HC_N) + eps);
+  if (t0 == 0u) xn[s] = r;
+
+  const G f32x4 *np = (const G f32x4 *)(nw + s * HC_N + e0);
+  const f32x4 y0 = (v0 * r) * np[0];
+  const f32x4 y1 = (v1 * r) * np[1];
+
+  float am = __builtin_fmaxf(__builtin_fmaxf(__builtin_fabsf(y0.x), __builtin_fabsf(y0.y)),
+                             __builtin_fmaxf(__builtin_fabsf(y0.z), __builtin_fabsf(y0.w)));
+  am = __builtin_fmaxf(am, __builtin_fmaxf(__builtin_fmaxf(__builtin_fabsf(y1.x), __builtin_fabsf(y1.y)),
+                                           __builtin_fmaxf(__builtin_fabsf(y1.z), __builtin_fabsf(y1.w))));
+  am = __builtin_fmaxf(am, I2F(__builtin_amdgcn_update_dpp(F2I(am), F2I(am), 0xB1, 0xF, 0xF, false)));
+  am = __builtin_fmaxf(am, I2F(__builtin_amdgcn_update_dpp(F2I(am), F2I(am), 0x4E, 0xF, 0xF, false)));
+  const float d = am / 127.0f;
+  const float inv_d = d != 0.0f ? (1.0f / d) : 0.0f;
+
+  int q0 = (int)__builtin_roundf(y0.x * inv_d); q0 = q0 > 127 ? 127 : (q0 < -127 ? -127 : q0);
+  int q1 = (int)__builtin_roundf(y0.y * inv_d); q1 = q1 > 127 ? 127 : (q1 < -127 ? -127 : q1);
+  int q2 = (int)__builtin_roundf(y0.z * inv_d); q2 = q2 > 127 ? 127 : (q2 < -127 ? -127 : q2);
+  int q3 = (int)__builtin_roundf(y0.w * inv_d); q3 = q3 > 127 ? 127 : (q3 < -127 ? -127 : q3);
+  int q4 = (int)__builtin_roundf(y1.x * inv_d); q4 = q4 > 127 ? 127 : (q4 < -127 ? -127 : q4);
+  int q5 = (int)__builtin_roundf(y1.y * inv_d); q5 = q5 > 127 ? 127 : (q5 < -127 ? -127 : q5);
+  int q6 = (int)__builtin_roundf(y1.z * inv_d); q6 = q6 > 127 ? 127 : (q6 < -127 ? -127 : q6);
+  int q7 = (int)__builtin_roundf(y1.w * inv_d); q7 = q7 > 127 ? 127 : (q7 < -127 ? -127 : q7);
+
+  const u32 lo4 = ((u32)(u8)(i8)q0) | (((u32)(u8)(i8)q1) << 8) | (((u32)(u8)(i8)q2) << 16) | (((u32)(u8)(i8)q3) << 24);
+  const u32 hi4 = ((u32)(u8)(i8)q4) | (((u32)(u8)(i8)q5) << 8) | (((u32)(u8)(i8)q6) << 16) | (((u32)(u8)(i8)q7) << 24);
+  const unsigned long long pack8 = ((unsigned long long)hi4 << 32) | (unsigned long long)lo4;
+  const u32 sb = s * 64u + b;
+  *(G unsigned long long *)(xq + sb * 32u + 8u * ii) = pack8;
+
+  u32 asum = (u32)(q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7);
+  asum += (u32)__builtin_amdgcn_update_dpp((int)asum, (int)asum, 0xB1, 0xF, 0xF, false);
+  asum += (u32)__builtin_amdgcn_update_dpp((int)asum, (int)asum, 0x4E, 0xF, 0xF, false);
+  if (ii == 0u) ((G float *)(xq + 32u * 256u))[sb] = d;
+  if (ii == 1u) ((G u32 *)(xq + 36u * 256u))[sb] = asum;
+}
+
 KERNEL ie_hc_post(const G float *lo, float sescale, const G u32 *qw, const G f16 *qs, const G float *xn,
                   G float *mixed, G u8 *mq, float mescale, u32 n) {
   const u32 t0 = tid(), wid = t0 >> 5, l = lane();
@@ -13989,6 +14065,30 @@ KERNEL ie_ple_conv(const G float *a, const G float *c, const G float *res, const
   }
   const u32 t0 = T > 32u ? T - 32u : 0u;
   for (u32 t = t0; t < T; t++)
+    ring[(unsigned long)((pos + t) & 31u) * n + ch] = a[(unsigned long)t * as + ch];
+}
+/* Tree-aware PLE dilated causal depthwise conv1d (kern=4, dilation=dil) + SiLU + res + gated: grid ((n+255)/256, 1), block 256. */
+KERNEL ie_ple_conv_tr(const G float *a, const G float *c, const G float *res, const G float *w, G float *ring, G float *b,
+                      u32 n, u32 dil, u32 pos, u32 T, u32 as, u32 cs, u32 rs, u32 bs, const G u8 *tr) {
+  const u32 ch = wgid() * NT + tid();
+  if (ch >= n) return;
+  const float w0 = w[ch * 4u + 0u], w1 = w[ch * 4u + 1u], w2 = w[ch * 4u + 2u], w3 = w[ch * 4u + 3u];
+  for (u32 t = 0; t < T; t++) {
+    const u32 dep = tr[TR_DEP + t];
+    const u32 p = pos + dep;
+    float x[4];
+    for (u32 k = 0; k < 4u; k++) {
+      const u32 lag = (3u - k) * dil;
+      if (lag == 0u) x[k] = a[(unsigned long)t * as + ch];
+      else if (lag <= dep) x[k] = a[(unsigned long)tr[TR_PATH + 16u * t + (dep - lag)] * as + ch];
+      else if (p >= lag) x[k] = ring[(unsigned long)((p - lag) & 31u) * n + ch];
+      else x[k] = 0.0f;
+    }
+    const float acc = w0 * x[0] + w1 * x[1] + w2 * x[2] + w3 * x[3];
+    const float cv = acc / (1.0f + __builtin_expf(-acc));
+    b[(unsigned long)t * bs + ch] = res[(unsigned long)t * rs + ch] + c[(unsigned long)t * cs + ch] + cv;
+  }
+  for (u32 t = 0; t < T; t++)
     ring[(unsigned long)((pos + t) & 31u) * n + ch] = a[(unsigned long)t * as + ch];
 }
 

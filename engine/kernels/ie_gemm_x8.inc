@@ -1539,6 +1539,127 @@ static inline __attribute__((always_inline)) void hc_upmix_rn_v2_body(
   }
 }
 
+
+/* decode-mk: Fused T=2..8 ie_hc_silu + URN_TT=1 WMMA ie_hc_upmix_rn (IE_HC_UPMIX_T8=1 temporal / =2 NT qw).
+ * 4,864 B LDS (4x smaller -> all 64 WGs resident!), 16 WMMAs (4x fewer!), 2 lbarriers, 8x b128 bursts,
+ * temporal coalesced rn reads (L2/MALL hit!), 0-ULP BITWISE EXACT vs ie_hc_silu + ie_hc_upmix_rn_v2_nt! */
+static LDS union {
+  struct {
+    u8 q[16u * URN_QS];  /* 4,352 B */
+    float d[8u * 16u];   /*   512 B -> 4,864 B total */
+  } s;
+  float y[8u][128u];     /* 4,096 B (unioned) */
+} urn8_lds __attribute__((aligned(16)));
+
+static inline __attribute__((always_inline)) void hc_upmix_rn_t8_body(
+    const G float *lo, u32 los, float sescale, const G u32 *qw, const G f16 *qs,
+    const G float *rn, u32 rns, const G float *nw, const G float *rs_inv, u32 rsis,
+    G float *out, u32 bs, G u8 *qo, u32 qstr, u32 n, float mescale, u32 T, const int nt_qw) {
+  const u32 d0 = wgid() * 32u;
+  const u32 t0 = tid(), w = t0 >> 5, l = lane(), h = l >> 4, c = l & 15u;
+  const u32 rw = (w >> 1) * n + d0 + (w & 1u) * 16u;
+  const G u32x4 *wp = (const G u32x4 *)((const G u8 *)qw + (unsigned long)(rw + c) * 8u * 32u);
+  const G f16 *srow = qs + (unsigned long)(rw + c) * 8u;
+
+  /* 1. Issue scales + k=0..1 (4 x b128) BEFORE silu+quant & lbarrier()! */
+  const urn_h4 sh0 = *(const G urn_h4 *)srow;
+  const urn_h4 sh1 = *(const G urn_h4 *)(srow + 4u);
+  x8_v4i w0b[2], w1b[2];
+  w0b[0] = __builtin_bit_cast(x8_v4i, nt_qw ? __builtin_nontemporal_load(wp + 0u) : wp[0u]);
+  w1b[0] = __builtin_bit_cast(x8_v4i, nt_qw ? __builtin_nontemporal_load(wp + 1u) : wp[1u]);
+
+  /* 2. Fused ie_hc_silu + Q8 quant for all T <= 8 tokens directly into urn8_lds.s (exact WMMA layout!) */
+  if (w < T) {
+    const G float *lt = (const G float *)((const G u8 *)lo + (unsigned long)w * los);
+    LDSP i8 *qp = (LDSP i8 *)(urn8_lds.s.q + w * URN_QS);
+    const u32 d_off = (w & 1u) * 8u + (w >> 1);
+#pragma clang loop unroll(disable)
+    for (u32 blk = 0u; blk < 8u; blk++) {
+      const float v = lt[blk * 32u + l] * sescale;
+      const float yv = v / (1.0f + __builtin_expf(-v));
+      const float amax = wave_max_pos(__builtin_fabsf(yv));
+      const float d = amax / 127.0f;
+      const int qi = d != 0.0f ? (int)__builtin_roundf(yv / d) : 0;
+      qp[blk * 32u + l] = (i8)qi;
+      if (l == 0u) urn8_lds.s.d[blk * 16u + d_off] = d;
+    }
+  }
+  const f32x4 wd0 = __builtin_convertvector(sh0, f32x4);
+  const f32x4 wd1 = __builtin_convertvector(sh1, f32x4);
+  const float wda[8] = {wd0.x, wd0.y, wd0.z, wd0.w, wd1.x, wd1.y, wd1.z, wd1.w};
+  lbarrier();
+
+  /* 3. Double-buffered k=0..7 WMMA (URN_TT=1, v=0..3 only!) at <= 80 VGPRs (w=16, 4x smaller than v2_nt)! */
+  v8i x8z = (v8i)(0);
+  __asm__ volatile("" : "+v"(x8z));
+  f32x4 acc = (f32x4)(0.0f);
+
+#pragma unroll
+  for (u32 k = 0u; k < 8u; k++) {
+    const u32 cur = k & 1u, nxt = cur ^ 1u;
+    if (k + 1u < 8u) {
+      w0b[nxt] = __builtin_bit_cast(x8_v4i, nt_qw ? __builtin_nontemporal_load(wp + 2u * (k + 1u))      : wp[2u * (k + 1u)]);
+      w1b[nxt] = __builtin_bit_cast(x8_v4i, nt_qw ? __builtin_nontemporal_load(wp + 2u * (k + 1u) + 1u) : wp[2u * (k + 1u) + 1u]);
+    }
+    const LDSP u8 *ap = urn8_lds.s.q + c * URN_QS + (k << 5);
+    const x8_v4i a0 = *(const LDSP x8_v4i *)ap, a1 = *(const LDSP x8_v4i *)(ap + 16u);
+    const f32x4 d0v = *(const LDSP f32x4 *)(urn8_lds.s.d + k * 16u + 8u * h);
+    v8i cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, w0b[cur], x8z, false);
+    cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, w1b[cur], cc, false);
+    const float wdk = wda[k];
+    acc.x += (wdk * d0v.x) * (float)cc[0];
+    acc.y += (wdk * d0v.y) * (float)cc[1];
+    acc.z += (wdk * d0v.z) * (float)cc[2];
+    acc.w += (wdk * d0v.w) * (float)cc[3];
+    __asm__ volatile("" : "+v"(acc));
+  }
+
+  /* 4. Preload temporal rn + nw for wave w (1 token/wave!) while synchronizing urn8_lds.y */
+  float nwv[4], rv[4];
+  f32x4 ri = (f32x4)(0.0f);
+  if (w < T) {
+    const G float *rnp = (const G float *)((const G u8 *)rn + (unsigned long)w * rns) + d0 + l;
+    ri = *(const G f32x4 *)((const G u8 *)rs_inv + (unsigned long)w * rsis);
+#pragma unroll
+    for (u32 s = 0; s < 4u; s++) {
+      rv[s] = rnp[s * n];
+      nwv[s] = nw[s * n + d0 + l];
+    }
+  }
+  lbarrier();
+  const float acca[4] = {acc.x, acc.y, acc.z, acc.w};
+#pragma unroll
+  for (u32 v = 0; v < 4u; v++) {
+    const u32 pj = 2u * v + h;
+    if (pj < T) urn8_lds.y[pj][16u * w + c] = acca[v];
+  }
+  lbarrier();
+  if (w < T) {
+    const float ria[4] = {ri.x, ri.y, ri.z, ri.w};
+    float sum = 0.0f;
+#pragma unroll
+    for (u32 s = 0; s < 4u; s++) {
+      const float xn_v = rv[s] * (ria[s] * nwv[s]);
+      sum = __builtin_fmaf(xn_v, urn_fast_sigmoid(urn8_lds.y[w][32u * s + l]), sum);
+    }
+    const float yv = sum * mescale;
+    ((G float *)((G u8 *)out + (unsigned long)w * bs))[d0 + l] = yv;
+    if (qo) quant_wave(yv, (d0 + l) >> 5, qo + (unsigned long)w * qstr, n >> 5);
+  }
+}
+
+KERNEL ie_hc_upmix_rn_t8(const G float *lo, u32 los, float sescale, const G u32 *qw, const G f16 *qs,
+                         const G float *rn, u32 rns, const G float *nw, const G float *rs_inv, u32 rsis,
+                         G float *out, u32 bs, G u8 *qo, u32 qstr, u32 n, float mescale, u32 T) {
+  hc_upmix_rn_t8_body(lo, los, sescale, qw, qs, rn, rns, nw, rs_inv, rsis, out, bs, qo, qstr, n, mescale, T, 0);
+}
+
+KERNEL ie_hc_upmix_rn_t8_nt(const G float *lo, u32 los, float sescale, const G u32 *qw, const G f16 *qs,
+                            const G float *rn, u32 rns, const G float *nw, const G float *rs_inv, u32 rsis,
+                            G float *out, u32 bs, G u8 *qo, u32 qstr, u32 n, float mescale, u32 T) {
+  hc_upmix_rn_t8_body(lo, los, sescale, qw, qs, rn, rns, nw, rs_inv, rsis, out, bs, qo, qstr, n, mescale, T, 1);
+}
+
 KERNEL ie_hc_upmix_rn_v2(const G u32 *qw, const G f16 *qs, const G u8 *xq, u32 xs, const G float *rn, u32 rns,
                          const G float *nw, const G float *rs_inv, u32 rsis, G float *out, u32 bs, G u8 *qo, u32 qstr,
                          u32 n, float escale, u32 T) {

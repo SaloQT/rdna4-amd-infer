@@ -296,7 +296,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_VCLIP, K_ATTN_RES, K_LOOP_GATE, K_SCONV, K_SCONV_RING, K_REL_ATTN, K_REL_ATTN_PF, K_SITU, K_LOGIT_CAP,
        K_GEMV_RAW_Q2_0, K_GEMV_RAW_Q2_0_TR, /* Q2_0: its own pair, outside the raw families' ranges and offsets */
        K_HADQ, /* OP_HADQ: the rotated Q8 input of Hadamard-folded weights */
-       K_HC_INIT, K_GRMSNORM, K_HC_SILU, K_HC_MIX, K_HC_COMBINE, K_SHEXP_GATE, K_PLE_GATE, K_PLE_CONV, K_HC_MEAN,
+       K_HC_INIT, K_GRMSNORM, K_HC_SILU, K_HC_MIX, K_HC_COMBINE, K_SHEXP_GATE, K_PLE_GATE, K_PLE_CONV, K_PLE_CONV_TR, K_HC_MEAN,
        K_HC_NORM, K_HC_POST, /* Qwen4 HC blocks fused at decode (qwen4_hc_fuse) */
        K_HC_NORM_T,          /* ie_hc_norm for prompt chunks */
        K_EMBED_Q8_T,         /* the Q8 token embedding of a prompt chunk in one launch */
@@ -329,9 +329,9 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_GDN_WY_BF16, K_GDN_SEQ_BF16, /* gfx11: single-pass BF16 WMMA GDN WY + seq */
        K_GEMM_F32_BF16, K_GEMM_F32_BF16P, /* gfx11: 256x32 BF16 / BF16-pair WMMA F32 GEMM */
        K_GEMM_X8_F16W, K_MOE_SUM_F16V4, K_MOE_SUM_F32V4, K_SHEXP_DOT, /* ScatterMoE FP16 + fused shexp gate */
-       K_HC_NORM_RN_F4, K_HC_NORM_RN_F4_NT, /* vectorized 4-stream-in-1-WG HC norm */
+       K_HC_NORM_RN_F4, K_HC_NORM_RN_F4_NT, K_HC_NORM_RN_F4_S, /* vectorized HC norm */
        K_GEMM_Q8W_128X64, K_GEMM_Q8W_256X64, K_GEMM_X8_GUL_64, K_GEMM_X8_64, K_GEMM_X8_F16W_64, /* gfx11: 64-tok/pair KB=4 branchless Q8/X8 WMMA GEMMs */
-       K_SHEXP_DOT_V2, K_GEMM_F32_BF16_64, K_HC_UPMIX_RN_V2, K_HC_UPMIX_RN_V2_NT, /* Patch 7: high-MLP shexp_dot, 128x64x32 BF16 router, burst-NT HC upmix */
+       K_SHEXP_DOT_V2, K_GEMM_F32_BF16_64, K_HC_UPMIX_RN_V2, K_HC_UPMIX_RN_V2_NT, K_HC_UPMIX_RN_T8, K_HC_UPMIX_RN_T8_NT, /* Patch 7: high-MLP shexp_dot, 128x64x32 BF16 router, burst-NT HC upmix */
        K_GEMM_Q8W_F16M, K_GEMM_Q8W_F16M128, K_GEMM_X8_GUL_F16M, K_GEMM_X8_F16W_F16M, /* Patch 8: Q8_0 -> FP16 WMMA GEMMs (subnormal-safe 0x4800 bit-trick) */
        K_SALUKI_LORA_B, K_SALUKI_IQ2XXS_TR8, K_SALUKI_ATTN_LONG_MP, K_SALUKI_IQ1S_Q8_TR8, K_SALUKI_GDN1P,
        K_SALUKI_IQ2S_TR8, K_SALUKI_IQ1S_TR8, K_SALUKI_IQ1S_DOWN_TR8, K_SALUKI_LORA_B_T32, K_SALUKI_IQ2XXS_TR9,
@@ -485,7 +485,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_add_t", "ie_kv_store_t", "ie_vclip", "ie_attn_res", "ie_loop_gate", "ie_sconv",
                "ie_sconv_ring_store", "ie_rel_attn", "ie_rel_attn_pf", "ie_situ", "ie_logit_cap",
                "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
-               "ie_hc_init", "ie_grmsnorm", "ie_hc_silu", "ie_hc_mix", "ie_hc_combine", "ie_shexp_gate", "ie_ple_gate", "ie_ple_conv", "ie_hc_mean",
+               "ie_hc_init", "ie_grmsnorm", "ie_hc_silu", "ie_hc_mix", "ie_hc_combine", "ie_shexp_gate", "ie_ple_gate", "ie_ple_conv", "ie_ple_conv_tr", "ie_hc_mean",
                "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t", "ie_embed_q8_t", "ie_hc_upmix_t", "ie_hc_norm_rn_t", "ie_hc_upmix_rn_t",
                "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_gemm_x8_gul", "ie_gexp_vt", "ie_gexp_vt_gul", "ie_gexp_vt_gul_t", "ie_gexp_vt_dn", "ie_gexp_vt_dn_t", "ie_gemv_q8q8_xt8", "ie_gemv_q8q8_xt8_64", "ie_gemv_q8q8_xt8_64r2", "ie_gemv_q8q8_xt8_128", "ie_gemv_q8q8_xt8_k", "ie_gemv_q8q8_xt8_k2", "ie_gemv_q8q8_xt8_sk4", "ie_gemv_q8q8_xt16", "ie_q4_router_route_xt8", "ie_q4_router_route_xt8_v2", "ie_gdn_prep_ring_s", "ie_attn_fa_fast", "ie_gemm_f32_t64", "ie_gemm_q8w64_k4", "ie_gexp_dnl_r4t", "ie_attn_dec_f16", "ie_attn_ver_f16", "ie_gdn1p_nt", "ie_gdn1p_f16", "ie_gdn_replay_f16", "ie_df_attn_g2", "ie_df_conv_q8", "ie_df_conv_rn_q8", "ie_gexp_gul", "ie_gexp_dnl",
                "ie_gdn1_t1",
@@ -498,9 +498,9 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_gdn_wy_bf16", "ie_gdn_seq_bf16",
                "ie_gemm_f32_bf16", "ie_gemm_f32_bf16p",
                "ie_gemm_x8_f16w", "ie_moe_sum_f16v4", "ie_moe_sum_f32v4", "ie_shexp_dot",
-               "ie_hc_norm_rn_f4", "ie_hc_norm_rn_f4_nt",
+               "ie_hc_norm_rn_f4", "ie_hc_norm_rn_f4_nt", "ie_hc_norm_rn_f4_s",
                "ie_gemm_q8w_128x64", "ie_gemm_q8w_256x64", "ie_gemm_x8_gul_64", "ie_gemm_x8_64", "ie_gemm_x8_f16w_64",
-    "ie_shexp_dot_v2", "ie_gemm_f32_bf16_64", "ie_hc_upmix_rn_v2", "ie_hc_upmix_rn_v2_nt",
+    "ie_shexp_dot_v2", "ie_gemm_f32_bf16_64", "ie_hc_upmix_rn_v2", "ie_hc_upmix_rn_v2_nt", "ie_hc_upmix_rn_t8", "ie_hc_upmix_rn_t8_nt",
     "ie_gemm_q8w_f16m", "ie_gemm_q8w_f16m128", "ie_gemm_x8_gul_f16m", "ie_gemm_x8_f16w_f16m",
     "ie_saluki_lora_b", "ie_saluki_iq2xxs_tr8_r4", "ie_saluki_attn_long_mp", "ie_saluki_iq1s_q8_tr8", "ie_saluki_gdn1p",
                "ie_saluki_iq2s_tr8", "ie_saluki_iq1s_tr8", "ie_saluki_iq1s_down_tr8", "ie_saluki_lora_b_t32", "ie_saluki_iq2xxs_tr9",
@@ -947,6 +947,7 @@ typedef struct {
   float *ple_ring;  /* qwen4 PLE dilated conv ring (m->n_ple * 16 * m->hc_dim floats) */
   size_t ple_ring_bytes;
   u32 *ple_toks;    /* qwen4 host token history [n_ctx] for PLE n-gram hashing */
+  u32 tr_toks[16];  /* qwen4 tree node tokens for gpu_accept_tree ple_toks commit */
   float *ple_host;  /* qwen4 host staging buffer [T * ple_emb.stride] */
   float *snap_ple[IE_SNAP_MAX];
   float *sc_ring_keep; /* the ring as a small prompt chunk found it (ink_sp_keep_ring), allocated at the first one */
@@ -3310,11 +3311,15 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
+    if (i == K_PLE_CONV_TR) {
+      if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
+      continue;
+    }
     if (i == K_HADQ) { /* optional: only models with Hadamard-rotated weights need it */
       b->has_hadq = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
     }
-    if (i == K_ATTN_DEC_F16 || i == K_EMBED_Q8_T || i == K_GEXP_DNL_R4T || i == K_HC_UPMIX_T || i == K_HC_NORM_RN_T || i == K_HC_UPMIX_RN_T || i == K_PF_RUN || i == K_GEMM_Q8W64 || i == K_GEMM_X8_GUL || i == K_GEXP_VT || i == K_GEXP_VT_GUL || i == K_GEXP_VT_GUL_T || i == K_GEXP_VT_DN || i == K_GEXP_VT_DN_T || i == K_GEMV_Q8_XT8 || i == K_GEMV_Q8_XT8_64 || i == K_GEMV_Q8_XT8_64R2 || i == K_GEMV_Q8_XT8_128 || i == K_GEMV_Q8_XT8_K || i == K_GEMV_Q8_XT8_K2 || i == K_GEMV_Q8_XT8_SK4 || i == K_GEMV_Q8_XT16 || i == K_Q4_ROUTER_ROUTE_XT8 || i == K_Q4_ROUTER_ROUTE_XT8_V2 || i == K_GDN_PREP_RING_S || i == K_ATTN_FA_FAST || i == K_GEMM_F32_T64 || i == K_GEMM_Q8W64_K4 || i == K_GEXP_GUL || i == K_GEXP_DNL || i == K_GDN1_T1 || i == K_GDN1_T1_V6_F16R || i == K_GDN1_T1_V6_F16R_T || i == K_HC_NORM_DOWN || i == K_HC_POST_X || i == K_Q4_SHEXP_DOWN || i == K_GDN_WY_BF16 || i == K_GDN_SEQ_BF16 || i == K_GEMM_F32_BF16 || i == K_GEMM_F32_BF16P || i == K_GEMM_X8_F16W || i == K_MOE_SUM_F16V4 || i == K_MOE_SUM_F32V4 || i == K_SHEXP_DOT || i == K_HC_NORM_RN_F4 || i == K_HC_NORM_RN_F4_NT || i == K_GEMM_Q8W_128X64 || i == K_GEMM_Q8W_256X64 || i == K_GEMM_X8_GUL_64 || i == K_GEMM_X8_64 || i == K_GEMM_X8_F16W_64 || i == K_SHEXP_DOT_V2 || i == K_GEMM_F32_BF16_64 || i == K_HC_UPMIX_RN_V2 || i == K_HC_UPMIX_RN_V2_NT || i == K_GEMM_Q8W_F16M || i == K_GEMM_Q8W_F16M128 || i == K_GEMM_X8_GUL_F16M || i == K_GEMM_X8_F16W_F16M || i == K_Q4_ROUTER_ROUTE) { /* optional: without them, one launch per token / the GEMM and mix apart */
+    if (i == K_ATTN_DEC_F16 || i == K_EMBED_Q8_T || i == K_GEXP_DNL_R4T || i == K_HC_UPMIX_T || i == K_HC_NORM_RN_T || i == K_HC_UPMIX_RN_T || i == K_PF_RUN || i == K_GEMM_Q8W64 || i == K_GEMM_X8_GUL || i == K_GEXP_VT || i == K_GEXP_VT_GUL || i == K_GEXP_VT_GUL_T || i == K_GEXP_VT_DN || i == K_GEXP_VT_DN_T || i == K_GEMV_Q8_XT8 || i == K_GEMV_Q8_XT8_64 || i == K_GEMV_Q8_XT8_64R2 || i == K_GEMV_Q8_XT8_128 || i == K_GEMV_Q8_XT8_K || i == K_GEMV_Q8_XT8_K2 || i == K_GEMV_Q8_XT8_SK4 || i == K_GEMV_Q8_XT16 || i == K_Q4_ROUTER_ROUTE_XT8 || i == K_Q4_ROUTER_ROUTE_XT8_V2 || i == K_GDN_PREP_RING_S || i == K_ATTN_FA_FAST || i == K_GEMM_F32_T64 || i == K_GEMM_Q8W64_K4 || i == K_GEXP_GUL || i == K_GEXP_DNL || i == K_GDN1_T1 || i == K_GDN1_T1_V6_F16R || i == K_GDN1_T1_V6_F16R_T || i == K_HC_NORM_DOWN || i == K_HC_POST_X || i == K_Q4_SHEXP_DOWN || i == K_GDN_WY_BF16 || i == K_GDN_SEQ_BF16 || i == K_GEMM_F32_BF16 || i == K_GEMM_F32_BF16P || i == K_GEMM_X8_F16W || i == K_MOE_SUM_F16V4 || i == K_MOE_SUM_F32V4 || i == K_SHEXP_DOT || i == K_HC_NORM_RN_F4 || i == K_HC_NORM_RN_F4_NT || i == K_HC_NORM_RN_F4_S || i == K_GEMM_Q8W_128X64 || i == K_GEMM_Q8W_256X64 || i == K_GEMM_X8_GUL_64 || i == K_GEMM_X8_64 || i == K_GEMM_X8_F16W_64 || i == K_SHEXP_DOT_V2 || i == K_GEMM_F32_BF16_64 || i == K_HC_UPMIX_RN_V2 || i == K_HC_UPMIX_RN_V2_NT || i == K_HC_UPMIX_RN_T8 || i == K_HC_UPMIX_RN_T8_NT || i == K_GEMM_Q8W_F16M || i == K_GEMM_Q8W_F16M128 || i == K_GEMM_X8_GUL_F16M || i == K_GEMM_X8_F16W_F16M || i == K_Q4_ROUTER_ROUTE) { /* optional: without them, one launch per token / the GEMM and mix apart */
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -8863,8 +8868,14 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         u32 dil = o->nh, as = g->bufs[o->a].stride / 4u, cs = g->bufs[o->c].stride / 4u;
         u32 rs = g->bufs[o->res].stride / 4u, bs = g->bufs[o->b].stride / 4u;
         float *pring = b->ple_ring + (size_t)o->scoff * 32u * n;
-        void *args[] = {&A, &C, &R, &w0, &pring, &B, &n, &dil, &pos, &T, &as, &cs, &rs, &bs};
-        launch(b, K_PLE_CONV, (n + 255u) / 256u, args);
+        if (b->tr_on) {
+          void *trp = (void *)b->tr_dev;
+          void *args[] = {&A, &C, &R, &w0, &pring, &B, &n, &dil, &pos, &T, &as, &cs, &rs, &bs, &trp};
+          launch(b, K_PLE_CONV_TR, (n + 255u) / 256u, args);
+        } else {
+          void *args[] = {&A, &C, &R, &w0, &pring, &B, &n, &dil, &pos, &T, &as, &cs, &rs, &bs};
+          launch(b, K_PLE_CONV, (n + 255u) / 256u, args);
+        }
         break;
       }
       case OP_HC_MEAN: {
@@ -12274,7 +12285,11 @@ static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
                            (rs & 15u) == 0u && (qs & 7u) == 0u && (((uintptr_t)A) & 15u) == 0u &&
                            (!C || (((uintptr_t)C) & 15u) == 0u) && (((uintptr_t)RN) & 15u) == 0u &&
                            (((uintptr_t)NW) & 15u) == 0u && (((uintptr_t)XQ) & 7u) == 0u;
-        if (can_f4) {
+        static int hc_norm_t8 = -1;
+        if (hc_norm_t8 < 0) hc_norm_t8 = getenv("IE_HC_NORM_T8") ? atoi(getenv("IE_HC_NORM_T8")) : 1;
+        if (can_f4 && hc_norm_t8 > 0 && T <= 16u && b->k[K_HC_NORM_RN_F4_S]) {
+          launch_t(b, K_HC_NORM_RN_F4_S, on->nh, T, args);
+        } else if (can_f4) {
           const int kf4 = (hc_f4 == 2 && b->k[K_HC_NORM_RN_F4_NT]) ? K_HC_NORM_RN_F4_NT : K_HC_NORM_RN_F4;
           launch_t(b, kf4, 1u, T, args);
         } else {
@@ -12338,6 +12353,20 @@ static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
       void *sa[] = {&LO, &SB, &SQ, &ln, &ssc, &las, &lbs, &lqs};
       u32 xns = g->bufs[om->a].stride, mxs = g->bufs[om->b].stride, mqs = om->qo >= 0 ? g->bufs[om->qo].stride : 0u, TT = T;
       tr_span(g, i, 3u);
+      static int up_t8 = -1;
+      if (up_t8 < 0) up_t8 = getenv("IE_HC_UPMIX_T8") ? atoi(getenv("IE_HC_UPMIX_T8")) : 1;
+      if (up_t8 > 0 && T <= 8u && b->hc_xn_buf == om->a && b->hc_rn_buf >= 0 &&
+          (xns & 15u) == 0u && (((uintptr_t)XN) & 15u) == 0u) {
+        const int kt8 = (up_t8 >= 2 && b->k[K_HC_UPMIX_RN_T8_NT]) ? K_HC_UPMIX_RN_T8_NT : K_HC_UPMIX_RN_T8;
+        if (b->k[kt8]) {
+          void *RN = HP(b->hc_rn_buf, 0), *NW = b->hc_rn_nw;
+          u32 rns = g->bufs[b->hc_rn_buf].stride;
+          void *t8a[] = {&LO, &las, &ssc, &QW, &QS, &RN, &rns, &NW, &XN, &xns, &MX, &mxs, &MQ, &mqs, &n, &msc, &TT};
+          b->hc_xn_buf = -1;
+          launch(b, kt8, n / 32u, t8a);
+          return 3u;
+        }
+      }
       launch_t(b, K_HC_SILU, (ln + 255u) / 256u, T, sa);
       if (b->hc_xn_buf == om->a && b->hc_rn_buf >= 0 && b->k[K_HC_UPMIX_RN_T]) {
         void *RN = HP(b->hc_rn_buf, 0), *NW = b->hc_rn_nw;
@@ -12761,9 +12790,15 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
   }
   if (T > g->T) ie_die("%u tokens in one run; the graph has room for %u", T, g->T);
   if (i0 == 0 && b->m->n_ple && g->ple_emb >= 0 && toks) {
-    for (u32 t = 0; t < T; t++) b->ple_toks[pos + t] = toks[t];
     const u32 st_b = g->bufs[g->ple_emb].stride;
-    model_ple_gather(b->m, b->ple_toks, pos, T, b->ple_host, st_b / 4u);
+    if (b->tr_on) {
+      b->ple_toks[pos] = toks[0];
+      memcpy(b->tr_toks, toks, (size_t)T * 4u);
+      model_ple_gather_tree(b->m, b->ple_toks, toks, b->tr_tab, pos, T, b->ple_host, st_b / 4u);
+    } else {
+      for (u32 t = 0; t < T; t++) b->ple_toks[pos + t] = toks[t];
+      model_ple_gather(b->m, b->ple_toks, pos, T, b->ple_host, st_b / 4u);
+    }
     HIP(H.MemcpyAsync(b->arena + g->bufs[g->ple_emb].off, b->ple_host, (size_t)T * st_b, hipMemcpyHostToDevice, cur_stream));
   }
   u32 kv_need = kv_base + T;
@@ -15834,7 +15869,9 @@ static int gpu_tree_ok(backend *bk, uint32_t pos, uint32_t T) {
   }
   /* qwen35: the linear attention records and an fp16 or q8_0 KV cache; qwen3 (dense, heads of 128): ie_attn_long128 has
    * the tree path for every cache format (not the rotated one) */
-  const int q35 = b->has_gdn1p && b->rec && b->ns == 1u && (b->kvb == 2u || b->kvq8) && !b->kvq4 && !b->kvrot && b->m->arch == ARCH_QWEN35;
+  const int q4_ple_ok = !b->m->n_ple || (b->k[K_PLE_CONV_TR] != NULL && T - 1u + 3u * b->m->ple_ngram <= 32u);
+  const int q35 = b->has_gdn1p && b->rec && b->ns == 1u && (b->kvb == 2u || b->kvq8) && !b->kvq4 && !b->kvrot &&
+                  (b->m->arch == ARCH_QWEN35 || (b->m->arch == ARCH_QWEN4 && q4_ple_ok));
   const int q3 = b->m->qk_norm && !b->m->n_rec && b->m->hd == 128u && !b->kvrot;
   const u32 sm = (pos + T - 1u) / IE_ATL_CH + 1u;
   const size_t pst = (size_t)b->m->n_head * (sm + (sm + IE_ATL_G - 1u) / IE_ATL_G) * IE_ATL_PSZ;
@@ -15851,16 +15888,17 @@ static void tree_alloc(gpu_backend *b) {
   HIP(H.Malloc((void **)&b->tr_dev, 512));
   if (h2 > 0u) HIP(H.Malloc((void **)&b->tr_rope, (size_t)32u * h2 * 4u));
   HIP(H.Malloc((void **)&b->cl_dev, 65536));
-  size_t row = 2u * (size_t)m->n_kvl * b->kvrowb + (size_t)m->n_rec * m->conv_dim * 4u + 2048u;
+  size_t row = 2u * (size_t)m->n_kvl * b->kvrowb + (size_t)m->n_rec * m->conv_dim * 4u +
+               (size_t)m->n_ple * m->hc_dim * 4u + 2048u;
   if (g->h_out >= 0) row += g->bufs[g->h_out].stride + 256u;
   if (g->df_feat >= 0) row += g->bufs[g->df_feat].stride + 256u;
   if (g->ds_feat >= 0) row += g->bufs[g->ds_feat].stride + 256u;
-  b->cl_scr_bytes = 16u * (row + 256u * (2u * m->n_kvl + m->n_rec + 4u));
+  b->cl_scr_bytes = 16u * (row + 256u * (2u * m->n_kvl + m->n_rec + m->n_ple + 4u));
   HIP(H.Malloc((void **)&b->cl_scr, b->cl_scr_bytes));
   if (H.HostMalloc((void **)&b->tr_pin, (size_t)TR_PIN_RING * 512u, 0) != 0) b->tr_pin = NULL;
   if (H.HostMalloc((void **)&b->cl_pin, (size_t)CL_PIN_RING * 65536u, 0) != 0) b->cl_pin = NULL;
   const u32 n_cl_l = m->n_kvl > m->n_layer ? m->n_kvl : m->n_layer;
-  b->cl_host = malloc((size_t)16u * (2u * n_cl_l + 4u) * 3u * 8u);
+  b->cl_host = malloc((size_t)16u * (2u * n_cl_l + m->n_ple + 4u) * 3u * 8u);
   if (!b->cl_host) ie_die("out of memory");
 }
 static void tr_tab_upload(gpu_backend *b) {
@@ -16007,6 +16045,11 @@ static void gpu_accept_tree(backend *bk, const uint8_t *path, uint32_t k) {
           for (int v = 0; v < 2; v++) CL(kv_ptr(b, v, L->kvi, (pos + f) % kl), kv_ptr(b, v, L->kvi, (pos + i) % kl), lrb);
         }
       }
+      for (u32 p = 0; p < m->n_ple; p++) {
+        float *pr = b->ple_ring + (size_t)p * 32u * m->hc_dim;
+        CL(pr + (size_t)((pos + f) & 31u) * m->hc_dim, pr + (size_t)((pos + i) & 31u) * m->hc_dim,
+           (unsigned long long)m->hc_dim * 4u);
+      }
     }
     const int rb[3] = {g->h_out, g->df_feat, g->ds_feat};
     for (u32 q = 0; q < 3u; q++)
@@ -16018,6 +16061,8 @@ static void gpu_accept_tree(backend *bk, const uint8_t *path, uint32_t k) {
   }
 #undef CL
   copy_list(b, e, n);
+  if (b->ple_toks)
+    for (u32 i = 0u; i <= k; i++) b->ple_toks[pos + i] = b->tr_toks[path[i]];
   if (b->sc_ver_T) {
     /* R32 Inkling-2 tree sconv commit: compact accepted path rows path[1..k] -> 1..k in sc_hist (path[j] >= j always). */
     for (u32 j = 1u; j <= k; j++) {

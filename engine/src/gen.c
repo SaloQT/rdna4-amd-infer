@@ -1192,6 +1192,107 @@ static uint32_t dd_tree(const float *uv, const uint32_t *ci, uint32_t K, uint32_
   }
   return no;
 }
+/* Selector-aware DDTree for DFlash2 (with CandidateSelector): expands every tree node using the exact
+ * conditional distribution P(tok | parent_tok, hp[dep]) from model_df_code + uv, selecting the optimal
+ * prefix tree of size <= B+1 maximizing (1 + E[accepted]) / (td + vc[n-1]) on CPU in < 50 us.
+ * Falls back to unary dd_tree() when !m->df->has_sel or hp == NULL or IE_DFLASH_SEL=0. */
+static uint32_t dd_tree_sel(const model *m, const float *uv, const uint32_t *ci, const float *hp, uint32_t ss,
+                            uint32_t K, uint32_t rows, uint32_t B, float pmin, uint32_t tP,
+                            uint32_t *tok, uint8_t *par, const float *vc, float td) {
+  static int nosel_env = -1, dbg_left = -1;
+  static float temp_env = -1.0f;
+  if (nosel_env < 0) nosel_env = getenv("IE_DFLASH_SEL") && getenv("IE_DFLASH_SEL")[0] == '0';
+  if (temp_env < 0.0f) {
+    const char *te = getenv("IE_TREE_TEMP");
+    temp_env = te && *te ? (float)atof(te) : 1.0f;
+    if (!(temp_env > 0.0f)) temp_env = 1.0f;
+  }
+  if (dbg_left < 0) dbg_left = (getenv("IE_TREE_DEBUG") && getenv("IE_TREE_DEBUG")[0] != '0') ? 8 : 0;
+  const dflash *df = m->df;
+  if (nosel_env || !df || !df->has_sel || !hp || !rows || K > 64u || df->rank > 128u)
+    return dd_tree(uv, ci, K, rows, B, pmin, tP, tok, par, vc, td);
+
+  const uint32_t R = df->rank, M = K < 16u ? K : 16u;
+  const float inv_t = 1.0f / temp_env;
+  /* Lazy per-row successor codebook cache: only filled for depths actually expanded (<= rows) */
+  static float sc_cache[16][64][128];
+  uint8_t row_ready[16] = {0};
+
+  /* Per-tree-node conditional child distribution (top-M descending by prob) */
+  float cprob[16][16];
+  uint8_t cidx[16][16];
+  uint8_t clen[16] = {0};
+
+  typedef struct { float p; uint32_t par, dep, rank; uint32_t tok; } scand;
+  scand cq[64];
+  uint32_t nc = 0, n = 1;
+  uint32_t ndep[16], nrank[16], npar[16], ntok[16];
+  float np[16];
+  np[0] = 1.0f, ndep[0] = 0, nrank[0] = 0, npar[0] = 0, ntok[0] = tP;
+
+  /* Helper macro: expand node u at depth j = ndep[u] -> computes exact conditional P(c | ntok[u], hp[j]) */
+  float pc[128], scores[64], probs[64];
+#define EXPAND_NODE(u_) do {     const uint32_t _u = (u_), _j = ndep[_u];     if (_j < rows && _j < 15u) {       if (!row_ready[_j]) {         for (uint32_t _c = 0; _c < K; _c++) model_df_code(m, 1, ci[(size_t)_j * K + _c], sc_cache[_j][_c]);         row_ready[_j] = 1;       }       model_df_code(m, 0, ntok[_u], pc);       const float *_h = hp + (size_t)_j * ss;       for (uint32_t _r = 0; _r < R; _r++) pc[_r] *= _h[_r];       float _mx = -INFINITY;       const float *_uj = uv + (size_t)_j * K;       for (uint32_t _c = 0; _c < K; _c++) {         float _s = _uj[_c];         const float *_sc = sc_cache[_j][_c];         for (uint32_t _r = 0; _r < R; _r++) _s += pc[_r] * _sc[_r];         _s *= inv_t;         scores[_c] = _s;         if (_s > _mx) _mx = _s;       }       float _z = 0.0f;       for (uint32_t _c = 0; _c < K; _c++) { probs[_c] = expf(scores[_c] - _mx); _z += probs[_c]; }       const float _iz = _z > 0.0f ? 1.0f / _z : 0.0f;       for (uint32_t _c = 0; _c < K; _c++) probs[_c] *= _iz;       uint8_t _used[64] = {0};       for (uint32_t _m = 0; _m < M; _m++) {         uint32_t _best = 0;         float _bp = -1.0f;         for (uint32_t _c = 0; _c < K; _c++) {           if (!_used[_c] && probs[_c] > _bp) { _bp = probs[_c]; _best = _c; }         }         _used[_best] = 1;         cidx[_u][_m] = (uint8_t)_best;         cprob[_u][_m] = _bp;       }       clen[_u] = (uint8_t)M;       if (M > 0u && nc < 64u) {         cq[nc++] = (scand){np[_u] * cprob[_u][0], _u, _j + 1u, 0u, ci[(size_t)_j * K + cidx[_u][0]]};       }     }   } while (0)
+
+  EXPAND_NODE(0u);
+  while (nc && n <= B && n < 16u) {
+    uint32_t bi = 0;
+    for (uint32_t i = 1; i < nc; i++) if (cq[i].p > cq[bi].p) bi = i;
+    const scand c = cq[bi];
+    cq[bi] = cq[--nc];
+    if (c.p < pmin) break;
+    np[n] = c.p, npar[n] = c.par, ndep[n] = c.dep, nrank[n] = c.rank, ntok[n] = c.tok;
+    if (c.rank + 1u < clen[c.par] && nc < 64u) {
+      const uint32_t nr = c.rank + 1u;
+      cq[nc++] = (scand){np[c.par] * cprob[c.par][nr], c.par, c.dep, nr,
+                         ci[(size_t)(c.dep - 1u) * K + cidx[c.par][nr]]};
+    }
+    EXPAND_NODE(n);
+    n++;
+  }
+#undef EXPAND_NODE
+
+  if (vc && n > 1u) {
+    float e = 0.0f, best = 1.0f / (td + vc[0]);
+    uint32_t bn = 1;
+    for (uint32_t i = 1; i < n; i++) {
+      e += np[i];
+      const float r = (1.0f + e) / (td + vc[i]);
+      if (r > best) best = r, bn = i + 1u;
+    }
+    n = bn;
+  }
+
+  /* Depth-first layout, rank-0 child first -> main chain stays at nodes 1, 2, ... (zero copy_list moves on accept) */
+  uint32_t order[16], no = 0, stk[16], ns = 0, idx[16];
+  stk[ns++] = 0;
+  while (ns) {
+    const uint32_t x = stk[--ns];
+    idx[x] = no, order[no++] = x;
+    for (uint32_t r = 16; r-- > 0;)
+      for (uint32_t y = 1; y < n; y++)
+        if (npar[y] == x && nrank[y] == r && ns < 16u) stk[ns++] = y;
+  }
+  for (uint32_t i = 0; i < no; i++) {
+    const uint32_t x = order[i];
+    tok[i] = ntok[x];
+    par[i] = (uint8_t)(x ? idx[npar[x]] : 0u);
+  }
+  if (dbg_left > 0) {
+    dbg_left--;
+    float ea = 1.0f;
+    int ch = 1;
+    for (uint32_t i = 1; i < no; i++) {
+      ea += np[order[i]];
+      if (par[i] != i - 1u) ch = 0;
+    }
+    fprintf(stderr, "dd_tree_sel: n=%u chain=%d E[AL]=%.2f nodes:", no, ch, ea);
+    for (uint32_t i = 1; i < no; i++)
+      fprintf(stderr, " [%u:p%u/d%u/%.2f]", i, par[i], ndep[order[i]], np[order[i]]);
+    fprintf(stderr, "\n");
+  }
+  return no;
+}
 
 /* ---- Batched Probability-Guided MTP Tree Speculation + Free Suffix Lookup ----
  *
@@ -2026,7 +2127,12 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
    * a DFlash draft in the same units (default 4.9) */
   static const float tr_vc_ms[16] = {9.8f, 10.9f, 11.4f, 11.6f, 12.0f, 12.2f, 12.7f, 12.9f,
                                      14.1f, 14.5f, 14.5f, 14.7f, 16.2f, 17.1f, 17.3f, 17.6f};
-  const float *tr_vc = getenv("IE_TREE_COST") && getenv("IE_TREE_COST")[0] == '0' ? NULL : tr_vc_ms;
+  /* Qwen4-35B-A3B MoE verify times on gfx1151 (T=1..8 xt8/1xKV fast path, T=9..16 xt16/2xKV + MoE saturation) */
+  static const float tr_vc_q4[16] = {18.5f, 21.2f, 23.8f, 26.3f, 28.7f, 31.0f, 33.2f, 35.3f,
+                                     40.5f, 42.2f, 43.8f, 45.3f, 46.7f, 48.0f, 49.2f, 50.3f};
+  const float *tr_vc = getenv("IE_TREE_COST") && getenv("IE_TREE_COST")[0] == '0'
+                           ? NULL
+                           : (m->arch == ARCH_QWEN4 ? tr_vc_q4 : tr_vc_ms);
   /* IE_TREE_VC=t1,t2,..,t16: another model's verify times (IE_VERIFY_BENCH=1 prints them), e.g. a dense 8B */
   static float tr_vc_env[16];
   if (tr_vc && getenv("IE_TREE_VC")) {
@@ -2041,7 +2147,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
     if (i == 16u) tr_vc = tr_vc_env;
     else fprintf(stderr, "IE_TREE_VC: 16 comma separated times needed; the built-in ones are used\n");
   }
-  const float tr_td = getenv("IE_TREE_TD") ? (float)atof(getenv("IE_TREE_TD")) : 4.9f;
+  const float tr_td = getenv("IE_TREE_TD") ? (float)atof(getenv("IE_TREE_TD")) : (m->arch == ARCH_QWEN4 ? 1.6f : 4.9f);
   uint32_t tree_n = 0, tr_steps = 0;
   uint8_t tpar[16], tpath[16];
   mtp_qdist qnode[16];
@@ -2600,15 +2706,34 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
           }
         }
       }
-      if (tr_on && lk_n == lk0) { /* the DDTree of the block (more than the chain), if the backend can verify it */
-        uint32_t ttok[16];
-        const uint32_t tn = dd_tree(sp->cv, sp->ci, m->df->top_k, df_n, tr_B, tr_pmin, tP, ttok, tpar, tr_vc, tr_td);
-        if (b->tree_ok(b, P, tn > 2u ? tn : 2u)) {
-          if (tn > (tr_vc ? 1u : nd + 1u)) { /* with the cost cut, the tree (it may be smaller than the chain) */
-            tree_n = tn;
-            for (uint32_t j = 0; j < tn; j++) tk[j] = ttok[j];
-          } else if (tr_vc)
-            nd = 0; /* no draft is worth its verify time */
+      if (tr_on && lk_n == lk0) { /* Selector-aware DDTree (with zero-overhead pure-chain fast path) */
+        const uint32_t room = g->n_ctx > P + 1u ? g->n_ctx - P - 1u : 0u;
+        const uint32_t B_eff = tr_B < room ? tr_B : room;
+        if (B_eff > 0u) {
+          uint32_t ttok[16];
+          const uint32_t sel_ss = g->df_sel >= 0 ? g->bufs[g->df_sel].stride / 4u : 0u;
+          const uint32_t tn = dd_tree_sel(m, sp->cv, sp->ci, m->df->has_sel ? g_df_hp : NULL, sel_ss,
+                                          m->df->top_k, df_n, B_eff, tr_pmin, tP, ttok, tpar, tr_vc, tr_td);
+          if (tn > 1u) {
+            int is_chain = 1;
+            for (uint32_t j = 1u; j < tn; j++)
+              if (tpar[j] != j - 1u) { is_chain = 0; break; }
+            if (is_chain) {
+              if (tr_vc || tn >= nd + 1u) {
+                tree_n = 0u;
+                nd = tn - 1u;
+                for (uint32_t j = 1u; j <= nd; j++) d[j] = ttok[j];
+              }
+            } else if (b->tree_ok(b, P, tn)) {
+              if (tr_vc || m->df->has_sel || tn > nd + 1u) {
+                tree_n = tn;
+                for (uint32_t j = 0u; j < tn; j++) tk[j] = ttok[j];
+              }
+            }
+          } else if (tr_vc) {
+            tree_n = 0u;
+            nd = 0u; /* no draft is worth its verify time */
+          }
         }
       }
       goto verify;
