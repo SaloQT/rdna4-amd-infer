@@ -1521,9 +1521,9 @@ static void qwen4_layer(model *m, layer *L, gguf_file *g, uint32_t i, uint32_t i
     load_mat(&L->wo, g, NAME("attn_output.weight"), m->dim, qd, &m->weight_bytes, 1);
     mat *qkv[3] = {&L->wq, &L->wk, &L->wv};
     concat_mats(&L->wqkv, qkv, 3);
-    /* Opt-in Qwen4 QSA/DSA sparse indexer (IE_DSA=1): load [q_proj; k_proj] lossless BF16 + F32 norms */
+    /* Qwen4 QSA/DSA sparse indexer (default-ON auto; IE_DSA=0 opt-out): load [q_proj; k_proj] lossless BF16 + F32 norms */
     const char *dsa_e = getenv("IE_DSA");
-    if (dsa_e && atoi(dsa_e) > 0 && m->idx_nh == 4u && m->idx_hd == 128u && m->idx_topk >= 4u) {
+    if (!(dsa_e && dsa_e[0] == '0') && m->idx_nh == 4u && m->idx_hd == 128u && m->idx_topk >= 4u) {
       uint32_t kpool = 4u;
       const gguf_kv *cr = gguf_find(g, "qwen4exp.attention.compress_ratios");
       if (cr && cr->type == GGUF_ARR && (cr->arr_type == GGUF_U32 || cr->arr_type == GGUF_I32) && i < cr->arr_n) {

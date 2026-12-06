@@ -1045,7 +1045,8 @@ typedef struct {
   u32 *dsa_count;           /* [128 * 8] u32 atomic barrier counters */
   /* Patch 3 (QSA v2): INT8 k_pool, u16 scores, shared-union WMMA verify, snap tail safety */
   int dsa_i8, dsa_ver_wmma, dsa_tok_v2;
-  u32 dsa_score_wg, dsa_ver_wg, dsa_tc_max;
+  u32 dsa_score_wg, dsa_ver_wg, dsa_tc_max, dsa_min_tok;
+  uint64_t dsa_ep;
   size_t dsa_part_bytes;
   int8_t **dsa_kpool_q;     /* [n_kvl] lazy-grown device i8 [dsa_cap / 4, 128] (128 B/blk) */
   float **dsa_kpool_s;      /* [n_kvl] lazy-grown device f32 [dsa_cap / 4] */
@@ -1378,6 +1379,7 @@ static void gpu_run(backend *bk, int sec, const uint32_t *toks, uint32_t T, uint
 static void ds_split_setup(gpu_backend *b);
 static void ds_shortlist_setup(gpu_backend *b, const char *hsaco);
 static void ds_ctx_drain(gpu_backend *b);
+static void dsa_refresh_cfg(gpu_backend *b);
 
 /* ie-lab (backend.h): weights changed in place. A streamed matrix lives in w->d0 (words, or floats) and w->d1
  * (scales); Q4_0, Q8_0 and F32 store row r at r * (words or floats per row), so rows r0 .. of a fused matrix are
@@ -5354,38 +5356,13 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       }
     }
   }
-  /* Qwen4 QSA/DSA sparse indexer init (opt-in IE_DSA=1) */
+  /* Qwen4 QSA/DSA sparse indexer init (default-ON auto; IE_DSA=0 opt-out; zero-cost bypass for ctx <= IE_DSA_MIN) */
   {
     const char *de = getenv("IE_DSA");
-    if (de && atoi(de) > 0 && m->arch == ARCH_QWEN4 && m->n_idx_layers > 0u &&
+    if (!(de && de[0] == '0') && m->arch == ARCH_QWEN4 && m->n_idx_layers > 0u &&
         b->k[K_QSA_QK_PROJ_BF16] && b->k[K_QSA_Q_NORM_ROPE] && b->k[K_QSA_KPOOL_NORM_ROPE] &&
         b->k[K_QSA_SCORE_T1] && b->k[K_QSA_SCORE_MT] && b->k[K_QSA_TOPK_P1] &&
         b->k[K_QSA_TOPK_CUT1] && b->k[K_QSA_TOPK_GATHER] && b->k[K_QSA_TOPK_FIN] && b->k[K_ATTN_DSA_TOK]) {
-      b->dsa_on = 1;
-      const char *te = getenv("IE_DSA_TOPK");
-      u32 topk = (te && *te && atoi(te) >= 4) ? (u32)atoi(te) : m->idx_topk;
-      if (topk > 2048u) topk = 2048u;
-      b->dsa_top_b = topk / 4u;
-      if (b->dsa_top_b < 1u) b->dsa_top_b = 1u;
-      if (b->dsa_top_b > 512u) b->dsa_top_b = 512u;
-      const char *we = getenv("IE_DSA_WG");
-      b->dsa_wg = (we && *we && atoi(we) > 0) ? (u32)atoi(we) : 80u;
-      const char *sw_e = getenv("IE_DSA_SCORE_WG");
-      b->dsa_score_wg = (sw_e && *sw_e && atoi(sw_e) > 0) ? (u32)atoi(sw_e) : 40u;
-      const char *vw_e = getenv("IE_DSA_VER_WG");
-      b->dsa_ver_wg = (vw_e && *vw_e && atoi(vw_e) > 0) ? (u32)atoi(vw_e) : 40u;
-      const char *i8_e = getenv("IE_DSA_I8");
-      const int want_i8 = !(i8_e && i8_e[0] == '0');
-      b->dsa_i8 = want_i8 && b->k[K_QSA_Q_NORM_ROPE_I8] && b->k[K_QSA_KPOOL_NORM_ROPE_I8] &&
-                  b->k[K_QSA_SCORE_T1_I8] && b->k[K_QSA_SCORE_MT_I8] &&
-                  b->k[K_QSA_TOPK_P1_CUT1_U16] && b->k[K_QSA_TOPK_GFIN_U16];
-      const char *vm_e = getenv("IE_DSA_VER_WMMA");
-      const int want_vm = !(vm_e && vm_e[0] == '0');
-      b->dsa_ver_wmma = want_vm && b->k[K_QSA_UNION_U16] && b->k[K_ATTN_VER_F16_DSA] && b->k[K_ATTN_DSA_TOK_V2];
-      const char *tv2_e = getenv("IE_DSA_TOK_V2");
-      const int want_tv2 = !(tv2_e && tv2_e[0] == '0');
-      b->dsa_tok_v2 = want_tv2 && b->k[K_ATTN_DSA_TOK_V2];
-      b->dsa_tc_max = b->dsa_i8 ? 128u : 64u;
       double inv_h[32];
       for (u32 j = 0; j < 32u; j++) inv_h[j] = pow((double)m->rope_base, -2.0 * (double)j / 64.0);
       b->dsa_inv_freq = upload(b, inv_h, sizeof(inv_h));
@@ -5410,32 +5387,14 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
         b->dsa_knorm[L->kvi] = upload(b, L->idx_k_norm.f, 128u * sizeof(float));
         wbytes += wb_l + 256u * sizeof(float);
       }
-      const u32 tcm = b->dsa_tc_max;
-      HIP(H.Malloc((void **)&b->dsa_hist1, (size_t)tcm * 2048u * sizeof(u32)));
-      HIP(H.Memset(b->dsa_hist1, 0, (size_t)tcm * 2048u * sizeof(u32)));
-      HIP(H.Malloc((void **)&b->dsa_meta, (size_t)tcm * 4u * sizeof(u32)));
-      HIP(H.Memset(b->dsa_meta, 0, (size_t)tcm * 4u * sizeof(u32)));
-      HIP(H.Malloc((void **)&b->dsa_sel, (size_t)tcm * 512u * sizeof(u32)));
-      if (b->dsa_i8) {
-        HIP(H.Malloc((void **)&b->dsa_cand_u16, (size_t)tcm * 4096u * sizeof(uint16_t)));
-        HIP(H.Malloc((void **)&b->dsa_topk_cnt, (size_t)tcm * sizeof(u32)));
-        HIP(H.Memset(b->dsa_topk_cnt, 0, (size_t)tcm * sizeof(u32)));
+      dsa_refresh_cfg(b);
+      if (b->dsa_on) {
+        fprintf(stderr, "qsa: GPU sparse indexer active (layers=%u, top_k=%u [%u blocks], min_tok=%u, i8=%d, ver_wmma=%d, tok_v2=%d, score_wg=%u, wg=%u, weights=%.1f MiB BF16)\n",
+                m->n_idx_layers, b->dsa_top_b * 4u, b->dsa_top_b, b->dsa_min_tok, b->dsa_i8, b->dsa_ver_wmma, b->dsa_tok_v2, b->dsa_score_wg, b->dsa_wg, wbytes / 1048576.0);
       } else {
-        HIP(H.Malloc((void **)&b->dsa_cand_u, (size_t)tcm * 4096u * sizeof(u32)));
+        fprintf(stderr, "qsa: auto-bypassed for ctx=%u <= min_tok=%u (0 runtime overhead; IE_DSA=1 to force, IE_DSA=0 to skip load)\n",
+                g->n_ctx, b->dsa_min_tok);
       }
-      HIP(H.Malloc((void **)&b->dsa_cand_b, (size_t)tcm * 4096u * sizeof(u32)));
-      b->dsa_part_bytes = b->dsa_ver_wmma ? (8u * 1024u * 1024u) : (2u * 1024u * 1024u);
-      HIP(H.Malloc((void **)&b->dsa_part, b->dsa_part_bytes));
-      HIP(H.Malloc((void **)&b->dsa_count, (size_t)tcm * 8u * sizeof(u32)));
-      HIP(H.Memset(b->dsa_count, 0, (size_t)tcm * 8u * sizeof(u32)));
-      if (b->dsa_ver_wmma) {
-        HIP(H.Malloc((void **)&b->dsa_ublk, 6144u * sizeof(u32)));
-        HIP(H.Malloc((void **)&b->dsa_umask, 6144u * sizeof(uint16_t)));
-        HIP(H.Malloc((void **)&b->dsa_ucnt, sizeof(u32)));
-        HIP(H.Memset(b->dsa_ucnt, 0, sizeof(u32)));
-      }
-      fprintf(stderr, "qsa: GPU sparse indexer active (layers=%u, top_k=%u [%u blocks], i8=%d, ver_wmma=%d, tok_v2=%d, score_wg=%u, wg=%u, weights=%.1f MiB BF16)\n",
-              m->n_idx_layers, b->dsa_top_b * 4u, b->dsa_top_b, b->dsa_i8, b->dsa_ver_wmma, b->dsa_tok_v2, b->dsa_score_wg, b->dsa_wg, wbytes / 1048576.0);
     }
   }
   b->hc_rn_buf = -1;
@@ -6601,6 +6560,117 @@ static void kv_ensure(gpu_backend *b, u32 need) {
  * The slack is what the main KV cache has: without it a chunk was mapped in the same step a kernel first wrote to it
  * (need = pos + T), and on long answers continued from the cache that write could fault as "Page not present" just
  * past the old end. With it, every chunk is mapped at least KV_SLACK positions before its first use. */
+/* Lazy scratch + epoch-guarded config refresh for default-ON Qwen4 QSA (Patch 7). */
+static void dsa_ensure_scratch(gpu_backend *b) {
+  const u32 tcm_alloc = 128u;
+  if (!b->dsa_hist1) {
+    HIP(H.Malloc((void **)&b->dsa_hist1, (size_t)tcm_alloc * 2048u * sizeof(u32)));
+    HIP(H.Memset(b->dsa_hist1, 0, (size_t)tcm_alloc * 2048u * sizeof(u32)));
+  }
+  if (!b->dsa_meta) {
+    HIP(H.Malloc((void **)&b->dsa_meta, (size_t)tcm_alloc * 4u * sizeof(u32)));
+    HIP(H.Memset(b->dsa_meta, 0, (size_t)tcm_alloc * 4u * sizeof(u32)));
+  }
+  if (!b->dsa_sel) {
+    HIP(H.Malloc((void **)&b->dsa_sel, (size_t)tcm_alloc * 512u * sizeof(u32)));
+  }
+  if (!b->dsa_cand_b) {
+    HIP(H.Malloc((void **)&b->dsa_cand_b, (size_t)tcm_alloc * 4096u * sizeof(u32)));
+  }
+  if (!b->dsa_count) {
+    HIP(H.Malloc((void **)&b->dsa_count, (size_t)tcm_alloc * 8u * sizeof(u32)));
+    HIP(H.Memset(b->dsa_count, 0, (size_t)tcm_alloc * 8u * sizeof(u32)));
+  }
+  if (b->dsa_i8 && !b->dsa_cand_u16) {
+    HIP(H.Malloc((void **)&b->dsa_cand_u16, (size_t)tcm_alloc * 4096u * sizeof(uint16_t)));
+    HIP(H.Malloc((void **)&b->dsa_topk_cnt, (size_t)tcm_alloc * sizeof(u32)));
+    HIP(H.Memset(b->dsa_topk_cnt, 0, (size_t)tcm_alloc * sizeof(u32)));
+  }
+  if (!b->dsa_i8 && !b->dsa_cand_u) {
+    HIP(H.Malloc((void **)&b->dsa_cand_u, (size_t)tcm_alloc * 4096u * sizeof(u32)));
+  }
+  if (b->dsa_ver_wmma && !b->dsa_ublk) {
+    HIP(H.Malloc((void **)&b->dsa_ublk, 6144u * sizeof(u32)));
+    HIP(H.Malloc((void **)&b->dsa_umask, 6144u * sizeof(uint16_t)));
+    HIP(H.Malloc((void **)&b->dsa_ucnt, sizeof(u32)));
+    HIP(H.Memset(b->dsa_ucnt, 0, sizeof(u32)));
+  }
+  const size_t need_part = b->dsa_ver_wmma ? (8u * 1024u * 1024u) : (2u * 1024u * 1024u);
+  if (!b->dsa_part || b->dsa_part_bytes < need_part) {
+    if (b->dsa_part) H.Free(b->dsa_part);
+    b->dsa_part_bytes = need_part;
+    HIP(H.Malloc((void **)&b->dsa_part, b->dsa_part_bytes));
+  }
+}
+
+static void dsa_refresh_cfg(gpu_backend *b) {
+  if (!b->dsa_wqk) return;
+  const model *m = b->m;
+  const graph *g = b->g;
+  b->dsa_ep = ie_env_epoch;
+  const char *de = getenv("IE_DSA");
+  const int explicit_off = (de && de[0] == '0');
+  const int explicit_on = (de && *de && !explicit_off && strcmp(de, "auto") != 0 && atoi(de) > 0);
+  const char *te = getenv("IE_DSA_TOPK");
+  u32 topk = (te && *te && atoi(te) >= 4) ? (u32)atoi(te) : m->idx_topk;
+  if (topk > 2048u) topk = 2048u;
+  b->dsa_top_b = topk / 4u;
+  if (b->dsa_top_b < 1u) b->dsa_top_b = 1u;
+  if (b->dsa_top_b > 512u) b->dsa_top_b = 512u;
+  const char *me = getenv("IE_DSA_MIN");
+  u32 min_tok = (me && *me && atoi(me) >= 0) ? (u32)atoi(me) : (explicit_on ? (4u * b->dsa_top_b) : 8192u);
+  if (min_tok < 4u * b->dsa_top_b) min_tok = 4u * b->dsa_top_b;
+  b->dsa_min_tok = min_tok;
+  /* Auto default-ON: zero-cost bypass when g->n_ctx <= min_tok (e.g. --ctx 4096 / 8192).
+   * Explicit IE_DSA=1: active whenever g->n_ctx > min_tok (or no IE_DSA_MIN override). */
+  b->dsa_on = (!explicit_off && (g->n_ctx > min_tok || (explicit_on && !(me && *me)))) ? 1 : 0;
+  const char *we = getenv("IE_DSA_WG");
+  b->dsa_wg = (we && *we && atoi(we) > 0) ? (u32)atoi(we) : 80u;
+  const char *sw_e = getenv("IE_DSA_SCORE_WG");
+  b->dsa_score_wg = (sw_e && *sw_e && atoi(sw_e) > 0) ? (u32)atoi(sw_e) : 40u;
+  const char *vw_e = getenv("IE_DSA_VER_WG");
+  b->dsa_ver_wg = (vw_e && *vw_e && atoi(vw_e) > 0) ? (u32)atoi(vw_e) : 40u;
+  const int old_i8 = b->dsa_i8;
+  const char *i8_e = getenv("IE_DSA_I8");
+  const int want_i8 = !(i8_e && i8_e[0] == '0');
+  b->dsa_i8 = want_i8 && b->k[K_QSA_Q_NORM_ROPE_I8] && b->k[K_QSA_KPOOL_NORM_ROPE_I8] &&
+              b->k[K_QSA_SCORE_T1_I8] && b->k[K_QSA_SCORE_MT_I8] &&
+              b->k[K_QSA_TOPK_P1_CUT1_U16] && b->k[K_QSA_TOPK_GFIN_U16];
+  const char *vm_e = getenv("IE_DSA_VER_WMMA");
+  const int want_vm = !(vm_e && vm_e[0] == '0');
+  b->dsa_ver_wmma = want_vm && b->k[K_QSA_UNION_U16] && b->k[K_ATTN_VER_F16_DSA] && b->k[K_ATTN_DSA_TOK_V2];
+  const char *tv2_e = getenv("IE_DSA_TOK_V2");
+  const int want_tv2 = !(tv2_e && tv2_e[0] == '0');
+  b->dsa_tok_v2 = want_tv2 && b->k[K_ATTN_DSA_TOK_V2];
+  b->dsa_tc_max = b->dsa_i8 ? 128u : 64u;
+  if (b->dsa_i8 != old_i8) {
+    if (b->dsa_cap || b->dsa_tcap || b->dsa_scap) HIP(H.StreamSynchronize(cur_stream));
+    if (b->dsa_cap > 0u) {
+      const u32 nk = m->n_kvl ? m->n_kvl : 1u;
+      for (u32 i = 0; i < nk; i++) {
+        if (b->dsa_kraw[i]) { H.Free(b->dsa_kraw[i]); b->dsa_kraw[i] = NULL; }
+        if (b->dsa_kpool[i]) { H.Free(b->dsa_kpool[i]); b->dsa_kpool[i] = NULL; }
+        if (b->dsa_kpool_q[i]) { H.Free(b->dsa_kpool_q[i]); b->dsa_kpool_q[i] = NULL; }
+        if (b->dsa_kpool_s[i]) { H.Free(b->dsa_kpool_s[i]); b->dsa_kpool_s[i] = NULL; }
+      }
+      b->dsa_cap = 0u;
+    }
+    if (b->dsa_tcap > 0u) {
+      if (b->dsa_qraw) { H.Free(b->dsa_qraw); b->dsa_qraw = NULL; }
+      if (b->dsa_qrot) { H.Free(b->dsa_qrot); b->dsa_qrot = NULL; }
+      if (b->dsa_qrot_q) { H.Free(b->dsa_qrot_q); b->dsa_qrot_q = NULL; }
+      if (b->dsa_qrot_s) { H.Free(b->dsa_qrot_s); b->dsa_qrot_s = NULL; }
+      b->dsa_tcap = 0u;
+    }
+    if (b->dsa_scap > 0u) {
+      if (b->dsa_scores) { H.Free(b->dsa_scores); b->dsa_scores = NULL; }
+      if (b->dsa_scores_u16) { H.Free(b->dsa_scores_u16); b->dsa_scores_u16 = NULL; }
+      b->dsa_scap = 0u;
+    }
+  }
+  if (b->dsa_on) dsa_ensure_scratch(b);
+}
+
 /* Lazy growth helpers for Qwen4 QSA/DSA indexer caches (0 VRAM at startup, grows cleanly to 1M). */
 static inline int dsa_pf_wmma_on(const gpu_backend *b) {
   const char *e = getenv("IE_DSA_PF_WMMA");
@@ -9455,7 +9525,8 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             !(b->tr_on && o->layer == (int)m->n_layer) &&
             !b->kvq8 && !b->kvq4 && !b->kvrot && !mk.rec && hd == 256u && nhd == nkv * 8u) {
           const u32 n_pool_max = b->tr_on ? (pos >> 2) : ((pos + T) >> 2);
-          if (n_pool_max > b->dsa_top_b) {
+          const u32 dsa_min_pool = b->dsa_min_tok >> 2;
+          if (n_pool_max > dsa_min_pool) {
             dsa_ensure_scores(b, n_pool_max);
             const u32 qst = g->bufs[o->a].stride, ost = g->bufs[o->b].stride;
             const u32 oqst = o->qo >= 0 ? g->bufs[o->qo].stride : 0u;
@@ -9468,17 +9539,20 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             const u32 aligned_kv = ((qst & 15u) == 0u && (((uintptr_t)A) & 15u) == 0u &&
                                     (((uintptr_t)kc) & 15u) == 0u && (((uintptr_t)vc) & 15u) == 0u);
             u32 c0_start = 0u;
-            /* Cold prefill dense-prefix fast-path: skip scoring/Top-K for tokens < 4*top_b (100% dense!) */
-            if (!b->tr_on && T > 16u && pos < 4u * top_b && aligned_kv &&
-                (b->k[K_ATTN_FA_HD256_V3P] || b->k[K_ATTN_FA_HD256_V3] || b->k[K_ATTN_FA_HD256_V2])) {
-              u32 dense_T = 4u * top_b - pos;
+            /* Dense-prefix fast-path: skip QSA scoring/Top-K for tokens < dsa_min_tok using FA v4_dk! */
+            const u32 dsa_min_t = b->dsa_min_tok;
+            if (!b->tr_on && T > 16u && pos < dsa_min_t && aligned_kv &&
+                (b->k[K_ATTN_FA_HD256_V4_DK] || b->k[K_ATTN_FA_HD256_V3P] || b->k[K_ATTN_FA_HD256_V3] || b->k[K_ATTN_FA_HD256_V2])) {
+              u32 dense_T = dsa_min_t - pos;
               if (dense_T > T) dense_T = T;
               if (dense_T >= 32u) {
                 u32 pos_d = pos, hd_d = hd, nh_d = nhd, nkv_d = nkv, gs_d = gs;
                 u32 qst_d = qst, ost_d = ost, gst_d = gst, oqst_d = oqst;
                 void *a_d[] = {&A, &kc, &vc, &Bout, &pos_d, &hd_d, &nh_d, &nkv_d, &GT0, &gs_d,
                                &qst_d, &ost_d, &gst_d, &dense_T, &Q, &oqst_d};
-                if (b->k[K_ATTN_FA_HD256_V3P])
+                if (dense_T >= 256u && b->k[K_ATTN_FA_HD256_V4_DK])
+                  launch(b, K_ATTN_FA_HD256_V4_DK, nkv * ((dense_T + 63u) / 64u) * (nhd / nkv), a_d);
+                else if (b->k[K_ATTN_FA_HD256_V3P])
                   launch(b, K_ATTN_FA_HD256_V3P, nkv * ((dense_T + 31u) / 32u) * (nhd / nkv), a_d);
                 else if (b->k[K_ATTN_FA_HD256_V3])
                   launch(b, K_ATTN_FA_HD256_V3, nkv * ((dense_T + 31u) / 32u) * (nhd / nkv), a_d);
@@ -10659,23 +10733,37 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         const u32 kvi = o->kvi;
         if (!b->dsa_wqk[kvi]) break;
         const u32 need_p = b->tr_on ? pos + (u32)b->tr_tab[IE_TR_KEND] : pos + T;
+        const u32 n_pool_max = b->tr_on ? (pos >> 2) : ((pos + T) >> 2);
+        const int need_q = (n_pool_max > (b->dsa_min_tok >> 2));
         dsa_ensure_pos(b, need_p);
-        dsa_ensure_t(b, T);
+        if (need_q) dsa_ensure_t(b, T);
         u32 dim_v = o->n, T_v = T, pos_v = pos;
         u32 cur_st = T > 1u ? g->bufs[o->a].stride : dim_v * 4u;
         void *wqk_p = (void *)b->dsa_wqk[kvi];
+        void *qraw_p = need_q ? (void *)b->dsa_qraw : NULL;
         void *kraw_p = (void *)b->dsa_kraw[kvi];
-        void *pa[] = {&A, &wqk_p, &b->dsa_qraw, &kraw_p, &dim_v, &T_v, &pos_v, &cur_st};
-        if (T >= 32u && (dim_v & 31u) == 0u && (cur_st & 15u) == 0u && (((uintptr_t)A) & 15u) == 0u && dsa_qk_wmma_on(b))
-          launch_t(b, K_QSA_QK_PROJ_BF16_WMMA, 5u, (T + 63u) / 64u, pa);
-        else
-          launch_t(b, K_QSA_QK_PROJ_BF16, 40u, (T + 15u) / 16u, pa);
+        void *pa[] = {&A, &wqk_p, &qraw_p, &kraw_p, &dim_v, &T_v, &pos_v, &cur_st};
+        const int can_wmma = ((dim_v & 31u) == 0u && (cur_st & 15u) == 0u && (((uintptr_t)A) & 15u) == 0u && dsa_qk_wmma_on(b));
+        if (need_q) {
+          if (T >= 32u && can_wmma)
+            launch_t(b, K_QSA_QK_PROJ_BF16_WMMA, 5u, (T + 63u) / 64u, pa);
+          else
+            launch_t(b, K_QSA_QK_PROJ_BF16, 40u, (T + 15u) / 16u, pa);
+        } else {
+          /* K-only below dsa_min_tok (5x less weight traffic & compute; keeps k_raw/k_pool 100% populated!) */
+          if (T >= 256u && can_wmma)
+            launch_t(b, K_QSA_QK_PROJ_BF16_WMMA, 1u, (T + 63u) / 64u, pa);
+          else
+            launch_t(b, K_QSA_QK_PROJ_BF16, 8u, (T + 15u) / 16u, pa);
+        }
         void *qn_p = (void *)b->dsa_qnorm[kvi];
         void *trp = b->tr_on ? (void *)b->tr_dev : NULL;
         float eps_v = m->eps;
         if (b->dsa_i8) {
-          void *qa[] = {&b->dsa_qraw, &qn_p, &b->dsa_inv_freq, &b->dsa_qrot_q, &b->dsa_qrot_s, &T_v, &pos_v, &eps_v, &trp};
-          launch(b, K_QSA_Q_NORM_ROPE_I8, (T * 4u + 7u) / 8u, qa);
+          if (need_q) {
+            void *qa[] = {&b->dsa_qraw, &qn_p, &b->dsa_inv_freq, &b->dsa_qrot_q, &b->dsa_qrot_s, &T_v, &pos_v, &eps_v, &trp};
+            launch(b, K_QSA_Q_NORM_ROPE_I8, (T * 4u + 7u) / 8u, qa);
+          }
           if (!b->tr_on) {
             u32 b_first = pos >> 2;
             u32 b_end = (pos + T) >> 2;
@@ -10689,8 +10777,10 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             }
           }
         } else {
-          void *qa[] = {&b->dsa_qraw, &qn_p, &b->dsa_inv_freq, &b->dsa_qrot, &T_v, &pos_v, &eps_v, &trp};
-          launch(b, K_QSA_Q_NORM_ROPE, (T * 4u + 7u) / 8u, qa);
+          if (need_q) {
+            void *qa[] = {&b->dsa_qraw, &qn_p, &b->dsa_inv_freq, &b->dsa_qrot, &T_v, &pos_v, &eps_v, &trp};
+            launch(b, K_QSA_Q_NORM_ROPE, (T * 4u + 7u) / 8u, qa);
+          }
           if (!b->tr_on) {
             u32 b_first = pos >> 2;
             u32 b_end = (pos + T) >> 2;
@@ -15731,7 +15821,7 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
                                        k == OP_RMSNORM || k == OP_QUANT || k == OP_SWIGLU || k == OP_QKN_ROPE_KV || k == OP_COPY ||
                                        k == OP_MOE_ROUTE || k == OP_GEMV_EXP || k == OP_MOE_SWIGLU || k == OP_MOE_SUM ||
                                        k == OP_HC_INIT || k == OP_GRMSNORM || k == OP_HC_SILU || k == OP_HC_MIX ||
-                                       k == OP_HC_COMBINE || k == OP_SHEXP_GATE || k == OP_PLE_GATE || k == OP_PLE_CONV || k == OP_HC_MEAN || k == OP_QSA_INDEX || (k == OP_ATTN && b->dsa_on) ||
+                                       k == OP_HC_COMBINE || k == OP_SHEXP_GATE || k == OP_PLE_GATE || k == OP_PLE_CONV || k == OP_HC_MEAN || k == OP_QSA_INDEX || (k == OP_ATTN && b->dsa_on && (b->tr_on ? (pos >> 2) : ((pos + T) >> 2)) > (b->dsa_min_tok >> 2)) ||
                                        k == OP_DF_CONV || k == OP_DF_QKV || k == OP_DF_ATTN ||
                                        (k == OP_ATTN && (int)T >= gmin) ||
                                        (k == OP_ATTN && b->attn_split && T <= b->at_tmax && b->at_part))
@@ -17364,6 +17454,7 @@ static void gpu_run_once(backend *bk, int sec, const uint32_t *toks, uint32_t T,
 static void gpu_run(backend *bk, int sec, const uint32_t *toks, uint32_t T, uint32_t pos, int last_only, uint32_t *out,
                     float *prob) {
   gpu_backend *b = (gpu_backend *)bk;
+  if (b->dsa_wqk && b->dsa_ep != ie_env_epoch) dsa_refresh_cfg(b);
   b->sc_ring_kept = 0;
   b->hc_rn_half_buf = -1; b->hc_rn_half_mode = 0;
   gpu_run_once(bk, sec, toks, T, pos, last_only, out, prob);
@@ -19488,62 +19579,7 @@ static void gpu_suite_reset(backend *bk, uint32_t synth_pos) {
   if (b->moe_cnt) HIP(H.MemsetAsync(b->moe_cnt, 0, 65536u, cur_stream));
   if (b->at_count) HIP(H.MemsetAsync(b->at_count, 0, (size_t)m->n_head * 4u * b->at_tmax, cur_stream));
   if (b->dsa_wqk) {
-    const char *de = getenv("IE_DSA");
-    b->dsa_on = (de && atoi(de) > 0) ? 1 : 0;
-    const char *te = getenv("IE_DSA_TOPK");
-    u32 topk = (te && *te && atoi(te) >= 4) ? (u32)atoi(te) : m->idx_topk;
-    if (topk > 2048u) topk = 2048u;
-    b->dsa_top_b = topk / 4u;
-    if (b->dsa_top_b < 1u) b->dsa_top_b = 1u;
-    if (b->dsa_top_b > 512u) b->dsa_top_b = 512u;
-    const char *we = getenv("IE_DSA_WG");
-    b->dsa_wg = (we && *we && atoi(we) > 0) ? (u32)atoi(we) : 80u;
-    const char *sw_e = getenv("IE_DSA_SCORE_WG");
-    b->dsa_score_wg = (sw_e && *sw_e && atoi(sw_e) > 0) ? (u32)atoi(sw_e) : 40u;
-    const char *vw_e = getenv("IE_DSA_VER_WG");
-    b->dsa_ver_wg = (vw_e && *vw_e && atoi(vw_e) > 0) ? (u32)atoi(vw_e) : 40u;
-    const int old_i8 = b->dsa_i8;
-    const char *i8_e = getenv("IE_DSA_I8");
-    const int want_i8 = !(i8_e && i8_e[0] == '0');
-    b->dsa_i8 = want_i8 && b->k[K_QSA_Q_NORM_ROPE_I8] && b->k[K_QSA_KPOOL_NORM_ROPE_I8] &&
-                b->k[K_QSA_SCORE_T1_I8] && b->k[K_QSA_SCORE_MT_I8] &&
-                b->k[K_QSA_TOPK_P1_CUT1_U16] && b->k[K_QSA_TOPK_GFIN_U16];
-    const char *vm_e = getenv("IE_DSA_VER_WMMA");
-    const int want_vm = !(vm_e && vm_e[0] == '0');
-    b->dsa_ver_wmma = want_vm && b->k[K_QSA_UNION_U16] && b->k[K_ATTN_VER_F16_DSA] && b->k[K_ATTN_DSA_TOK_V2];
-    const char *tv2_e = getenv("IE_DSA_TOK_V2");
-    const int want_tv2 = !(tv2_e && tv2_e[0] == '0');
-    b->dsa_tok_v2 = want_tv2 && b->k[K_ATTN_DSA_TOK_V2];
-    const u32 old_tcm = b->dsa_tc_max ? b->dsa_tc_max : 64u;
-    b->dsa_tc_max = b->dsa_i8 ? 128u : 64u;
-    const u32 tcm = b->dsa_tc_max > old_tcm ? b->dsa_tc_max : old_tcm;
-    if (b->dsa_i8 != old_i8 && b->dsa_cap > 0u) {
-      const u32 nk = m->n_kvl ? m->n_kvl : 1u;
-      for (u32 i = 0; i < nk; i++) {
-        if (b->dsa_kraw[i]) { H.Free(b->dsa_kraw[i]); b->dsa_kraw[i] = NULL; }
-        if (b->dsa_kpool[i]) { H.Free(b->dsa_kpool[i]); b->dsa_kpool[i] = NULL; }
-        if (b->dsa_kpool_q[i]) { H.Free(b->dsa_kpool_q[i]); b->dsa_kpool_q[i] = NULL; }
-        if (b->dsa_kpool_s[i]) { H.Free(b->dsa_kpool_s[i]); b->dsa_kpool_s[i] = NULL; }
-      }
-      b->dsa_cap = 0u;
-    }
-    if (b->dsa_i8 && !b->dsa_cand_u16) {
-      HIP(H.Malloc((void **)&b->dsa_cand_u16, (size_t)tcm * 4096u * sizeof(uint16_t)));
-      HIP(H.Malloc((void **)&b->dsa_topk_cnt, (size_t)tcm * sizeof(u32)));
-    }
-    if (!b->dsa_i8 && !b->dsa_cand_u) {
-      HIP(H.Malloc((void **)&b->dsa_cand_u, (size_t)tcm * 4096u * sizeof(u32)));
-    }
-    if (b->dsa_ver_wmma && !b->dsa_ublk) {
-      HIP(H.Malloc((void **)&b->dsa_ublk, 6144u * sizeof(u32)));
-      HIP(H.Malloc((void **)&b->dsa_umask, 6144u * sizeof(uint16_t)));
-      HIP(H.Malloc((void **)&b->dsa_ucnt, sizeof(u32)));
-    }
-    if (b->dsa_ver_wmma && b->dsa_part_bytes < 8u * 1024u * 1024u) {
-      if (b->dsa_part) H.Free(b->dsa_part);
-      b->dsa_part_bytes = 8u * 1024u * 1024u;
-      HIP(H.Malloc((void **)&b->dsa_part, b->dsa_part_bytes));
-    }
+    dsa_refresh_cfg(b);
     if (b->dsa_hist1) HIP(H.MemsetAsync(b->dsa_hist1, 0, (size_t)b->dsa_tc_max * 2048u * sizeof(u32), cur_stream));
     if (b->dsa_meta) HIP(H.MemsetAsync(b->dsa_meta, 0, (size_t)b->dsa_tc_max * 4u * sizeof(u32), cur_stream));
     if (b->dsa_count) HIP(H.MemsetAsync(b->dsa_count, 0, (size_t)b->dsa_tc_max * 8u * sizeof(u32), cur_stream));
@@ -19690,7 +19726,7 @@ static void gpu_close(backend *bk) {
   if (b->ephem_pin) H.HostFree(b->ephem_pin), b->ephem_pin = NULL, b->ephem_pin_cap = 0u;
   for (uint32_t i = 0; i < n_shost; i++) H.HostFree(shost[i]);
   n_shost = 0, shost_bytes = 0;
-  if (b->dsa_on) {
+  if (b->dsa_wqk) {
     const u32 nk = b->m->n_kvl ? b->m->n_kvl : 1u;
     for (u32 i = 0; i < nk; i++) {
       if (b->dsa_wqk && b->dsa_wqk[i]) H.Free(b->dsa_wqk[i]);

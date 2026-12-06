@@ -7376,7 +7376,8 @@ KERNEL ie_qsa_qk_proj_bf16(const G float *cur, const G u16 *wqk, G float *q_raw,
   const u32 t_id = tid();
   const u32 w = __builtin_amdgcn_readfirstlane(t_id >> 5);
   const u32 l = t_id & 31u;
-  const u32 r0 = __builtin_amdgcn_readfirstlane(rg * 16u + 2u * w);
+  const u32 r_base = __builtin_amdgcn_readfirstlane(q_raw ? 0u : 512u);
+  const u32 r0 = __builtin_amdgcn_readfirstlane(r_base + rg * 16u + 2u * w);
   const u32 r1 = r0 + 1u;
 
   float acc0[16], acc1[16];
@@ -7455,7 +7456,7 @@ KERNEL ie_qsa_qk_proj_bf16(const G float *cur, const G u16 *wqk, G float *q_raw,
  * reusing gf64_w/gf64_x (30,720 B LDS = 2 WGs/CU), 0 spills, 0 scratch, 0 -O3 allocas. */
 KERNEL ie_qsa_qk_proj_bf16_wmma(const G float *cur, const G u16 *wqk, G float *q_raw, G u16 *k_raw,
                                 u32 dim, u32 T, u32 pos0, u32 cur_stride_b) {
-  const u32 r0 = __builtin_amdgcn_readfirstlane(wgid() * 128u);
+  const u32 r0 = __builtin_amdgcn_readfirstlane((q_raw ? 0u : 512u) + wgid() * 128u);
   const u32 t0 = __builtin_amdgcn_readfirstlane(tokid() * 64u);
   if (r0 >= 640u || t0 >= T) return;
   const int is_k = __builtin_amdgcn_readfirstlane(r0 >= 512u ? 1 : 0);
