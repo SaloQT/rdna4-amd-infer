@@ -3752,6 +3752,105 @@ KERNEL ie_gemm_f32_bf16_64(const G float *w, const G float *x, G float *y, u32 r
 }
 #endif
 
+#if defined(__GFX11__)
+/* === Patch 10C: ie_gemm_f32_bf16_256x64 (1 WG = all 256 rows x 64 tok, NT X + L2-hot W, 15,360 B LDS, 118v/12w) === */
+static LDS __bf16 gf256_w[256u][24u] __attribute__((aligned(16))); /* 12,288 B */
+static LDS __bf16 gf256_x[64u][24u]  __attribute__((aligned(16))); /*  3,072 B -> 15,360 B = 3 WGs/CU */
+
+typedef short gf256_s8 __attribute__((ext_vector_type(8)));
+static inline __attribute__((always_inline)) gf_s16 gf256_ld16(const LDSP __bf16 *p) {
+  const gf256_s8 a = *(const LDSP gf256_s8 *)p, b = *(const LDSP gf256_s8 *)(p + 8u);
+  return __builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+}
+
+KERNEL ie_gemm_f32_bf16_256x64(const G float *W, const G float *X, G float *Y, u32 rows, u32 cols, const G float *bias,
+                               const G float *res, u32 xs, u32 ys, u32 rs, u32 T) {
+  const u32 rb = wgid() * 256u, t0 = tokid() * 64u;
+  if (rb >= rows || t0 >= T) return;
+  const u32 nt = T - t0 < 64u ? T - t0 : 64u;
+  const u32 th = tid(), w = th >> 5, l = lane(), hl = l >> 4, rl = l & 15u;
+
+  const u32 xr = th >> 2, xc4 = (th & 3u) * 4u;
+  const u32 tx_clamped = t0 + (xr < nt ? xr : 0u);
+  const G float *xp = (const G float *)((const G u8 *)X + (unsigned long)tx_clamped * xs) + xc4;
+  const u32 rmax = rows - 1u;
+  const u32 wr0 = rb + xr < rows ? rb + xr : rmax;
+  const u32 wr1 = rb + xr + 64u < rows ? rb + xr + 64u : rmax;
+  const u32 wr2 = rb + xr + 128u < rows ? rb + xr + 128u : rmax;
+  const u32 wr3 = rb + xr + 192u < rows ? rb + xr + 192u : rmax;
+  const G float *w_base = W + xc4;
+
+  f32x4 rx  = __builtin_nontemporal_load((const G f32x4 *)xp);
+  f32x4 rw0 = *(const G f32x4 *)(w_base + (unsigned long)wr0 * cols);
+  f32x4 rw1 = *(const G f32x4 *)(w_base + (unsigned long)wr1 * cols);
+  f32x4 rw2 = *(const G f32x4 *)(w_base + (unsigned long)wr2 * cols);
+  f32x4 rw3 = *(const G f32x4 *)(w_base + (unsigned long)wr3 * cols);
+
+  gf_f8 acc[2][4];
+#pragma unroll
+  for (u32 i = 0; i < 2u; i++)
+#pragma unroll
+    for (u32 j = 0; j < 4u; j++) acc[i][j] = (gf_f8)(0.0f);
+
+  for (u32 k = 0u; k < cols; k += 16u) {
+    *(LDSP gf_u2 *)&gf256_x[xr][xc4] = gf_f4_bf16(rx);
+    *(LDSP gf_u2 *)&gf256_w[xr +   0u][xc4] = gf_f4_bf16(rw0);
+    *(LDSP gf_u2 *)&gf256_w[xr +  64u][xc4] = gf_f4_bf16(rw1);
+    *(LDSP gf_u2 *)&gf256_w[xr + 128u][xc4] = gf_f4_bf16(rw2);
+    *(LDSP gf_u2 *)&gf256_w[xr + 192u][xc4] = gf_f4_bf16(rw3);
+    lbarrier();
+
+    const u32 kn = k + 16u < cols ? k + 16u : k;
+    rx  = __builtin_nontemporal_load((const G f32x4 *)(xp + kn));
+    rw0 = *(const G f32x4 *)(w_base + (unsigned long)wr0 * cols + kn);
+    rw1 = *(const G f32x4 *)(w_base + (unsigned long)wr1 * cols + kn);
+    rw2 = *(const G f32x4 *)(w_base + (unsigned long)wr2 * cols + kn);
+    rw3 = *(const G f32x4 *)(w_base + (unsigned long)wr3 * cols + kn);
+
+    {
+      const gf_s16 b0 = gf256_ld16(&gf256_w[32u * w + rl][0]);
+#pragma unroll
+      for (u32 j = 0; j < 4u; j++) {
+        const gf_s16 aj = gf256_ld16(&gf256_x[16u * j + rl][0]);
+        acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aj, b0, acc[0][j]);
+        __asm__ volatile("" : "+v"(acc[0][j]));
+      }
+    }
+    {
+      const gf_s16 b1 = gf256_ld16(&gf256_w[32u * w + 16u + rl][0]);
+#pragma unroll
+      for (u32 j = 0; j < 4u; j++) {
+        const gf_s16 aj = gf256_ld16(&gf256_x[16u * j + rl][0]);
+        acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aj, b1, acc[1][j]);
+        __asm__ volatile("" : "+v"(acc[1][j]));
+      }
+    }
+    lbarrier();
+  }
+
+  float bv0 = 0.0f, bv1 = 0.0f;
+  const u32 r0 = rb + 32u * w + rl, r1 = r0 + 16u;
+  if (bias) {
+    if (r0 < rows) bv0 = bias[r0];
+    if (r1 < rows) bv1 = bias[r1];
+  }
+#pragma unroll
+  for (u32 j = 0; j < 4u; j++) {
+    if (16u * j >= nt) break;
+#pragma clang loop unroll(disable)
+    for (u32 v = 0; v < 8u; v++) {
+      const u32 pj = 16u * j + 2u * v + hl;
+      if (pj >= nt) continue;
+      const u32 tok = t0 + pj;
+      G float *yr = (G float *)((G u8 *)Y + (unsigned long)tok * ys);
+      const G float *rr = res ? (const G float *)((const G u8 *)res + (unsigned long)tok * rs) : 0;
+      if (r0 < rows) yr[r0] = acc[0][j][v] + bv0 + (rr ? rr[r0] : 0.0f);
+      if (r1 < rows) yr[r1] = acc[1][j][v] + bv1 + (rr ? rr[r1] : 0.0f);
+    }
+  }
+}
+#endif
+
 KERNEL ie_gemm_f32_bf16p(const G float *w, const G float *x, G float *y, u32 rows, u32 cols, const G float *bias,
                          const G float *res, u32 xs, u32 ys, u32 rs, u32 T) {
   const u32 r0 = wgid() * 256u, t0 = tokid() * 32u;
