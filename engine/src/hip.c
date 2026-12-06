@@ -309,7 +309,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_PF_RUN,   /* decode weight prefetch on a second queue (pf_step) */
        K_GEMM_Q8W64, /* gfx11: ie_gemm_q8w with 64-token passes, for chunks of up to 64 tokens */
        K_GEMM_X8_GUL, /* gfx11: fused gate/up expert WMMA GEMM + SwiGLU + Q8 for prompt chunks */
-       K_GEXP_VT, K_GEXP_VT_GUL, K_GEXP_VT_GUL_T, K_GEXP_VT_DN, K_GEXP_VT_DN_T, /* small-T Q8T expert verify */
+       K_GEXP_VT, K_GEXP_VT_GUL, K_GEXP_VT_GUL_T, K_GEXP_VT_GUL_C, K_GEXP_VT_GUL_ACT8, K_GEXP_VT_GUL_ACT16, K_GEXP_VT_DN, K_GEXP_VT_DN_T, K_GEXP_VT_DN_SUM, /* small-T Q8T expert verify */
        K_GEMV_Q8_XT8, K_GEMV_Q8_XT8_64, K_GEMV_Q8_XT8_64R2, K_GEMV_Q8_XT8_128, K_GEMV_Q8_XT8_K, K_GEMV_Q8_XT8_K2, K_GEMV_Q8_XT8_SK4, K_HC_NORM_DOWN_XT8, K_HC_NORM_DOWN_XT16, K_GEMV_Q8_XT16, K_GEMV_Q8_XT16_64R2, K_GEMV_Q8_XT16_K64, K_GEMV_Q8_XT16_128SK2, K_GEMV_Q8_XT16_SK4, /* verify T=2..16 NT Q8 GEMV */
        K_Q4_ROUTER_ROUTE_XT8, K_Q4_ROUTER_ROUTE_XT8_V2, K_Q4_ROUTER_ROUTE_XT16_V2, /* verify T=2..16 fused router f32 GEMV + moe_route + moe_sort */
        K_GDN_PREP_RING_S, /* ie_gdn_prep_ring with contiguous per-wave slices + 3-elem shift register */
@@ -492,7 +492,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
                "ie_hc_init", "ie_grmsnorm", "ie_hc_silu", "ie_hc_mix", "ie_hc_combine", "ie_shexp_gate", "ie_ple_gate", "ie_ple_conv", "ie_ple_conv_tr", "ie_hc_mean",
                "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t", "ie_embed_q8_t", "ie_hc_upmix_t", "ie_hc_norm_rn_t", "ie_hc_upmix_rn_t",
-               "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_gemm_x8_gul", "ie_gexp_vt", "ie_gexp_vt_gul", "ie_gexp_vt_gul_t", "ie_gexp_vt_dn", "ie_gexp_vt_dn_t", "ie_gemv_q8q8_xt8", "ie_gemv_q8q8_xt8_64", "ie_gemv_q8q8_xt8_64r2", "ie_gemv_q8q8_xt8_128", "ie_gemv_q8q8_xt8_k", "ie_gemv_q8q8_xt8_k2", "ie_gemv_q8q8_xt8_sk4", "ie_hc_norm_down_xt8", "ie_hc_norm_down_xt16", "ie_gemv_q8q8_xt16", "ie_gemv_q8q8_xt16_64r2", "ie_gemv_q8q8_xt16_k64", "ie_gemv_q8q8_xt16_128sk2", "ie_gemv_q8q8_xt16_sk4", "ie_q4_router_route_xt8", "ie_q4_router_route_xt8_v2", "ie_q4_router_route_xt16_v2", "ie_gdn_prep_ring_s", "ie_attn_fa_fast", "ie_gemm_f32_t64", "ie_gemm_q8w64_k4", "ie_gexp_dnl_r4t", "ie_attn_dec_f16", "ie_attn_ver_f16", "ie_gdn1p_nt", "ie_gdn1p_f16", "ie_gdn_replay_f16", "ie_df_attn_g2", "ie_df_attn_wmma", "ie_df_conv_q8", "ie_df_conv_rn_q8", "ie_gexp_gul", "ie_gexp_gul_r4t", "ie_gexp_dnl",
+               "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_gemm_x8_gul", "ie_gexp_vt", "ie_gexp_vt_gul", "ie_gexp_vt_gul_t", "ie_gexp_vt_gul_c", "ie_gexp_vt_gul_act8", "ie_gexp_vt_gul_act16", "ie_gexp_vt_dn", "ie_gexp_vt_dn_t", "ie_gexp_vt_dn_sum", "ie_gemv_q8q8_xt8", "ie_gemv_q8q8_xt8_64", "ie_gemv_q8q8_xt8_64r2", "ie_gemv_q8q8_xt8_128", "ie_gemv_q8q8_xt8_k", "ie_gemv_q8q8_xt8_k2", "ie_gemv_q8q8_xt8_sk4", "ie_hc_norm_down_xt8", "ie_hc_norm_down_xt16", "ie_gemv_q8q8_xt16", "ie_gemv_q8q8_xt16_64r2", "ie_gemv_q8q8_xt16_k64", "ie_gemv_q8q8_xt16_128sk2", "ie_gemv_q8q8_xt16_sk4", "ie_q4_router_route_xt8", "ie_q4_router_route_xt8_v2", "ie_q4_router_route_xt16_v2", "ie_gdn_prep_ring_s", "ie_attn_fa_fast", "ie_gemm_f32_t64", "ie_gemm_q8w64_k4", "ie_gexp_dnl_r4t", "ie_attn_dec_f16", "ie_attn_ver_f16", "ie_gdn1p_nt", "ie_gdn1p_f16", "ie_gdn_replay_f16", "ie_df_attn_g2", "ie_df_attn_wmma", "ie_df_conv_q8", "ie_df_conv_rn_q8", "ie_gexp_gul", "ie_gexp_gul_r4t", "ie_gexp_dnl",
                "ie_gdn1_t1",
                "ie_gdn1_t1_v6_f16r",
                "ie_gdn1_t1_v6_f16r_t",
@@ -855,6 +855,7 @@ typedef struct {
   int gq_ch_fixed;         /* IE_ATTN_GQ_CH set: that chunk always */
   int flint;               /* the model is flint (its megakernel builds) */
   u32 *ms_offs, *ms_list, *ms_packs, *ms_npacks; /* flint/inkling MoE sort + R6 compact packs */
+  int q4_act_valid; /* compact LPT active-expert list populated in ms_packs/ms_npacks */
   void *hc_sq; /* ie_hc_upmix_t's input: ie_hc_silu's Q8 rows of a prompt chunk (the graph may reuse its own buffer
                 * for the mix output, which the fused kernel writes while other workgroups still read the Q8 rows) */
   size_t hc_sq_bytes;
@@ -3333,7 +3334,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_hadq = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
     }
-    if (i == K_ATTN_DEC_F16 || i == K_EMBED_Q8_T || i == K_GEXP_DNL_R4T || i == K_HC_UPMIX_T || i == K_HC_NORM_RN_T || i == K_HC_UPMIX_RN_T || i == K_PF_RUN || i == K_GEMM_Q8W64 || i == K_GEMM_X8_GUL || i == K_GEXP_VT || i == K_GEXP_VT_GUL || i == K_GEXP_VT_GUL_T || i == K_GEXP_VT_DN || i == K_GEXP_VT_DN_T || i == K_GEMV_Q8_XT8 || i == K_GEMV_Q8_XT8_64 || i == K_GEMV_Q8_XT8_64R2 || i == K_GEMV_Q8_XT8_128 || i == K_GEMV_Q8_XT8_K || i == K_GEMV_Q8_XT8_K2 || i == K_GEMV_Q8_XT8_SK4 || i == K_HC_NORM_DOWN_XT8 || i == K_HC_NORM_DOWN_XT16 || i == K_GEMV_Q8_XT16 || i == K_GEMV_Q8_XT16_64R2 || i == K_GEMV_Q8_XT16_K64 || i == K_GEMV_Q8_XT16_128SK2 || i == K_GEMV_Q8_XT16_SK4 || i == K_Q4_ROUTER_ROUTE_XT8 || i == K_Q4_ROUTER_ROUTE_XT8_V2 || i == K_Q4_ROUTER_ROUTE_XT16_V2 || i == K_GDN_PREP_RING_S || i == K_ATTN_FA_FAST || i == K_GEMM_F32_T64 || i == K_GEMM_Q8W64_K4 || i == K_GEXP_GUL || i == K_GEXP_GUL_R4T || i == K_GEXP_DNL || i == K_GDN1_T1 || i == K_GDN1_T1_V6_F16R || i == K_GDN1_T1_V6_F16R_T || i == K_HC_NORM_DOWN || i == K_HC_NORM_DOWN_X || i == K_HC_POST_X || i == K_Q4_SHEXP_DOWN || i == K_Q4_SHEXP_DOWN_X || i == K_GDN_WY_BF16 || i == K_GDN_SEQ_BF16 || i == K_GEMM_F32_BF16 || i == K_GEMM_F32_BF16P || i == K_GEMM_X8_F16W || i == K_MOE_SUM_F16V4 || i == K_MOE_SUM_F32V4 || i == K_SHEXP_DOT || i == K_Q4_SHEXP_DOWN_XT || i == K_HC_NORM_RN_F4 || i == K_HC_NORM_RN_F4_NT || i == K_HC_NORM_RN_F4_S || i == K_GEMM_Q8W_128X64 || i == K_GEMM_Q8W_256X64 || i == K_GEMM_X8_GUL_64 || i == K_GEMM_X8_64 || i == K_GEMM_X8_F16W_64 || i == K_SHEXP_DOT_V2 || i == K_GEMM_F32_BF16_64 || i == K_HC_UPMIX_RN_V2 || i == K_HC_UPMIX_RN_V2_NT || i == K_HC_UPMIX_RN_T8 || i == K_HC_UPMIX_RN_T8_NT || i == K_HC_UPMIX_RN_T16 || i == K_HC_UPMIX_RN_T16_NT || i == K_GEMM_Q8W_F16M || i == K_GEMM_Q8W_F16M128 || i == K_GEMM_X8_GUL_F16M || i == K_GEMM_X8_F16W_F16M || i == K_GEMM_Q8W_128X64_V3 || i == K_GEMM_Q8W_128X64_V3_NT || i == K_GEMM_X8_GUL_V2 || i == K_GEMM_F32_BF16_256X64 || i == K_GDN_PREP_BF16 || i == K_GDN_WY_BF16_V2 || i == K_GDN_SEQ_BF16_D32 || i == K_GDN_GNORM_Q8_BF16 || i == K_HC_NORM_RN_H2H_F16 || i == K_HC_NORM_RN_H2H_BF16 || i == K_HC_NORM_RN_HEDGE_F16 ||
+    if (i == K_ATTN_DEC_F16 || i == K_EMBED_Q8_T || i == K_GEXP_DNL_R4T || i == K_HC_UPMIX_T || i == K_HC_NORM_RN_T || i == K_HC_UPMIX_RN_T || i == K_PF_RUN || i == K_GEMM_Q8W64 || i == K_GEMM_X8_GUL || i == K_GEXP_VT || i == K_GEXP_VT_GUL || i == K_GEXP_VT_GUL_T || i == K_GEXP_VT_GUL_C || i == K_GEXP_VT_GUL_ACT8 || i == K_GEXP_VT_GUL_ACT16 || i == K_GEXP_VT_DN || i == K_GEXP_VT_DN_T || i == K_GEXP_VT_DN_SUM || i == K_GEMV_Q8_XT8 || i == K_GEMV_Q8_XT8_64 || i == K_GEMV_Q8_XT8_64R2 || i == K_GEMV_Q8_XT8_128 || i == K_GEMV_Q8_XT8_K || i == K_GEMV_Q8_XT8_K2 || i == K_GEMV_Q8_XT8_SK4 || i == K_HC_NORM_DOWN_XT8 || i == K_HC_NORM_DOWN_XT16 || i == K_GEMV_Q8_XT16 || i == K_GEMV_Q8_XT16_64R2 || i == K_GEMV_Q8_XT16_K64 || i == K_GEMV_Q8_XT16_128SK2 || i == K_GEMV_Q8_XT16_SK4 || i == K_Q4_ROUTER_ROUTE_XT8 || i == K_Q4_ROUTER_ROUTE_XT8_V2 || i == K_Q4_ROUTER_ROUTE_XT16_V2 || i == K_GDN_PREP_RING_S || i == K_ATTN_FA_FAST || i == K_GEMM_F32_T64 || i == K_GEMM_Q8W64_K4 || i == K_GEXP_GUL || i == K_GEXP_GUL_R4T || i == K_GEXP_DNL || i == K_GDN1_T1 || i == K_GDN1_T1_V6_F16R || i == K_GDN1_T1_V6_F16R_T || i == K_HC_NORM_DOWN || i == K_HC_NORM_DOWN_X || i == K_HC_POST_X || i == K_Q4_SHEXP_DOWN || i == K_Q4_SHEXP_DOWN_X || i == K_GDN_WY_BF16 || i == K_GDN_SEQ_BF16 || i == K_GEMM_F32_BF16 || i == K_GEMM_F32_BF16P || i == K_GEMM_X8_F16W || i == K_MOE_SUM_F16V4 || i == K_MOE_SUM_F32V4 || i == K_SHEXP_DOT || i == K_Q4_SHEXP_DOWN_XT || i == K_HC_NORM_RN_F4 || i == K_HC_NORM_RN_F4_NT || i == K_HC_NORM_RN_F4_S || i == K_GEMM_Q8W_128X64 || i == K_GEMM_Q8W_256X64 || i == K_GEMM_X8_GUL_64 || i == K_GEMM_X8_64 || i == K_GEMM_X8_F16W_64 || i == K_SHEXP_DOT_V2 || i == K_GEMM_F32_BF16_64 || i == K_HC_UPMIX_RN_V2 || i == K_HC_UPMIX_RN_V2_NT || i == K_HC_UPMIX_RN_T8 || i == K_HC_UPMIX_RN_T8_NT || i == K_HC_UPMIX_RN_T16 || i == K_HC_UPMIX_RN_T16_NT || i == K_GEMM_Q8W_F16M || i == K_GEMM_Q8W_F16M128 || i == K_GEMM_X8_GUL_F16M || i == K_GEMM_X8_F16W_F16M || i == K_GEMM_Q8W_128X64_V3 || i == K_GEMM_Q8W_128X64_V3_NT || i == K_GEMM_X8_GUL_V2 || i == K_GEMM_F32_BF16_256X64 || i == K_GDN_PREP_BF16 || i == K_GDN_WY_BF16_V2 || i == K_GDN_SEQ_BF16_D32 || i == K_GDN_GNORM_Q8_BF16 || i == K_HC_NORM_RN_H2H_F16 || i == K_HC_NORM_RN_H2H_BF16 || i == K_HC_NORM_RN_HEDGE_F16 ||
           i == K_HC_NORM_RN_HEDGE_BF16 || i == K_HC_UPMIX_RN_F16 || i == K_HC_UPMIX_RN_F16_NT ||
           i == K_HC_UPMIX_RN_BF16 || i == K_HC_UPMIX_RN_BF16_NT || i == K_ATTN_FA_HD256_V2 || i == K_ATTN_FA_W8 || i == K_Q4_ROUTER_ROUTE) { /* optional: without them, one launch per token / the GEMM and mix apart */
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
@@ -7362,6 +7363,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             launch(b, sk, sk == K_MOE_SORT && !mk.rec ? IE_MS_GROUPS : 1u, sa);
           }
         }
+        b->q4_act_valid = 0;
         break;
       }
       case OP_GEMV_EXP: {
@@ -7687,6 +7689,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             launch_t(b, K_MOE_SUM, elem_groups, T, args);
           }
         }
+        b->q4_act_valid = 0;
         break;
       }
       case OP_BIAS: {
@@ -12676,7 +12679,10 @@ static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
         if (b->k[kt]) {
           void *RN = HP(b->hc_rn_buf, 0), *NW = b->hc_rn_nw;
           u32 rns = g->bufs[b->hc_rn_buf].stride;
-          void *t8a[] = {&LO, &las, &ssc, &QW, &QS, &RN, &rns, &NW, &XN, &xns, &MX, &mxs, &MQ, &mqs, &n, &msc, &TT};
+          static int up_deadb = -1;
+          if (up_deadb < 0) up_deadb = getenv("IE_UPMIX_DEADB") ? atoi(getenv("IE_UPMIX_DEADB")) : 0;
+          void *MX_out = (up_deadb > 0 && hc_mix_dead_b(g, i + 2u, om)) ? NULL : MX;
+          void *t8a[] = {&LO, &las, &ssc, &QW, &QS, &RN, &rns, &NW, &XN, &xns, &MX_out, &mxs, &MQ, &mqs, &n, &msc, &TT};
           b->hc_xn_buf = -1;
           launch(b, kt, n / 32u, t8a);
           return 3u;
@@ -12884,42 +12890,105 @@ static u32 qwen4_router_xt8_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
   const int k_rt = (T > 8u) ? K_Q4_ROUTER_ROUTE_XT16_V2 : (use_v2 ? K_Q4_ROUTER_ROUTE_XT8_V2 : K_Q4_ROUTER_ROUTE_XT8);
   u32 maxg = (rows + 7u) / 8u;
   u32 ng = (use_v2 && rtwg > 0 && (u32)rtwg < maxg) ? (u32)rtwg : maxg;
-  void *args[] = {&W0, &X, &Y, &rows, &cols, &BIAS, &RES, &xs, &ys, &rs, &TT, &KK, &RBIAS, &sc, &RT, &ost, &b->ms_offs, &b->ms_list, &CNT};
+  void *PK = b->ms_packs, *NPK = b->ms_npacks;
+  void *args[] = {&W0, &X, &Y, &rows, &cols, &BIAS, &RES, &xs, &ys, &rs, &TT, &KK, &RBIAS, &sc, &RT, &ost, &b->ms_offs, &b->ms_list, &CNT, &PK, &NPK};
   tr_span(g, i, 2u);
   launch(b, k_rt, ng, args);
+  b->q4_act_valid = (PK && NPK && rows <= 512u) ? 1 : 0;
   return 2u;
 }
-/* Qwen4 T=2..8 high-MLP Q8T fused expert gate/up + SwiGLU + Q8 quant (IE_GEXP_VT2=1 NT, =2 temporal). */
+/* Qwen4 T=2..16 high-MLP Q8T fused MoE (IE_GEXP_VT2=2 temporal; IE_MOE_VT_ACT=1..3 compact LPT + fused dn_sum). */
 static u32 qwen4_moe_vt_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
-  static int gvt2 = -1;
+  static int gvt2 = -1, vt16_gu = -1, vt_act = -1;
   if (gvt2 < 0) gvt2 = getenv("IE_GEXP_VT2") ? atoi(getenv("IE_GEXP_VT2")) : 2;
-  static int vt16_gu = -1;
   if (vt16_gu < 0) vt16_gu = getenv("IE_VT16") ? atoi(getenv("IE_VT16")) : 1;
+  if (vt_act < 0) vt_act = getenv("IE_MOE_VT_ACT") ? atoi(getenv("IE_MOE_VT_ACT")) : 1;
   if (gvt2 <= 0 || T < 2u || T > (vt16_gu > 0 ? 16u : 8u) || i + 2u > i1) return 0;
-  const int kgul = (gvt2 == 2 && b->k[K_GEXP_VT_GUL_T]) ? K_GEXP_VT_GUL_T : K_GEXP_VT_GUL;
-  if (!b->k[kgul]) return 0;
   const graph *g = b->g;
   const op *o = &g->ops[i], *on_op = &g->ops[i + 1u];
-  if (o->kind != OP_GEMV_EXP || on_op->kind != OP_MOE_SWIGLU || on_op->a != o->b || on_op->qo < 0) return 0;
+  if (o->kind != OP_GEMV_EXP) return 0;
   const mat *w = o->w;
-  const u32 eff = on_op->n, K = o->nh;
-  if (!w || w->kind != MAT_Q8 || !w->tiled || w->nb == 0u || w->nb > 64u || w->rows != 2u * eff || (eff & 31u) != 0u ||
-      w->lora || w->had || o->aoff || o->boff || o->coff || o->res >= 0 || o->astr != 0u ||
-      on_op->aoff || on_op->boff || on_op->nh != K) return 0;
-  const int in_id[1] = {o->a}, out_id[1] = {on_op->qo};
-  if (!hc_disjoint(g, in_id, 1, out_id, 1)) return 0;
-  const u32 xs = g->bufs[o->a].stride, gstr = on_op->astr, qstr = on_op->bstr;
-  if (o->bstr != gstr || g->bufs[o->b].stride != K * gstr || g->bufs[on_op->qo].stride != K * qstr) return 0;
-  void *w0 = b->d[i].w0, *w1 = b->d[i].w1;
-  void *A = b->arena + g->bufs[o->a].off;
-  void *Y = (on_op->dead_b && deadb_on()) ? NULL : (void *)(b->arena + g->bufs[o->b].off);
-  void *MQ = b->arena + g->bufs[on_op->qo].off;
-  u32 nb = w->nb, qwn = w->rows * nb * 8u, qsn = w->rows * nb, xdiv = K;
-  u32 eff_arg = eff, xs_arg = xs, gs_arg = gstr, qs_arg = qstr;
-  void *ta[] = {&w0, &w1, &A, &Y, &MQ, &eff_arg, &nb, &b->ms_list, &b->ms_offs, &qwn, &qsn, &xs_arg, &gs_arg, &qs_arg, &xdiv};
-  tr_span(g, i, 2u);
-  launch_t(b, kgul, eff >> 5, b->m->n_exp, ta);
-  return 2u;
+  const u32 K = o->nh;
+  const u32 max_act = T * K < b->m->n_exp ? T * K : b->m->n_exp;
+  if (on_op->kind == OP_MOE_SWIGLU && on_op->a == o->b && on_op->qo >= 0) {
+    const u32 eff = on_op->n;
+    if (!w || w->kind != MAT_Q8 || !w->tiled || w->nb == 0u || w->nb > 64u || w->rows != 2u * eff || (eff & 31u) != 0u ||
+        w->lora || w->had || o->aoff || o->boff || o->coff || o->res >= 0 || o->astr != 0u ||
+        on_op->aoff || on_op->boff || on_op->nh != K) return 0;
+    const int in_id[1] = {o->a}, out_id[1] = {on_op->qo};
+    if (!hc_disjoint(g, in_id, 1, out_id, 1)) return 0;
+    const u32 xs = g->bufs[o->a].stride, gstr = on_op->astr, qstr = on_op->bstr;
+    if (o->bstr != gstr || g->bufs[o->b].stride != K * gstr || g->bufs[on_op->qo].stride != K * qstr) return 0;
+    void *w0 = b->d[i].w0, *w1 = b->d[i].w1;
+    void *A = b->arena + g->bufs[o->a].off;
+    void *Y = (on_op->dead_b && deadb_on()) ? NULL : (void *)(b->arena + g->bufs[o->b].off);
+    void *MQ = b->arena + g->bufs[on_op->qo].off;
+    u32 nb = w->nb, qwn = w->rows * nb * 8u, qsn = w->rows * nb, xdiv = K;
+    u32 eff_arg = eff, xs_arg = xs, gs_arg = gstr, qs_arg = qstr;
+    if (vt_act > 0 && b->q4_act_valid && b->ms_packs && b->ms_npacks && max_act > 0u) {
+      int ka = -1;
+      if (T > 8u && vt_act >= 2 && b->k[K_GEXP_VT_GUL_ACT16]) ka = K_GEXP_VT_GUL_ACT16;
+      else if (T <= 8u && vt_act == 2 && b->k[K_GEXP_VT_GUL_ACT8]) ka = K_GEXP_VT_GUL_ACT8;
+      else if (b->k[K_GEXP_VT_GUL_C]) ka = K_GEXP_VT_GUL_C;
+      if (ka >= 0) {
+        void *ta[] = {&w0, &w1, &A, &Y, &MQ, &eff_arg, &nb, &b->ms_list, &b->ms_offs, &b->ms_packs, &b->ms_npacks, &qwn, &qsn, &xs_arg, &gs_arg, &qs_arg, &xdiv};
+        tr_span(g, i, 2u);
+        launch_t(b, ka, eff >> 5, max_act, ta);
+        return 2u;
+      }
+    }
+    const int kgul = (gvt2 == 2 && b->k[K_GEXP_VT_GUL_T]) ? K_GEXP_VT_GUL_T : K_GEXP_VT_GUL;
+    if (!b->k[kgul]) return 0;
+    void *ta[] = {&w0, &w1, &A, &Y, &MQ, &eff_arg, &nb, &b->ms_list, &b->ms_offs, &qwn, &qsn, &xs_arg, &gs_arg, &qs_arg, &xdiv};
+    tr_span(g, i, 2u);
+    launch_t(b, kgul, eff >> 5, b->m->n_exp, ta);
+    return 2u;
+  }
+  if (vt_act > 0 && b->q4_act_valid && b->ms_packs && b->ms_npacks && max_act > 0u &&
+      b->k[K_GEXP_VT_DN_SUM] && on_op->kind == OP_MOE_SUM && on_op->a == o->b && on_op->c == o->c &&
+      !on_op->aoff && !on_op->boff && !on_op->coff && on_op->nh == K &&
+      !(g->bufs[on_op->a].rows && T > g->bufs[on_op->a].rows)) {
+    const u32 rows = w ? w->rows : 0u;
+    if (!w || w->kind != MAT_Q8 || !w->tiled || w->nb == 0u || w->nb > 16u || rows == 0u ||
+        on_op->n != rows || (rows & 3u) != 0u || ((rows + 63u) / 64u) > 16384u ||
+        w->lora || w->had || o->aoff || o->boff || o->coff || o->res >= 0 || o->astr == 0u) return 0;
+    const u32 xs = o->astr, ys = o->bstr, y_tok_s = g->bufs[o->b].stride, os = g->bufs[on_op->b].stride, rts = g->bufs[on_op->c].stride;
+    if (g->bufs[o->a].stride != K * xs || y_tok_s != K * ys || ys != rows * 4u || (ys & 15u) != 0u || (y_tok_s & 15u) != 0u || (os & 15u) != 0u)
+      return 0;
+    int res_id = on_op->res;
+    void *RES = res_id >= 0 ? (void *)(b->arena + g->bufs[res_id].off) : NULL;
+    u32 rs = res_id >= 0 ? g->bufs[res_id].stride : 0u;
+    void *SG = NULL;
+    int clear_sg = 0;
+    if (b->shexp_sg_buf >= 0 && res_id == b->shexp_sg_buf) {
+      res_id = b->shexp_raw_buf;
+      RES = b->shexp_raw_ptr;
+      rs = g->bufs[res_id].stride;
+      SG = b->shexp_sg_ptr;
+      clear_sg = 1;
+    }
+    if (RES && (rs & 15u) != 0u) return 0;
+    int in_ids[4] = {o->a, o->b, o->c, res_id};
+    if (!hc_disjoint(g, in_ids, res_id >= 0 ? 4 : 3, &on_op->b, 1)) return 0;
+    if (!b->moe_cnt) {
+      HIP(H.Malloc((void **)&b->moe_cnt, 65536));
+      HIP(H.Memset(b->moe_cnt, 0, 65536));
+    }
+    void *w0 = b->d[i].w0, *w1 = b->d[i].w1;
+    void *A = b->arena + g->bufs[o->a].off, *Y = b->arena + g->bufs[o->b].off;
+    void *OB = b->arena + g->bufs[on_op->b].off, *RT = b->arena + g->bufs[on_op->c].off;
+    void *CNT = b->moe_cnt;
+    u32 rows_a = rows, nb = w->nb, qwn = rows * nb * 8u, qsn = rows * nb, xdiv = 1u;
+    u32 xs_a = xs, ys_a = ys, K_a = K, T_a = T, yts_a = y_tok_s, os_a = os, rts_a = rts, rs_a = rs;
+    void *dna[] = {&w0, &w1, &A, &Y, &rows_a, &nb, &b->ms_list, &b->ms_offs, &b->ms_packs, &b->ms_npacks,
+                   &qwn, &qsn, &xs_a, &ys_a, &xdiv, &OB, &RT, &RES, &SG, &K_a, &T_a, &yts_a, &os_a, &rts_a, &rs_a, &CNT};
+    if (clear_sg) { b->shexp_sg_buf = -1; b->shexp_raw_buf = -1; }
+    b->q4_act_valid = 0;
+    tr_span(g, i, 2u);
+    launch_t(b, K_GEXP_VT_DN_SUM, (rows + 63u) / 64u, max_act, dna);
+    return 2u;
+  }
+  return 0;
 }
 /* Qwen4 MoE prompt-chunk gate/up + SwiGLU fusion (IE_X8_GUL=0: off): OP_GEMV_EXP (gate/up) + OP_MOE_SWIGLU
  * into one launch of ie_gemm_x8_gul (eliminates 40 launches + 10.74 GB ye DRAM traffic at 4K; bitwise exact). */

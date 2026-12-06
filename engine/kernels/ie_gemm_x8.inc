@@ -1643,7 +1643,7 @@ static inline __attribute__((always_inline)) void hc_upmix_rn_t8_body(
       sum = __builtin_fmaf(xn_v, urn_fast_sigmoid(urn8_lds.y[w][32u * s + l]), sum);
     }
     const float yv = sum * mescale;
-    ((G float *)((G u8 *)out + (unsigned long)w * bs))[d0 + l] = yv;
+    if (out) ((G float *)((G u8 *)out + (unsigned long)w * bs))[d0 + l] = yv;
     if (qo) quant_wave(yv, (d0 + l) >> 5, qo + (unsigned long)w * qstr, n >> 5);
   }
 }
@@ -1772,7 +1772,7 @@ static inline __attribute__((always_inline)) void hc_upmix_rn_t16_body(
       sum = __builtin_fmaf(xn_v, urn_fast_sigmoid(urn16_lds.y[w][32u * s + l]), sum);
     }
     const float yv = sum * mescale;
-    ((G float *)((G u8 *)out + (unsigned long)w * bs))[d0 + l] = yv;
+    if (out) ((G float *)((G u8 *)out + (unsigned long)w * bs))[d0 + l] = yv;
     if (qo) quant_wave(yv, (d0 + l) >> 5, qo + (unsigned long)w * qstr, n >> 5);
   }
   if (w + 8u < T) {
@@ -1785,7 +1785,7 @@ static inline __attribute__((always_inline)) void hc_upmix_rn_t16_body(
       sum = __builtin_fmaf(xn_v, urn_fast_sigmoid(urn16_lds.y[tok][32u * s + l]), sum);
     }
     const float yv = sum * mescale;
-    ((G float *)((G u8 *)out + (unsigned long)tok * bs))[d0 + l] = yv;
+    if (out) ((G float *)((G u8 *)out + (unsigned long)tok * bs))[d0 + l] = yv;
     if (qo) quant_wave(yv, (d0 + l) >> 5, qo + (unsigned long)tok * qstr, n >> 5);
   }
 }
