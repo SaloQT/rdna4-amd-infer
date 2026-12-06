@@ -319,7 +319,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_GEXP_DNL_R4T, /* bitwise-exact 4-row/wave temporal down GEMV (IE_DNL_R4T) */
        K_ATTN_DEC_F16, /* T=1 hd=256 grp=8 FP16 KV Flash-Decoding (IE_ATTN_DEC) */
        K_ATTN_VER_F16, K_GDN1P_NT, K_GDN1P_F16, K_GDN_REPLAY_F16,
-       K_DF_ATTN_G2, K_DF_CONV_Q8, K_DF_CONV_RN_Q8,
+       K_DF_ATTN_G2, K_DF_ATTN_WMMA, K_DF_CONV_Q8, K_DF_CONV_RN_Q8,
        K_GEXP_GUL, K_GEXP_GUL_R4T, K_GEXP_DNL, /* decode: expert gate/up + SwiGLU, expert down + moe_sum */
        K_GDN1_T1, K_GDN1_T1_V6_F16R, K_GDN1_T1_V6_F16R_T, /* decode: T=1 ie_gdn1 (f32 / DAMP f16 NT / f16 temporal) */
        K_HC_NORM_DOWN, K_HC_NORM_DOWN_X, /* decode: fused ie_hc_norm + w_down */
@@ -492,7 +492,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
                "ie_hc_init", "ie_grmsnorm", "ie_hc_silu", "ie_hc_mix", "ie_hc_combine", "ie_shexp_gate", "ie_ple_gate", "ie_ple_conv", "ie_ple_conv_tr", "ie_hc_mean",
                "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t", "ie_embed_q8_t", "ie_hc_upmix_t", "ie_hc_norm_rn_t", "ie_hc_upmix_rn_t",
-               "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_gemm_x8_gul", "ie_gexp_vt", "ie_gexp_vt_gul", "ie_gexp_vt_gul_t", "ie_gexp_vt_dn", "ie_gexp_vt_dn_t", "ie_gemv_q8q8_xt8", "ie_gemv_q8q8_xt8_64", "ie_gemv_q8q8_xt8_64r2", "ie_gemv_q8q8_xt8_128", "ie_gemv_q8q8_xt8_k", "ie_gemv_q8q8_xt8_k2", "ie_gemv_q8q8_xt8_sk4", "ie_hc_norm_down_xt8", "ie_hc_norm_down_xt16", "ie_gemv_q8q8_xt16", "ie_gemv_q8q8_xt16_64r2", "ie_gemv_q8q8_xt16_k64", "ie_gemv_q8q8_xt16_128sk2", "ie_gemv_q8q8_xt16_sk4", "ie_q4_router_route_xt8", "ie_q4_router_route_xt8_v2", "ie_q4_router_route_xt16_v2", "ie_gdn_prep_ring_s", "ie_attn_fa_fast", "ie_gemm_f32_t64", "ie_gemm_q8w64_k4", "ie_gexp_dnl_r4t", "ie_attn_dec_f16", "ie_attn_ver_f16", "ie_gdn1p_nt", "ie_gdn1p_f16", "ie_gdn_replay_f16", "ie_df_attn_g2", "ie_df_conv_q8", "ie_df_conv_rn_q8", "ie_gexp_gul", "ie_gexp_gul_r4t", "ie_gexp_dnl",
+               "ie_gemv_q8q8_x", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_gemm_x8_gul", "ie_gexp_vt", "ie_gexp_vt_gul", "ie_gexp_vt_gul_t", "ie_gexp_vt_dn", "ie_gexp_vt_dn_t", "ie_gemv_q8q8_xt8", "ie_gemv_q8q8_xt8_64", "ie_gemv_q8q8_xt8_64r2", "ie_gemv_q8q8_xt8_128", "ie_gemv_q8q8_xt8_k", "ie_gemv_q8q8_xt8_k2", "ie_gemv_q8q8_xt8_sk4", "ie_hc_norm_down_xt8", "ie_hc_norm_down_xt16", "ie_gemv_q8q8_xt16", "ie_gemv_q8q8_xt16_64r2", "ie_gemv_q8q8_xt16_k64", "ie_gemv_q8q8_xt16_128sk2", "ie_gemv_q8q8_xt16_sk4", "ie_q4_router_route_xt8", "ie_q4_router_route_xt8_v2", "ie_q4_router_route_xt16_v2", "ie_gdn_prep_ring_s", "ie_attn_fa_fast", "ie_gemm_f32_t64", "ie_gemm_q8w64_k4", "ie_gexp_dnl_r4t", "ie_attn_dec_f16", "ie_attn_ver_f16", "ie_gdn1p_nt", "ie_gdn1p_f16", "ie_gdn_replay_f16", "ie_df_attn_g2", "ie_df_attn_wmma", "ie_df_conv_q8", "ie_df_conv_rn_q8", "ie_gexp_gul", "ie_gexp_gul_r4t", "ie_gexp_dnl",
                "ie_gdn1_t1",
                "ie_gdn1_t1_v6_f16r",
                "ie_gdn1_t1_v6_f16r_t",
@@ -3321,7 +3321,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       continue;
     }
     if (i == K_ATTN_VER_F16 || i == K_GDN1P_NT || i == K_GDN1P_F16 || i == K_GDN_REPLAY_F16 ||
-        i == K_DF_ATTN_G2 || i == K_DF_CONV_Q8 || i == K_DF_CONV_RN_Q8) {
+        i == K_DF_ATTN_G2 || i == K_DF_ATTN_WMMA || i == K_DF_CONV_Q8 || i == K_DF_CONV_RN_Q8) {
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -6258,14 +6258,15 @@ static int attn_ver_f16_on(void) {
   }
   return on;
 }
-static u32 attn_ver_wg(void) {
+static u32 attn_ver_wg(u32 p0) {
   static int wg = -1;
   if (wg < 0) {
     const char *e = getenv("IE_ATTN_VER_WG");
-    wg = e && *e ? atoi(e) : 80;
-    if (wg < 2) wg = 2;
+    wg = (e && *e) ? atoi(e) : 0;
+    if (wg < 0) wg = 0;
   }
-  return (u32)wg;
+  if (wg > 0) return (u32)(wg < 2 ? 2 : wg);
+  return p0 >= 8192u ? 40u : 20u;
 }
 static int gdn1p_v2_on(void) {
   static int on = -1;
@@ -6286,6 +6287,23 @@ static int df_attn_g2_on(void) {
   static int on = -1;
   if (on < 0) on = !(getenv("IE_DF_ATTN_G2") && getenv("IE_DF_ATTN_G2")[0] == '0');
   return on;
+}
+static int df_attn_wmma_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("IE_DF_ATTN_WMMA");
+    on = !(e && e[0] == '0') ? 1 : 0;
+  }
+  return on;
+}
+static u32 df_attn_wg(void) {
+  static int wg = -1;
+  if (wg < 0) {
+    const char *e = getenv("IE_DF_ATTN_WG");
+    wg = (e && *e) ? atoi(e) : 20;
+    if (wg < 2) wg = 2;
+  }
+  return (u32)wg;
 }
 static int df_conv_fuse_on(void) {
   static int on = -1;
@@ -7731,6 +7749,27 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
          * ie_df_attn, a workgroup per query head) */
         static int dfg = -1;
         if (dfg < 0) dfg = !(getenv("IE_DFLASH_ATTN") && getenv("IE_DFLASH_ATTN")[0] == '0');
+        if (df_attn_wmma_on() && b->k[K_DF_ATTN_WMMA] && b->at_part && b->at_count && !mk.rec &&
+            T >= 2u && T <= 16u && dh == 128u && nk > 0u && nh == 8u * nk) {
+          const size_t area = b->at_part_max ? b->at_part_max : ((size_t)b->at_lstride * b->at_ltmax);
+          const u32 wlen = d->window;
+          const u32 k_hi = pos + T;
+          u32 k_lo0 = (pos + 1u > wlen) ? (pos + 1u - wlen) : 0u;
+          if (k_hi - k_lo0 > 4096u) k_lo0 = k_hi - 4096u;
+          const u32 ntiles = (k_hi - k_lo0 + 15u) >> 4;
+          const u32 max_ns = (u32)(area / ((size_t)T * nh * 132u));
+          u32 ns_df = (df_attn_wg() + nk - 1u) / nk;
+          if (ns_df > ntiles) ns_df = ntiles;
+          if (ns_df > max_ns) ns_df = max_ns;
+          if (ns_df >= 1u) {
+            at_part_ensure(b, (size_t)T * nh * ns_df * 132u, area);
+            void *oq_nil = NULL, *PL = (void *)b->at_part, *CL = (void *)b->at_count;
+            u32 qstr0 = 0u;
+            void *wa[] = {&A, &qs, &B, &os, &oq_nil, &qstr0, &kc, &vc, &PL, &CL, &pos, &T, &nh, &nk, &win, &ring, &ns_df};
+            launch(b, K_DF_ATTN_WMMA, nk * ns_df, wa);
+            break;
+          }
+        }
         if (df_attn_g2_on() && b->k[K_DF_ATTN_G2] && (nh % (4u * nk) == 0u) && dh == 128u) {
           void *oq_nil = NULL;
           u32 qstr0 = 0u;
@@ -8276,11 +8315,11 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             }
             const int av_f16 = attn_ver_f16_on();
             if (b->k[K_ATTN_VER_F16] && !b->kvq8 && !b->kvq4 && !wbeg && !mk.rec && use_atp &&
-                Tl >= 2u && Tl <= 16u && hd == 256u && grp == 8u && (av_f16 > 0 || (av_f16 < 0 && (b->tr_on || p0 >= 8192u)))) {
-              const u32 npg_v = (grp * Tl + 63u) / 64u;
+                Tl >= 2u && Tl <= 16u && hd == 256u && grp == 8u && av_f16 != 0) {
+              const u32 npg_v = 1u;
               const u32 kend_v = p0 + kspan;
               const u32 max_ns = (u32)(area / ((size_t)Tl * nhd * IE_ATL_PSZ));
-              u32 ns_ver = (attn_ver_wg() + nkv * npg_v - 1u) / (nkv * npg_v);
+              u32 ns_ver = (attn_ver_wg(p0) + nkv - 1u) / nkv;
               const u32 by_len = (kend_v + 15u) / 16u;
               if (ns_ver > by_len) ns_ver = by_len;
               if (ns_ver > max_ns) ns_ver = max_ns;
@@ -8291,7 +8330,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
                 u32 npg_va = npg_v;
                 void *va[] = {&QL, &kcl, &vcl, &PL, &OL, &p0, &nhv, &nkvv, &Tl, &ns_ver, &npg_va,
                               &CL, &OQ, &GL, &gsv, &qst, &ost, &oqst, &gst, &pst_v, &trp};
-                launch(b, K_ATTN_VER_F16, nkv * npg_v * ns_ver, va);
+                launch(b, K_ATTN_VER_F16, nkv * ns_ver, va);
                 continue;
               }
             }
@@ -13068,8 +13107,28 @@ static u32 dflash_fuse_p2(gpu_backend *b, u32 i, u32 i1, u32 T, u32 pos) {
     void *A = DFP(o->a, 0), *B = (o->dead_b && deadb_on()) ? NULL : DFP(o->b, 0), *OQ = DFP(on->b, 0);
     u32 qs = g->bufs[o->a].stride / 4u, os = g->bufs[o->b].stride / 4u, qstr = g->bufs[on->b].stride;
     u32 nh = o->nh, nk = d->n_kv, dh = d->hd, win = d->window | (d->is_causal ? 0x80000000u : 0u), ring = b->df_ring;
-    void *args[] = {&A, &qs, &B, &os, &OQ, &qstr, &kc, &vc, &pos, &T, &nh, &nk, &dh, &win, &ring};
     tr_span(g, i, 2u);
+    if (df_attn_wmma_on() && b->k[K_DF_ATTN_WMMA] && b->at_part && b->at_count && !mk.rec &&
+        T >= 2u && T <= 16u && nk > 0u && nh == 8u * nk) {
+      const size_t area = b->at_part_max ? b->at_part_max : ((size_t)b->at_lstride * b->at_ltmax);
+      const u32 wlen = d->window;
+      const u32 k_hi = pos + T;
+      u32 k_lo0 = (pos + 1u > wlen) ? (pos + 1u - wlen) : 0u;
+      if (k_hi - k_lo0 > 4096u) k_lo0 = k_hi - 4096u;
+      const u32 ntiles = (k_hi - k_lo0 + 15u) >> 4;
+      const u32 max_ns = (u32)(area / ((size_t)T * nh * 132u));
+      u32 ns_df = (df_attn_wg() + nk - 1u) / nk;
+      if (ns_df > ntiles) ns_df = ntiles;
+      if (ns_df > max_ns) ns_df = max_ns;
+      if (ns_df >= 1u) {
+        at_part_ensure(b, (size_t)T * nh * ns_df * 132u, area);
+        void *PL = (void *)b->at_part, *CL = (void *)b->at_count;
+        void *wa[] = {&A, &qs, &B, &os, &OQ, &qstr, &kc, &vc, &PL, &CL, &pos, &T, &nh, &nk, &win, &ring, &ns_df};
+        launch(b, K_DF_ATTN_WMMA, nk * ns_df, wa);
+        return 2u;
+      }
+    }
+    void *args[] = {&A, &qs, &B, &os, &OQ, &qstr, &kc, &vc, &pos, &T, &nh, &nk, &dh, &win, &ring};
     launch_t(b, K_DF_ATTN_G2, nh / 4u, T, args);
     return 2u;
   }
