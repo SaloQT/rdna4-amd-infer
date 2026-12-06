@@ -71,7 +71,7 @@ tokcheck: $(B)/tok_check
 # GPU kernels: C -> LLVM IR. clang 18 does not accept the attribute
 # amdgpu_flat_work_group_size in C, so the IR gets
 # "amdgpu-flat-work-group-size"="256,256" (all kernels run with 256 threads).
-$(B)/ie_kernels.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) $(wildcard kernels/*.h) core/ie_core.h | $(B)
+$(B)/ie_kernels.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) $(wildcard kernels/rsi/*.inc) $(wildcard kernels/*.h) core/ie_core.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -S -emit-llvm -o $@.tmp $<
 	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp

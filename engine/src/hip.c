@@ -15,6 +15,15 @@
 uint32_t spec_verify_max(void); /* src/gen.c */
 uint32_t spec_draft_max(void); /* src/gen.c */
 
+/* Epoch-guarded cached env-var helper for RSI Tier-2/3 toggles (auto-resets per --suite case). */
+#define IE_RSI_ENV(var, env_name, def_val) \
+  static int var = -1; \
+  do { \
+    static uint64_t _ie_ep_##var = 0; \
+    if (_ie_ep_##var != ie_env_epoch) { _ie_ep_##var = ie_env_epoch; var = -1; } \
+    if (var < 0) { const char *_ie_e = getenv(env_name); var = (_ie_e && *_ie_e) ? atoi(_ie_e) : (def_val); } \
+  } while (0)
+
 typedef int hipError_t; /* 0 = hipSuccess */
 typedef void *hipModule_t, *hipFunction_t, *hipStream_t, *hipEvent_t;
 enum { hipMemcpyHostToDevice = 1, hipMemcpyDeviceToHost = 2, hipMemcpyDeviceToDevice = 3 };
@@ -502,6 +511,11 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_INK_DS_QKV_ROPE_Q4K_R17, K_INK_FLUTE_SITU_VER_T8_R17, K_INK_REL_ATTN_VER_GLOB_Q4_WMMA_FAST_R17,
        K_INK_REL_ATTN_PF_SWA_FAST_R17, K_INK_GEMM_RQ_EXP_IQ3XXS_FLUTE_M64_R17, K_INK_GEMM_IQ4NL_WAVE_M64_R17,
        K_INK_QKV_SCONV_KV_GLOB_Q4_R18,
+       K_INK_END,
+       K_RSI_BASE_END = K_INK_END,
+#define IE_RSI_KERNEL(e, s, inc) e,
+#include "../kernels/rsi_registry.inc"
+#undef IE_RSI_KERNEL
        K_N };
 static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "ie_quant_q8", "ie_gemv_q4q8", "ie_gemv_q8q8",
                                  "ie_gemv_f32", "ie_bias",      "ie_add",     "ie_swiglu",   "ie_rope",
@@ -714,8 +728,12 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_inkling_dcache_unshuf_q4_r16", "ie_inkling_dcache_unshuf_f16_r16", "ie_inkling_kv_copy_list_r16",
                "ie_inkling_ds_qkv_rope_q4k_r17", "ie_inkling_flute_situ_ver_t8_r17", "ie_inkling_rel_attn_ver_glob_q4_wmma_fast_r17",
                "ie_inkling_rel_attn_pf_swa_fast_r17", "ie_inkling_gemm_rq_exp_iq3xxs_flute_m64_r17", "ie_inkling_gemm_iq4nl_wave_m64_r17",
-               "ie_inkling_qkv_sconv_kv_glob_q4_r18"};
-static const uint8_t ink_bit[K_N - K_INK_REL_ATTN_PF] = {
+               "ie_inkling_qkv_sconv_kv_glob_q4_r18"
+#define IE_RSI_KERNEL(e, s, inc) , s
+#include "../kernels/rsi_registry.inc"
+#undef IE_RSI_KERNEL
+};
+static const uint8_t ink_bit[K_INK_END - K_INK_REL_ATTN_PF] = {
     0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16, 17,
     18, 19, 20, 21, 22, 23, 24, 25, 25, 26, 27, 28, 29, 30, 31, 32,
     33, 33, 34, 34, 34, 34, 34, 35,
@@ -746,7 +764,7 @@ static const uint8_t ink_bit[K_N - K_INK_REL_ATTN_PF] = {
     152, 152,
     160, 160, 161,
     166, 167, 168, 169, 170, 171, 172};
-_Static_assert(sizeof(ink_bit) == (size_t)(K_N - K_INK_REL_ATTN_PF), "ink_bit table length mismatch");
+_Static_assert(sizeof(ink_bit) == (size_t)(K_INK_END - K_INK_REL_ATTN_PF), "ink_bit table length mismatch");
 /* ie_gdn: conv input ring slots and state slots per linear layer */
 /* ie_gdn: conv input ring slots (as in ie_kernels.c); the state slots per
  * linear layer are gpu_backend.ns: at least the tokens of a verify run */
@@ -817,8 +835,12 @@ typedef struct {
   hipModule_t mod;
   hipModule_t saluki_mod;
   hipModule_t inkling_mod;
+  hipModule_t ov_mod;
   hipFunction_t k[K_N];
+  hipFunction_t k_base[K_N];
   k_arg_meta kmeta[K_N];
+  k_arg_meta kmeta_base[K_N];
+  char ov_path[1024];
   int use_packed_args; /* R39 (H13): IE_HIP_PACKED_ARGS (opt-in default 0; 1: packed extra buffer) */
   char *arena; /* device */
   u32 *am_part, *am_count; /* argmax scratch (device) */
@@ -3406,6 +3428,60 @@ static void hsaco_parse_kmeta_file(gpu_backend *b, const char *path, int k_first
   free(buf);
 }
 
+/* Hot-reloadable IE_HSACO_OVERRIDE loader (supports per-case override in --suite A/B/B/A). */
+static void gpu_apply_hsaco_override(gpu_backend *b) {
+  const char *ov = getenv("IE_HSACO_OVERRIDE");
+  const char *want = (ov && *ov) ? ov : "";
+  if (strcmp(b->ov_path, want) == 0) return;
+  for (int i = 0; i < K_SALUKI_LORA_B; i++) {
+    b->k[i] = b->k_base[i];
+    b->kmeta[i] = b->kmeta_base[i];
+  }
+  for (int i = K_RSI_BASE_END; i < K_N; i++) {
+    b->k[i] = b->k_base[i];
+    b->kmeta[i] = b->kmeta_base[i];
+  }
+  if (b->ov_mod) {
+    H.ModuleUnload(b->ov_mod);
+    b->ov_mod = NULL;
+  }
+  b->ov_path[0] = 0;
+  if (!want[0]) return;
+  FILE *of = fopen(want, "rb");
+  if (!of) ie_die("IE_HSACO_OVERRIDE: cannot open %s", want);
+  fseek(of, 0, SEEK_END);
+  const long osz = ftell(of);
+  fseek(of, 0, SEEK_SET);
+  char *oimg = malloc((size_t)osz);
+  if (!oimg || fread(oimg, 1, (size_t)osz, of) != (size_t)osz) ie_die("IE_HSACO_OVERRIDE: cannot read %s", want);
+  fclose(of);
+  hipModule_t om;
+  HIP(H.ModuleLoadData(&om, oimg));
+  int n = 0;
+  for (int i = 0; i < K_SALUKI_LORA_B; i++) {
+    hipFunction_t f;
+    if (H.ModuleGetFunction(&f, om, kname[i]) == 0) {
+      b->k[i] = f;
+      b->kmeta[i].ok = 0;
+      n++;
+    }
+  }
+  for (int i = K_RSI_BASE_END; i < K_N; i++) {
+    hipFunction_t f;
+    if (H.ModuleGetFunction(&f, om, kname[i]) == 0) {
+      b->k[i] = f;
+      b->kmeta[i].ok = 0;
+      n++;
+    }
+  }
+  hsaco_parse_kmeta_mem(b, (const uint8_t *)oimg, (size_t)osz, 0, K_SALUKI_LORA_B);
+  if (K_RSI_BASE_END < K_N) hsaco_parse_kmeta_mem(b, (const uint8_t *)oimg, (size_t)osz, K_RSI_BASE_END, K_N);
+  free(oimg);
+  b->ov_mod = om;
+  snprintf(b->ov_path, sizeof b->ov_path, "%s", want);
+  fprintf(stderr, "IE_HSACO_OVERRIDE: %d kernels from %s\n", n, want);
+}
+
 static int bonsai_kernels_on(void) {
   static int on = -1;
   { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; on = -1; } }
@@ -3690,6 +3766,9 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     }
     HIP(H.ModuleGetFunction(&b->k[i], b->mod, kname[i]));
   }
+  for (int i = K_RSI_BASE_END; i < K_N; i++) { /* optional RSI v2 registered kernels from rsi_registry.inc */
+    if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
+  }
   { /* Verified RSI decode winners: ie_gexp_dnl_w9 (IE_DNL_W9=1) and ie_gdn1_t1_v6_nt (IE_GDN1_V6=1) */
     const char *e_dnl = getenv("IE_DNL_W9");
     if (!e_dnl || atoi(e_dnl) != 0) {
@@ -3702,28 +3781,6 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       if (H.ModuleGetFunction(&rf, b->mod, "ie_gdn1_t1_v6_nt") == 0 && rf) b->k[K_GDN1_T1] = rf;
     }
   }
-  { /* IE_HSACO_OVERRIDE=FILE (kernel development): the kernels of a small code object, e.g. one kernel built alone,
-     * replace those of the same name */
-    const char *ov = getenv("IE_HSACO_OVERRIDE");
-    if (ov && *ov) {
-      FILE *of = fopen(ov, "rb");
-      if (!of) ie_die("IE_HSACO_OVERRIDE: cannot open %s", ov);
-      fseek(of, 0, SEEK_END);
-      const long osz = ftell(of);
-      fseek(of, 0, SEEK_SET);
-      char *oimg = malloc((size_t)osz);
-      if (fread(oimg, 1, (size_t)osz, of) != (size_t)osz) ie_die("IE_HSACO_OVERRIDE: cannot read %s", ov);
-      fclose(of);
-      hipModule_t om;
-      HIP(H.ModuleLoadData(&om, oimg));
-      int n = 0;
-      for (int i = 0; i < K_SALUKI_LORA_B; i++) {
-        hipFunction_t f;
-        if (H.ModuleGetFunction(&f, om, kname[i]) == 0) b->k[i] = f, n++;
-      }
-      fprintf(stderr, "IE_HSACO_OVERRIDE: %d kernels from %s\n", n, ov);
-    }
-  }
   for (uint32_t i = 0; i < g->n_ops; i++) { /* the graph is fixed: refuse an OP_HADQ that ie_hadq cannot run, before any upload */
     const op *o = &g->ops[i];
     if (o->kind != OP_HADQ) continue;
@@ -3733,7 +3790,11 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
              o->hbs, o->n);
   }
   hsaco_parse_kmeta_mem(b, (const uint8_t *)img, (size_t)sz, 0, K_SALUKI_LORA_B);
+  if (K_RSI_BASE_END < K_N) hsaco_parse_kmeta_mem(b, (const uint8_t *)img, (size_t)sz, K_RSI_BASE_END, K_N);
   free(img);
+  memcpy(b->k_base, b->k, sizeof b->k);
+  memcpy(b->kmeta_base, b->kmeta, sizeof b->kmeta);
+  gpu_apply_hsaco_override(b);
   char saluki_auto[1024];
   const char *saluki_path = getenv("IE_SALUKI_KERNELS");
   if (!(saluki_path && *saluki_path) && m->arch == ARCH_QWEN35 && m->had_bs > 0u && bonsai_kernels_on()) {
@@ -3963,7 +4024,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     }
     if (ink_path && (ink_mask | ink_mask2 | ink_mask3)) {
       if (H.ModuleLoad(&b->inkling_mod, ink_path) == 0) {
-        for (int i = K_INK_REL_ATTN_PF; i < K_N; i++) {
+        for (int i = K_INK_REL_ATTN_PF; i < K_INK_END; i++) {
           const u32 bi = (u32)ink_bit[i - K_INK_REL_ATTN_PF];
           const int bit_on = (bi < 64u)  ? (((ink_mask  >> bi) & 1ULL) != 0ULL)
                            : (bi < 128u) ? (((ink_mask2 >> (bi - 64u)) & 1ULL) != 0ULL)
@@ -3981,7 +4042,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
                   (unsigned long long)ink_mask, (unsigned long long)ink_mask2);
         else
           fprintf(stderr, "gpu: loaded %s (mask 0x%llx)\n", ink_path, (unsigned long long)ink_mask);
-        hsaco_parse_kmeta_file(b, ink_path, K_INK_REL_ATTN_PF, K_N);
+        hsaco_parse_kmeta_file(b, ink_path, K_INK_REL_ATTN_PF, K_INK_END);
       } else {
         b->inkling_mod = NULL;
       }
@@ -19712,6 +19773,8 @@ static void gpu_suite_reset(backend *bk, uint32_t synth_pos) {
   fl_cnt = 0;
   /* Reopen trace files from current case's IE_TRACE / IE_TRACE_GPU. */
   gpu_trace_reopen_from_env();
+  /* Hot-reload IE_HSACO_OVERRIDE if changed or unset between suite cases. */
+  gpu_apply_hsaco_override(b);
   /* Refresh gpu_open-read runtime flags. */
   b->use_packed_args = (getenv("IE_HIP_PACKED_ARGS") && getenv("IE_HIP_PACKED_ARGS")[0] == '1');
   {
@@ -19882,6 +19945,7 @@ static void gpu_close(backend *bk) {
   gpu_trace_flush();
   if (b->saluki_mod) H.ModuleUnload(b->saluki_mod);
   if (b->inkling_mod) H.ModuleUnload(b->inkling_mod);
+  if (b->ov_mod) H.ModuleUnload(b->ov_mod);
   for (u32 p = 0; p < 8u; p++) {
     if (b->ink_pgraph[p] && H.GraphExecDestroy) H.GraphExecDestroy(b->ink_pgraph[p]);
     if (b->ink_pev[p]) H.EventDestroy(b->ink_pev[p]);

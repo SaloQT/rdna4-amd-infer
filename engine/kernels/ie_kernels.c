@@ -28062,4 +28062,6 @@ KERNEL ie_hc_upmix_rn_bf16_v5_nt(const G u32 *qw, const G f16 *qs, const G u8 *x
                                  G float *out, u32 bs, G u8 *qo, u32 qstr, u32 n, float escale, u32 T) {
   hc_upmix_rn_bf16_v5_body(qw, qs, xq, xs, rn, rns_h, nw, rs_inv, rsis, out, bs, qo, qstr, n, escale, T, 1);
 }
+
+#include "rsi_includes.inc"
 #endif
