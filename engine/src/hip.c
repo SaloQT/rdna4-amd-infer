@@ -5409,7 +5409,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
         HIP(H.Malloc((void **)&b->dsa_cand_u, (size_t)tcm * 4096u * sizeof(u32)));
       }
       HIP(H.Malloc((void **)&b->dsa_cand_b, (size_t)tcm * 4096u * sizeof(u32)));
-      b->dsa_part_bytes = b->dsa_ver_wmma ? (6u * 1024u * 1024u) : (2u * 1024u * 1024u);
+      b->dsa_part_bytes = b->dsa_ver_wmma ? (8u * 1024u * 1024u) : (2u * 1024u * 1024u);
       HIP(H.Malloc((void **)&b->dsa_part, b->dsa_part_bytes));
       HIP(H.Malloc((void **)&b->dsa_count, (size_t)tcm * 8u * sizeof(u32)));
       HIP(H.Memset(b->dsa_count, 0, (size_t)tcm * 8u * sizeof(u32)));
@@ -9378,17 +9378,17 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
                   void *sa[] = {&qq_c, &qs_c, &kpq_p, &kps_p, &b->dsa_scores_u16,
                                 &Tc, &pos_c, &s_str, &np_c, &nsplit_s, &is_tr};
                   launch(b, K_QSA_SCORE_MT_I8, ntile_q * nsplit_s, sa);
-                  u32 nw_p1 = b->dsa_score_wg / Tc;
+                  u32 nw_p1 = (2u * b->dsa_score_wg) / Tc;
                   if (nw_p1 < 1u) nw_p1 = 1u;
                   if (nw_p1 > 40u) nw_p1 = 40u;
                   void *p1a[] = {&b->dsa_scores_u16, &b->dsa_hist1, &b->dsa_meta, &b->dsa_topk_cnt,
                                  &Tc, &pos_c, &s_str, &tb_a, &nw_p1, &is_tr};
                   launch(b, K_QSA_TOPK_P1_CUT1_U16, Tc * nw_p1, p1a);
                 }
-                u32 nw_g = b->dsa_score_wg / Tc;
+                u32 nw_g = (Tc == 1u ? b->dsa_score_wg : (2u * b->dsa_score_wg)) / Tc;
                 if (nw_g < 1u) nw_g = 1u;
                 if (nw_g > 40u) nw_g = 40u;
-                void *gfa[] = {&b->dsa_scores_u16, &b->dsa_meta, &b->dsa_sel, &b->dsa_cand_u16, &b->dsa_cand_b,
+                void *gfa[] = {&b->dsa_scores_u16, &b->dsa_hist1, &b->dsa_meta, &b->dsa_sel, &b->dsa_cand_u16, &b->dsa_cand_b,
                                &b->dsa_topk_cnt, &Tc, &pos_c, &s_str, &tb_a, &nw_g, &is_tr};
                 launch(b, K_QSA_TOPK_GFIN_U16, Tc * nw_g, gfa);
               } else {
@@ -9443,10 +9443,10 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
                 u32 max_v_tb = top_b / 16u;
                 if (max_v_tb < 1u) max_v_tb = 1u;
                 if (ns_ver > max_v_tb) ns_ver = max_v_tb;
-                u32 max_v_mem = (u32)(b->dsa_part_bytes / ((size_t)Tc * nhd * IE_ATL_PSZ));
+                u32 max_v_mem = (u32)(b->dsa_part_bytes / ((size_t)Tc * nhd * IE_ATL_PSZ * sizeof(float)));
                 if (max_v_mem < 1u) max_v_mem = 1u;
                 if (ns_ver > max_v_mem) ns_ver = max_v_mem;
-                u32 pstr_v = nhd * ns_ver * (IE_ATL_PSZ / 4u);
+                u32 pstr_v = nhd * ns_ver * IE_ATL_PSZ;
                 void *va[] = {&Aq, &kc, &vc, &b->dsa_ublk, &b->dsa_umask, &b->dsa_ucnt,
                               &b->dsa_part, &Bq, &pos_c, &nhv, &nkvv, &Tc, &ns_ver,
                               &b->dsa_count, &Qq, &Gq, &gsv, &qsv, &osv, &oqsv, &gstv, &pstr_v, &trp};
@@ -9482,7 +9482,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
                 u32 max_sa = top_b / 16u;
                 if (max_sa < 1u) max_sa = 1u;
                 if (nsplit_a > max_sa) nsplit_a = max_sa;
-                u32 max_sa_mem = (u32)(b->dsa_part_bytes / ((size_t)Tc * nhd * IE_ATL_PSZ));
+                u32 max_sa_mem = (u32)(b->dsa_part_bytes / ((size_t)Tc * nhd * IE_ATL_PSZ * sizeof(float)));
                 if (max_sa_mem < 1u) max_sa_mem = 1u;
                 if (nsplit_a > max_sa_mem) nsplit_a = max_sa_mem;
                 if (b->dsa_tok_v2 || ucnt_fb) {
@@ -19355,9 +19355,9 @@ static void gpu_suite_reset(backend *bk, uint32_t synth_pos) {
       HIP(H.Malloc((void **)&b->dsa_umask, 6144u * sizeof(uint16_t)));
       HIP(H.Malloc((void **)&b->dsa_ucnt, sizeof(u32)));
     }
-    if (b->dsa_ver_wmma && b->dsa_part_bytes < 6u * 1024u * 1024u) {
+    if (b->dsa_ver_wmma && b->dsa_part_bytes < 8u * 1024u * 1024u) {
       if (b->dsa_part) H.Free(b->dsa_part);
-      b->dsa_part_bytes = 6u * 1024u * 1024u;
+      b->dsa_part_bytes = 8u * 1024u * 1024u;
       HIP(H.Malloc((void **)&b->dsa_part, b->dsa_part_bytes));
     }
     if (b->dsa_hist1) HIP(H.MemsetAsync(b->dsa_hist1, 0, (size_t)b->dsa_tc_max * 2048u * sizeof(u32), cur_stream));
