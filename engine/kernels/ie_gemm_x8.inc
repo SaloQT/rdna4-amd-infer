@@ -7602,3 +7602,620 @@ KERNEL ie_gemm_q8w_p21_32x128(const G u32 *qw, const G f16 *qs, const G u8 *xq, 
   }
 }
 #endif
+/* === PATCH 22: 128x128 Zero-Bank-Conflict FP16-WMMA Dense Q8 + MoE wl128 === */
+#if defined(__GFX11__) && !defined(X8_SFX)
+#define P22_RFL(x) __builtin_amdgcn_readfirstlane((int)(x))
+#define P22_SB() __builtin_amdgcn_sched_barrier(0)
+typedef f16 p22_h8 __attribute__((ext_vector_type(8)));
+static inline __attribute__((always_inline)) p22_h8 p22_lo8(qf_h16 v) {
+  return __builtin_shufflevector(v, v, 0, 1, 2, 3, 4, 5, 6, 7);
+}
+static inline __attribute__((always_inline)) p22_h8 p22_hi8(qf_h16 v) {
+  return __builtin_shufflevector(v, v, 8, 9, 10, 11, 12, 13, 14, 15);
+}
+static inline __attribute__((always_inline)) qf_h16 p22_cat16(p22_h8 a, p22_h8 b) {
+  return __builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+}
+
+/* 22A-1: ie_gemm_q8w_128x128_f16m3[_nt] (128x128, KB=2, 32,768 B -> 2 WGs/CU,
+ * 16B-swizzled 0-bank-conflict LDS, saddr 1-VGPR offsets, lgkmcnt(4) pipeline, prio=0) */
+static LDS union {
+  p22_h8 x[2u][128u][8u]; /* 32,768 B: [bf][t][chunk8 ^ (t & 7)] -> 0 LDS bank conflicts */
+  float y[32u][128u];     /* 16,384 B */
+} p22_f16m3_lds __attribute__((aligned(16)));
+
+static inline __attribute__((always_inline)) void p22_q8w_128x128_f16m3_body(
+    const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+    const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs, const int nt_y) {
+  const u32 n_tx = (T + 127u) >> 7u, n_ry = (rows + 127u) >> 7u;
+  u32 tx = (u32)P22_RFL(wgid()), ry = (u32)P22_RFL(tokid());
+  if (n_ry > 1u && n_tx >= 4u) {
+    const u32 lin = ry * n_tx + tx;
+    const u32 g_band = (nb <= 64u) ? 8u : 4u;
+    const u32 blk = g_band * n_tx, b_id = lin / blk, rem = lin - b_id * blk;
+    const u32 ry0 = b_id * g_band, g_sz = n_ry - ry0 < g_band ? n_ry - ry0 : g_band;
+    ry = ry0 + (rem % g_sz); tx = rem / g_sz;
+  }
+  const u32 p0 = tx << 7u, rb = ry << 7u;
+  if (p0 >= T || rb >= rows) return;
+  const u32 npp = T - p0 < 128u ? T - p0 : 128u;
+  const u32 t0 = tid(), w = (u32)P22_RFL(t0 >> 5u), l = lane(), c = l & 15u;
+  const u32 rw = rb + w * 16u;
+  const int row_ok = P22_RFL(rw < rows);
+  const u32 r_my = rw + c, rr = r_my < rows ? r_my : rows - 1u;
+
+  const G u8 *qw_b = (const G u8 *)qw;
+  const G u8 *qs_b = (const G u8 *)qs;
+  u32 w_off = rr * nb * 32u, s_off = rr * nb * 2u;
+  const u32 pj = t0 >> 1u, hf = t0 & 1u, pj7 = pj & 7u;
+  const G u8 *x_b = xq + (unsigned long)p0 * xs;
+  const G u8 *xd_b = x_b + 32u * nb;
+  u32 xd_off = (pj < npp ? pj : 0u) * xs;
+  u32 xq_off = xd_off + hf * 16u;
+
+  u32x4 rq0 = *(const G u32x4 *)(x_b + xq_off), rq1 = *(const G u32x4 *)(x_b + xq_off + 32u);
+  float rd0 = *(const G float *)(xd_b + xd_off), rd1 = *(const G float *)(xd_b + xd_off + 4u);
+  {
+    const qf_h16 h0 = qf_i8x16_to_h16(rq0, qf_scale128(rd0));
+    const qf_h16 h1 = qf_i8x16_to_h16(rq1, qf_scale128(rd1));
+    p22_f16m3_lds.x[0][pj][(hf * 2u + 0u) ^ pj7] = p22_lo8(h0);
+    p22_f16m3_lds.x[0][pj][(hf * 2u + 1u) ^ pj7] = p22_hi8(h0);
+    p22_f16m3_lds.x[0][pj][(4u + hf * 2u + 0u) ^ pj7] = p22_lo8(h1);
+    p22_f16m3_lds.x[0][pj][(4u + hf * 2u + 1u) ^ pj7] = p22_hi8(h1);
+  }
+  lbarrier();
+
+  f8 acc0 = (f8)(0.0f), acc1 = (f8)(0.0f), acc2 = (f8)(0.0f), acc3 = (f8)(0.0f);
+  f8 acc4 = (f8)(0.0f), acc5 = (f8)(0.0f), acc6 = (f8)(0.0f), acc7 = (f8)(0.0f);
+
+  u32x4 wq0, wq1, wq2, wq3;
+  f16 ws0, ws1;
+  {
+    const G u32x4 *p0w = (const G u32x4 *)(qw_b + w_off);
+    wq0 = p0w[0]; wq1 = p0w[1]; wq2 = p0w[2]; wq3 = p0w[3];
+    ws0 = *(const G f16 *)(qs_b + s_off); ws1 = *(const G f16 *)(qs_b + s_off + 2u);
+  }
+
+  u32 bf = 0u;
+  for (u32 kb0 = 0u; kb0 < nb; kb0 += 2u) {
+    const int more = (kb0 + 2u < nb);
+    if (more) {
+      xq_off += 64u; xd_off += 8u;
+      rq0 = *(const G u32x4 *)(x_b + xq_off);
+      rq1 = *(const G u32x4 *)(x_b + xq_off + 32u);
+      rd0 = *(const G float *)(xd_b + xd_off);
+      rd1 = *(const G float *)(xd_b + xd_off + 4u);
+    }
+    if (row_ok) {
+      const f16 wdk0 = ws0 * (f16)128.0f, wdk1 = ws1 * (f16)128.0f;
+      if (more) { w_off += 64u; s_off += 4u; }
+      ws0 = *(const G f16 *)(qs_b + s_off); ws1 = *(const G f16 *)(qs_b + s_off + 2u);
+      const G u32x4 *pn = (const G u32x4 *)(qw_b + w_off);
+      u32 ck = lane() & 15u; __asm__ volatile("" : "+v"(ck));
+      const u32 c7 = ck & 7u;
+#define P22F_LD(OFF_) p22_cat16(_xlo[(OFF_)], _xhi[(OFF_)])
+#define P22F_HALF(WQ_, WDK_, KH_, IDX_) do { \
+        const qf_h16 _bw = qf_i8x16_to_h16((WQ_), (WDK_)); \
+        (WQ_) = pn[IDX_]; \
+        const LDSP p22_h8 *_xlo = &p22_f16m3_lds.x[bf][ck][((KH_) * 2u + 0u) ^ c7]; \
+        const LDSP p22_h8 *_xhi = &p22_f16m3_lds.x[bf][ck][((KH_) * 2u + 1u) ^ c7]; \
+        qf_h16 _a0 = P22F_LD(0u), _a1 = P22F_LD(128u); P22_SB(); \
+        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc0); _a0 = P22F_LD(256u); P22_SB(); \
+        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc1); _a1 = P22F_LD(384u); P22_SB(); \
+        acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc2); _a0 = P22F_LD(512u); P22_SB(); \
+        acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc3); _a1 = P22F_LD(640u); P22_SB(); \
+        acc4 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc4); _a0 = P22F_LD(768u); P22_SB(); \
+        acc5 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc5); _a1 = P22F_LD(896u); P22_SB(); \
+        acc6 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc6); P22_SB(); \
+        acc7 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc7); P22_SB(); \
+      } while (0)
+      P22F_HALF(wq0, wdk0, 0u, 0);
+      P22F_HALF(wq1, wdk0, 1u, 1);
+      P22F_HALF(wq2, wdk1, 2u, 2);
+      P22F_HALF(wq3, wdk1, 3u, 3);
+#undef P22F_HALF
+#undef P22F_LD
+    }
+    if (more) {
+      const qf_h16 h0 = qf_i8x16_to_h16(rq0, qf_scale128(rd0));
+      const qf_h16 h1 = qf_i8x16_to_h16(rq1, qf_scale128(rd1));
+      p22_f16m3_lds.x[bf ^ 1u][pj][(hf * 2u + 0u) ^ pj7] = p22_lo8(h0);
+      p22_f16m3_lds.x[bf ^ 1u][pj][(hf * 2u + 1u) ^ pj7] = p22_hi8(h0);
+      p22_f16m3_lds.x[bf ^ 1u][pj][(4u + hf * 2u + 0u) ^ pj7] = p22_lo8(h1);
+      p22_f16m3_lds.x[bf ^ 1u][pj][(4u + hf * 2u + 1u) ^ pj7] = p22_hi8(h1);
+      lbarrier();
+      bf ^= 1u;
+    }
+  }
+  const u32 l_ep = lane(), h_ep = l_ep >> 4u, c_ep = l_ep & 15u;
+  const float bv = (bias && rw + c_ep < rows) ? bias[rw + c_ep] : 0.0f;
+  const u32 col_w = (w & 3u) * 32u + l_ep, r_out = rb + col_w, half_w = w >> 2u;
+#define P22F_EP(HP_, A0_, A1_) do { \
+    const u32 _h0 = (HP_) * 32u; \
+    if (_h0 < npp) { \
+      const u32 _nh = npp - _h0 < 32u ? npp - _h0 : 32u; \
+      lbarrier(); \
+      _Pragma("unroll") for (u32 _v = 0u; _v < 8u; _v++) { \
+        const u32 _p0 = 2u * _v + h_ep, _p1 = 16u + _p0; \
+        if (_p0 < _nh) p22_f16m3_lds.y[_p0][16u * w + c_ep] = (A0_)[_v] + bv; \
+        if (_p1 < _nh) p22_f16m3_lds.y[_p1][16u * w + c_ep] = (A1_)[_v] + bv; \
+      } \
+      lbarrier(); \
+      if (r_out < rows) { \
+        for (u32 _pj = half_w; _pj < _nh; _pj += 2u) { \
+          const u32 _pid = p0 + _h0 + _pj; \
+          float _val = p22_f16m3_lds.y[_pj][col_w]; \
+          if (!nt_y && res) _val += res[(unsigned long)_pid * rs + r_out]; \
+          G float *_dst = y + (unsigned long)_pid * ys + r_out; \
+          if (nt_y) __builtin_nontemporal_store(_val, _dst); \
+          else *_dst = _val; \
+        } \
+      } \
+    } \
+  } while (0)
+  P22F_EP(0u, acc0, acc1); P22F_EP(1u, acc2, acc3); P22F_EP(2u, acc4, acc5); P22F_EP(3u, acc6, acc7);
+#undef P22F_EP
+}
+KERNEL ie_gemm_q8w_128x128_f16m3(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+                                 const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
+  p22_q8w_128x128_f16m3_body(qw, qs, xq, y, rows, nb, bias, res, T, xs, ys, rs, 0);
+}
+KERNEL ie_gemm_q8w_128x128_f16m3_nt(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+                                    const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
+  p22_q8w_128x128_f16m3_body(qw, qs, xq, y, rows, nb, bias, res, T, xs, ys, rs, 1);
+}
+
+/* 22A-2: ie_gemm_q8w_128x128_f16m3_w3[_nt] (KB=1, 20,480 B 80B-padded 0-bank-conflict LDS,
+ * 113v / w=12 = FULL 3 WGs/CU = 24 waves/CU, lgkmcnt(2) pipeline, prio=0) */
+static LDS union {
+  p22_h8 x[2u][128u][5u]; /* 20,480 B (20 KB * 3 = 60 KB <= 64 KB -> 3 WGs/CU; 80 B/row = 0 bank conflicts) */
+  float y[32u][128u];     /* 16,384 B */
+} p22_f16w3_lds __attribute__((aligned(16)));
+
+static inline __attribute__((always_inline)) void p22_q8w_128x128_f16m3_w3_body(
+    const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+    const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs, const int nt_y) {
+  const u32 n_tx = (T + 127u) >> 7u, n_ry = (rows + 127u) >> 7u;
+  u32 tx = (u32)P22_RFL(wgid()), ry = (u32)P22_RFL(tokid());
+  if (n_ry > 1u && n_tx >= 4u) {
+    const u32 lin = ry * n_tx + tx;
+    const u32 g_band = (nb <= 64u) ? 8u : 4u;
+    const u32 blk = g_band * n_tx, b_id = lin / blk, rem = lin - b_id * blk;
+    const u32 ry0 = b_id * g_band, g_sz = n_ry - ry0 < g_band ? n_ry - ry0 : g_band;
+    ry = ry0 + (rem % g_sz); tx = rem / g_sz;
+  }
+  const u32 p0 = tx << 7u, rb = ry << 7u;
+  if (p0 >= T || rb >= rows) return;
+  const u32 npp = T - p0 < 128u ? T - p0 : 128u;
+  const u32 t0 = tid(), w = (u32)P22_RFL(t0 >> 5u), l = lane(), c = l & 15u;
+  const u32 rw = rb + w * 16u;
+  const int row_ok = P22_RFL(rw < rows);
+  const u32 r_my = rw + c, rr = r_my < rows ? r_my : rows - 1u;
+
+  const G u8 *qw_b = (const G u8 *)qw;
+  const G u8 *qs_b = (const G u8 *)qs;
+  u32 w_off = rr * nb * 32u, s_off = rr * nb * 2u;
+  const u32 pj = t0 >> 1u, hf = t0 & 1u;
+  const G u8 *x_b = xq + (unsigned long)p0 * xs;
+  const G u8 *xd_b = x_b + 32u * nb;
+  u32 xd_off = (pj < npp ? pj : 0u) * xs;
+  u32 xq_off = xd_off + hf * 16u;
+
+  u32x4 rq = *(const G u32x4 *)(x_b + xq_off);
+  float rd = *(const G float *)(xd_b + xd_off);
+  {
+    const qf_h16 _hx = qf_i8x16_to_h16(rq, qf_scale128(rd));
+    p22_f16w3_lds.x[0][pj][hf * 2u + 0u] = p22_lo8(_hx);
+    p22_f16w3_lds.x[0][pj][hf * 2u + 1u] = p22_hi8(_hx);
+  }
+  lbarrier();
+
+  f8 acc0 = (f8)(0.0f), acc1 = (f8)(0.0f), acc2 = (f8)(0.0f), acc3 = (f8)(0.0f);
+  f8 acc4 = (f8)(0.0f), acc5 = (f8)(0.0f), acc6 = (f8)(0.0f), acc7 = (f8)(0.0f);
+  u32x4 wq0 = ((const G u32x4 *)(qw_b + w_off))[0], wq1 = ((const G u32x4 *)(qw_b + w_off))[1];
+  f16 ws = *(const G f16 *)(qs_b + s_off);
+
+  u32 bf = 0u;
+  for (u32 kb0 = 0u; kb0 < nb; kb0++) {
+    const int more = kb0 + 1u < nb;
+    if (more) {
+      xq_off += 32u; xd_off += 4u;
+      rq = *(const G u32x4 *)(x_b + xq_off);
+      rd = *(const G float *)(xd_b + xd_off);
+    }
+    if (row_ok) {
+      const f16 wdk = ws * (f16)128.0f;
+      if (more) { w_off += 32u; s_off += 2u; }
+      ws = *(const G f16 *)(qs_b + s_off);
+      const G u32x4 *pn = (const G u32x4 *)(qw_b + w_off);
+      u32 ck = lane() & 15u; __asm__ volatile("" : "+v"(ck));
+#define P22W3_LD(M_) p22_cat16(_xp[(M_) * 80u + 0u], _xp[(M_) * 80u + 1u])
+#define P22W3_H(WQ_, KOFF_, IDX_) do { \
+        const qf_h16 _bw = qf_i8x16_to_h16((WQ_), wdk); \
+        (WQ_) = pn[IDX_]; \
+        const LDSP p22_h8 *_xp = &p22_f16w3_lds.x[bf][ck][KOFF_]; \
+        qf_h16 _a0 = P22W3_LD(0u), _a1 = P22W3_LD(1u); P22_SB(); \
+        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc0); P22_SB(); _a0 = P22W3_LD(2u); P22_SB(); \
+        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc1); P22_SB(); _a1 = P22W3_LD(3u); P22_SB(); \
+        acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc2); P22_SB(); _a0 = P22W3_LD(4u); P22_SB(); \
+        acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc3); P22_SB(); _a1 = P22W3_LD(5u); P22_SB(); \
+        acc4 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc4); P22_SB(); _a0 = P22W3_LD(6u); P22_SB(); \
+        acc5 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc5); P22_SB(); _a1 = P22W3_LD(7u); P22_SB(); \
+        acc6 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc6); P22_SB(); \
+        acc7 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc7); P22_SB(); \
+      } while (0)
+      P22W3_H(wq0, 0u, 0);
+      P22W3_H(wq1, 2u, 1);
+#undef P22W3_H
+#undef P22W3_LD
+    }
+    if (more) {
+      const qf_h16 _hx = qf_i8x16_to_h16(rq, qf_scale128(rd));
+      p22_f16w3_lds.x[bf ^ 1u][pj][hf * 2u + 0u] = p22_lo8(_hx);
+      p22_f16w3_lds.x[bf ^ 1u][pj][hf * 2u + 1u] = p22_hi8(_hx);
+      lbarrier();
+      bf ^= 1u;
+    }
+  }
+  const u32 l_ep = lane(), h_ep = l_ep >> 4u, c_ep = l_ep & 15u;
+  const float bv = (bias && rw + c_ep < rows) ? bias[rw + c_ep] : 0.0f;
+  const u32 col_w = (w & 3u) * 32u + l_ep, r_out = rb + col_w, half_w = w >> 2u;
+#define P22W3_EP(HP_, A0_, A1_) do { \
+    const u32 _h0 = (HP_) * 32u; \
+    if (_h0 < npp) { \
+      const u32 _nh = npp - _h0 < 32u ? npp - _h0 : 32u; \
+      lbarrier(); \
+      _Pragma("unroll") for (u32 _v = 0u; _v < 8u; _v++) { \
+        const u32 _p0 = 2u * _v + h_ep, _p1 = 16u + _p0; \
+        if (_p0 < _nh) p22_f16w3_lds.y[_p0][16u * w + c_ep] = (A0_)[_v] + bv; \
+        if (_p1 < _nh) p22_f16w3_lds.y[_p1][16u * w + c_ep] = (A1_)[_v] + bv; \
+      } \
+      lbarrier(); \
+      if (r_out < rows) { \
+        for (u32 _pj = half_w; _pj < _nh; _pj += 2u) { \
+          const u32 _pid = p0 + _h0 + _pj; \
+          float _val = p22_f16w3_lds.y[_pj][col_w]; \
+          if (!nt_y && res) _val += res[(unsigned long)_pid * rs + r_out]; \
+          G float *_dst = y + (unsigned long)_pid * ys + r_out; \
+          if (nt_y) __builtin_nontemporal_store(_val, _dst); \
+          else *_dst = _val; \
+        } \
+      } \
+    } \
+  } while (0)
+  P22W3_EP(0u, acc0, acc1); P22W3_EP(1u, acc2, acc3); P22W3_EP(2u, acc4, acc5); P22W3_EP(3u, acc6, acc7);
+#undef P22W3_EP
+}
+KERNEL ie_gemm_q8w_128x128_f16m3_w3(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+                                    const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
+  p22_q8w_128x128_f16m3_w3_body(qw, qs, xq, y, rows, nb, bias, res, T, xs, ys, rs, 0);
+}
+KERNEL ie_gemm_q8w_128x128_f16m3_w3_nt(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+                                       const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
+  p22_q8w_128x128_f16m3_w3_body(qw, qs, xq, y, rows, nb, bias, res, T, xs, ys, rs, 1);
+}
+
+/* 22B-1: ie_gemm_x8_gul_wl128_f16m (TP=128, KB=1, 20,480 B 80B-padded 0-conflict LDS, 112v/w=12 = FULL 3 WGs/CU) */
+static LDS union {
+  p22_h8 x[2u][128u][5u]; /* 20,480 B (3 WGs/CU, 0 LDS bank conflicts) */
+  float y[32u][128u];     /* 16,384 B */
+} p22_gul128_lds __attribute__((aligned(16)));
+
+KERNEL ie_gemm_x8_gul_wl128_f16m(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *MQ, u32 eff, u32 nb,
+                                 const G u32 *list, const G u32 *offs, const G u32 *tiles, const G u32 *ntiles,
+                                 u32 qwn, u32 qsn, u32 xs, u32 qstr, u32 xdiv, u32 kind) {
+  const u32 tid_wl = (u32)P22_RFL(tokid());
+  if (tid_wl >= (u32)P22_RFL(ntiles[0])) return;
+  const u32 rb = (u32)P22_RFL(wgid()) * 64u;
+  if (rb >= eff) return;
+  const u32 e = (u32)P22_RFL(tiles[2u * tid_wl] & 0x7FFFFFFFu);
+  const u32 pb = (u32)P22_RFL(tiles[2u * tid_wl + 1u]);
+  const u32 p1 = (u32)P22_RFL(offs[e + 1u]);
+  const u32 npp = p1 - pb < 128u ? p1 - pb : 128u;
+
+  const u32 t0 = tid(), w = (u32)P22_RFL(t0 >> 5u), l = lane(), c = l & 15u;
+  const u32 rw = (w >= 4u ? eff : 0u) + rb + (w & 3u) * 16u;
+  const u32 tiled = (u32)P22_RFL(kind == IE_KIND_Q8T);
+  const u32 wst = tiled ? 512u : 32u, sst = tiled ? 32u : 2u;
+  const G u8 *qw = (const G u8 *)(qw0 + (unsigned long)e * qwn);
+  const G u8 *qs = (const G u8 *)(qs0 + (unsigned long)e * qsn);
+  const u32 rr = rw + c;
+  const u32 bi = tiled ? ((rr >> 4u) * nb * 16u + (rr & 15u)) : (rr * nb);
+  u32 w_off = bi << 5u, s_off = bi << 1u;
+
+  const u32 pj = t0 >> 1u, hf = t0 & 1u;
+  const u32 pid_x = list[pb + (pj < npp ? pj : 0u)];
+  const G u8 *xd_b = X + 32u * nb;
+  u32 xd_off = (pid_x / xdiv) * xs;
+  u32 xq_off = xd_off + hf * 16u;
+
+  u32x4 rq = *(const G u32x4 *)(X + xq_off);
+  float rd = *(const G float *)(xd_b + xd_off);
+  {
+    const qf_h16 _hx = qf_i8x16_to_h16(rq, qf_scale128(rd));
+    p22_gul128_lds.x[0][pj][hf * 2u + 0u] = p22_lo8(_hx);
+    p22_gul128_lds.x[0][pj][hf * 2u + 1u] = p22_hi8(_hx);
+  }
+  lbarrier();
+
+  f8 acc0 = (f8)(0.0f), acc1 = (f8)(0.0f), acc2 = (f8)(0.0f), acc3 = (f8)(0.0f);
+  f8 acc4 = (f8)(0.0f), acc5 = (f8)(0.0f), acc6 = (f8)(0.0f), acc7 = (f8)(0.0f);
+  u32x4 wq0 = ((const G u32x4 *)(qw + w_off))[0], wq1 = ((const G u32x4 *)(qw + w_off))[1];
+  f16 ws = *(const G f16 *)(qs + s_off);
+  const int do_m4 = P22_RFL(npp > 64u);
+
+  u32 bf = 0u;
+  if (do_m4) {
+    for (u32 kb0 = 0u; kb0 < nb; kb0++) {
+      const int more = kb0 + 1u < nb;
+      if (more) {
+        xq_off += 32u; xd_off += 4u;
+        rq = *(const G u32x4 *)(X + xq_off);
+        rd = *(const G float *)(xd_b + xd_off);
+      }
+      const f16 wdk = ws * (f16)128.0f;
+      if (more) { w_off += wst; s_off += sst; }
+      ws = *(const G f16 *)(qs + s_off);
+      const G u32x4 *pn = (const G u32x4 *)(qw + w_off);
+      u32 ck = lane() & 15u; __asm__ volatile("" : "+v"(ck));
+#define P22G_LD(M_) p22_cat16(_xp[(M_) * 80u + 0u], _xp[(M_) * 80u + 1u])
+#define P22G8_H(WQ_, KOFF_, IDX_) do { \
+        const qf_h16 _bw = qf_i8x16_to_h16((WQ_), wdk); \
+        (WQ_) = pn[IDX_]; \
+        const LDSP p22_h8 *_xp = &p22_gul128_lds.x[bf][ck][KOFF_]; \
+        qf_h16 _a0 = P22G_LD(0u), _a1 = P22G_LD(1u); P22_SB(); \
+        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc0); P22_SB(); _a0 = P22G_LD(2u); P22_SB(); \
+        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc1); P22_SB(); _a1 = P22G_LD(3u); P22_SB(); \
+        acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc2); P22_SB(); _a0 = P22G_LD(4u); P22_SB(); \
+        acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc3); P22_SB(); _a1 = P22G_LD(5u); P22_SB(); \
+        acc4 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc4); P22_SB(); _a0 = P22G_LD(6u); P22_SB(); \
+        acc5 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc5); P22_SB(); _a1 = P22G_LD(7u); P22_SB(); \
+        acc6 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc6); P22_SB(); \
+        acc7 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc7); P22_SB(); \
+      } while (0)
+      P22G8_H(wq0, 0u, 0);
+      P22G8_H(wq1, 2u, 1);
+#undef P22G8_H
+      if (more) {
+        const qf_h16 _hx = qf_i8x16_to_h16(rq, qf_scale128(rd));
+        p22_gul128_lds.x[bf ^ 1u][pj][hf * 2u + 0u] = p22_lo8(_hx);
+        p22_gul128_lds.x[bf ^ 1u][pj][hf * 2u + 1u] = p22_hi8(_hx);
+        lbarrier();
+        bf ^= 1u;
+      }
+    }
+  } else {
+    for (u32 kb0 = 0u; kb0 < nb; kb0++) {
+      const int more = kb0 + 1u < nb;
+      if (more) {
+        xq_off += 32u; xd_off += 4u;
+        rq = *(const G u32x4 *)(X + xq_off);
+        rd = *(const G float *)(xd_b + xd_off);
+      }
+      const f16 wdk = ws * (f16)128.0f;
+      if (more) { w_off += wst; s_off += sst; }
+      ws = *(const G f16 *)(qs + s_off);
+      const G u32x4 *pn = (const G u32x4 *)(qw + w_off);
+      u32 ck = lane() & 15u; __asm__ volatile("" : "+v"(ck));
+#define P22G4_H(WQ_, KOFF_, IDX_) do { \
+        const qf_h16 _bw = qf_i8x16_to_h16((WQ_), wdk); \
+        (WQ_) = pn[IDX_]; \
+        const LDSP p22_h8 *_xp = &p22_gul128_lds.x[bf][ck][KOFF_]; \
+        qf_h16 _a0 = P22G_LD(0u), _a1 = P22G_LD(1u); P22_SB(); \
+        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc0); P22_SB(); _a0 = P22G_LD(2u); P22_SB(); \
+        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc1); P22_SB(); _a1 = P22G_LD(3u); P22_SB(); \
+        acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc2); P22_SB(); \
+        acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc3); P22_SB(); \
+      } while (0)
+      P22G4_H(wq0, 0u, 0);
+      P22G4_H(wq1, 2u, 1);
+#undef P22G4_H
+#undef P22G_LD
+      if (more) {
+        const qf_h16 _hx = qf_i8x16_to_h16(rq, qf_scale128(rd));
+        p22_gul128_lds.x[bf ^ 1u][pj][hf * 2u + 0u] = p22_lo8(_hx);
+        p22_gul128_lds.x[bf ^ 1u][pj][hf * 2u + 1u] = p22_hi8(_hx);
+        lbarrier();
+        bf ^= 1u;
+      }
+    }
+  }
+
+  const u32 l_ep = lane(), h_ep = l_ep >> 4u, c_ep = l_ep & 15u;
+  const u32 blk = w & 1u, wtok = w >> 1u, b_idx = (rb >> 5u) + blk, nb_eff = eff >> 5u;
+#define P22G_EP(HP_, A0_, A1_) do { \
+    const u32 _h0 = (HP_) * 32u; \
+    if (_h0 < npp) { \
+      const u32 _nh = npp - _h0 < 32u ? npp - _h0 : 32u; \
+      lbarrier(); \
+      _Pragma("unroll") for (u32 _v = 0u; _v < 8u; _v++) { \
+        const u32 _p0 = 2u * _v + h_ep, _p1 = 16u + _p0; \
+        if (_p0 < _nh) p22_gul128_lds.y[_p0][16u * w + c_ep] = (A0_)[_v]; \
+        if (_p1 < _nh) p22_gul128_lds.y[_p1][16u * w + c_ep] = (A1_)[_v]; \
+      } \
+      lbarrier(); \
+      for (u32 _pj = wtok; _pj < _nh; _pj += 4u) { \
+        const u32 _pid = list[pb + _h0 + _pj]; \
+        const float _g = p22_gul128_lds.y[_pj][32u * blk + l_ep]; \
+        const float _u = p22_gul128_lds.y[_pj][64u + 32u * blk + l_ep]; \
+        const float _v = _g / (1.0f + __builtin_expf(-_g)) * _u; \
+        quant_wave(_v, b_idx, MQ + (unsigned long)_pid * qstr, nb_eff); \
+      } \
+    } \
+  } while (0)
+  P22G_EP(0u, acc0, acc1); P22G_EP(1u, acc2, acc3); P22G_EP(2u, acc4, acc5); P22G_EP(3u, acc6, acc7);
+#undef P22G_EP
+}
+
+/* 22B-2: ie_gemm_x8_f16w_wl128_f16m[_nt] (TP=128, KB=1, 20,480 B 80B-padded 0-conflict LDS, 112v/w=12 = FULL 3 WGs/CU) */
+static LDS union {
+  p22_h8 x[2u][128u][5u]; /* 20,480 B (3 WGs/CU, 0 LDS bank conflicts) */
+  f16 y[64u][128u];       /* 16,384 B */
+} p22_dn128_lds __attribute__((aligned(16)));
+
+static inline __attribute__((always_inline)) void p22_x8_f16w_wl128_f16m_body(
+    const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb,
+    const G u32 *list, const G u32 *offs, const G u32 *tiles, const G u32 *ntiles,
+    u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind, const int nt_y) {
+  const u32 tid_wl = (u32)P22_RFL(tokid());
+  if (tid_wl >= (u32)P22_RFL(ntiles[0])) return;
+  const u32 rb = (u32)P22_RFL(wgid()) * 128u;
+  if (rb >= rows) return;
+  const u32 e = (u32)P22_RFL(tiles[2u * tid_wl] & 0x7FFFFFFFu);
+  const u32 pb = (u32)P22_RFL(tiles[2u * tid_wl + 1u]);
+  const u32 p1 = (u32)P22_RFL(offs[e + 1u]);
+  const u32 npp = p1 - pb < 128u ? p1 - pb : 128u;
+
+  const u32 t0 = tid(), w = (u32)P22_RFL(t0 >> 5u), l = lane(), c = l & 15u;
+  const u32 rw = rb + w * 16u;
+  const int row_ok = P22_RFL(rw < rows);
+  const u32 tiled = (u32)P22_RFL(kind == IE_KIND_Q8T);
+  const u32 wst = tiled ? 512u : 32u, sst = tiled ? 32u : 2u;
+  const G u8 *qw = (const G u8 *)(qw0 + (unsigned long)e * qwn);
+  const G u8 *qs = (const G u8 *)(qs0 + (unsigned long)e * qsn);
+  const u32 rr = rw + c < rows ? rw + c : rows - 1u;
+  const u32 bi = tiled ? ((rr >> 4u) * nb * 16u + (rr & 15u)) : (rr * nb);
+  u32 w_off = bi << 5u, s_off = bi << 1u;
+
+  const u32 pj = t0 >> 1u, hf = t0 & 1u;
+  const u32 pid_x = list[pb + (pj < npp ? pj : 0u)];
+  const G u8 *xd_b = X + 32u * nb;
+  u32 xd_off = (pid_x / xdiv) * xs;
+  u32 xq_off = xd_off + hf * 16u;
+
+  u32x4 rq = *(const G u32x4 *)(X + xq_off);
+  float rd = *(const G float *)(xd_b + xd_off);
+  {
+    const qf_h16 _hx = qf_i8x16_to_h16(rq, qf_scale128(rd));
+    p22_dn128_lds.x[0][pj][hf * 2u + 0u] = p22_lo8(_hx);
+    p22_dn128_lds.x[0][pj][hf * 2u + 1u] = p22_hi8(_hx);
+  }
+  lbarrier();
+
+  f8 acc0 = (f8)(0.0f), acc1 = (f8)(0.0f), acc2 = (f8)(0.0f), acc3 = (f8)(0.0f);
+  f8 acc4 = (f8)(0.0f), acc5 = (f8)(0.0f), acc6 = (f8)(0.0f), acc7 = (f8)(0.0f);
+  u32x4 wq0 = ((const G u32x4 *)(qw + w_off))[0], wq1 = ((const G u32x4 *)(qw + w_off))[1];
+  f16 ws = *(const G f16 *)(qs + s_off);
+  const int do_m4 = P22_RFL(npp > 64u);
+
+  u32 bf = 0u;
+  if (do_m4) {
+    for (u32 kb0 = 0u; kb0 < nb; kb0++) {
+      const int more = kb0 + 1u < nb;
+      if (more) {
+        xq_off += 32u; xd_off += 4u;
+        rq = *(const G u32x4 *)(X + xq_off);
+        rd = *(const G float *)(xd_b + xd_off);
+      }
+      if (row_ok) {
+        const f16 wdk = ws * (f16)128.0f;
+        if (more) { w_off += wst; s_off += sst; }
+        ws = *(const G f16 *)(qs + s_off);
+        const G u32x4 *pn = (const G u32x4 *)(qw + w_off);
+        u32 ck = lane() & 15u; __asm__ volatile("" : "+v"(ck));
+#define P22D_LD(M_) p22_cat16(_xp[(M_) * 80u + 0u], _xp[(M_) * 80u + 1u])
+#define P22D8_H(WQ_, KOFF_, IDX_) do { \
+          const qf_h16 _bw = qf_i8x16_to_h16((WQ_), wdk); \
+          (WQ_) = pn[IDX_]; \
+          const LDSP p22_h8 *_xp = &p22_dn128_lds.x[bf][ck][KOFF_]; \
+          qf_h16 _a0 = P22D_LD(0u), _a1 = P22D_LD(1u); P22_SB(); \
+          acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc0); P22_SB(); _a0 = P22D_LD(2u); P22_SB(); \
+          acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc1); P22_SB(); _a1 = P22D_LD(3u); P22_SB(); \
+          acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc2); P22_SB(); _a0 = P22D_LD(4u); P22_SB(); \
+          acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc3); P22_SB(); _a1 = P22D_LD(5u); P22_SB(); \
+          acc4 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc4); P22_SB(); _a0 = P22D_LD(6u); P22_SB(); \
+          acc5 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc5); P22_SB(); _a1 = P22D_LD(7u); P22_SB(); \
+          acc6 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc6); P22_SB(); \
+          acc7 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc7); P22_SB(); \
+        } while (0)
+        P22D8_H(wq0, 0u, 0);
+        P22D8_H(wq1, 2u, 1);
+#undef P22D8_H
+      }
+      if (more) {
+        const qf_h16 _hx = qf_i8x16_to_h16(rq, qf_scale128(rd));
+        p22_dn128_lds.x[bf ^ 1u][pj][hf * 2u + 0u] = p22_lo8(_hx);
+        p22_dn128_lds.x[bf ^ 1u][pj][hf * 2u + 1u] = p22_hi8(_hx);
+        lbarrier();
+        bf ^= 1u;
+      }
+    }
+  } else {
+    for (u32 kb0 = 0u; kb0 < nb; kb0++) {
+      const int more = kb0 + 1u < nb;
+      if (more) {
+        xq_off += 32u; xd_off += 4u;
+        rq = *(const G u32x4 *)(X + xq_off);
+        rd = *(const G float *)(xd_b + xd_off);
+      }
+      if (row_ok) {
+        const f16 wdk = ws * (f16)128.0f;
+        if (more) { w_off += wst; s_off += sst; }
+        ws = *(const G f16 *)(qs + s_off);
+        const G u32x4 *pn = (const G u32x4 *)(qw + w_off);
+        u32 ck = lane() & 15u; __asm__ volatile("" : "+v"(ck));
+#define P22D4_H(WQ_, KOFF_, IDX_) do { \
+          const qf_h16 _bw = qf_i8x16_to_h16((WQ_), wdk); \
+          (WQ_) = pn[IDX_]; \
+          const LDSP p22_h8 *_xp = &p22_dn128_lds.x[bf][ck][KOFF_]; \
+          qf_h16 _a0 = P22D_LD(0u), _a1 = P22D_LD(1u); P22_SB(); \
+          acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc0); P22_SB(); _a0 = P22D_LD(2u); P22_SB(); \
+          acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc1); P22_SB(); _a1 = P22D_LD(3u); P22_SB(); \
+          acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc2); P22_SB(); \
+          acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc3); P22_SB(); \
+        } while (0)
+        P22D4_H(wq0, 0u, 0);
+        P22D4_H(wq1, 2u, 1);
+#undef P22D4_H
+#undef P22D_LD
+      }
+      if (more) {
+        const qf_h16 _hx = qf_i8x16_to_h16(rq, qf_scale128(rd));
+        p22_dn128_lds.x[bf ^ 1u][pj][hf * 2u + 0u] = p22_lo8(_hx);
+        p22_dn128_lds.x[bf ^ 1u][pj][hf * 2u + 1u] = p22_hi8(_hx);
+        lbarrier();
+        bf ^= 1u;
+      }
+    }
+  }
+
+  const u32 l_ep = lane(), h_ep = l_ep >> 4u, c_ep = l_ep & 15u;
+  const u32 c4 = l_ep * 4u, r_out4 = rb + c4;
+#define P22D_EP(HP_, A0_, A1_, A2_, A3_) do { \
+    const u32 _h0 = (HP_) * 64u; \
+    if (_h0 < npp) { \
+      const u32 _nh = npp - _h0 < 64u ? npp - _h0 : 64u; \
+      lbarrier(); \
+      _Pragma("unroll") for (u32 _v = 0u; _v < 8u; _v++) { \
+        const u32 _p0 = 2u * _v + h_ep, _p1 = 16u + _p0, _p2 = 32u + _p0, _p3 = 48u + _p0; \
+        if (_p0 < _nh) p22_dn128_lds.y[_p0][16u * w + c_ep] = (f16)__builtin_fminf(__builtin_fmaxf((A0_)[_v], -65504.0f), 65504.0f); \
+        if (_p1 < _nh) p22_dn128_lds.y[_p1][16u * w + c_ep] = (f16)__builtin_fminf(__builtin_fmaxf((A1_)[_v], -65504.0f), 65504.0f); \
+        if (_p2 < _nh) p22_dn128_lds.y[_p2][16u * w + c_ep] = (f16)__builtin_fminf(__builtin_fmaxf((A2_)[_v], -65504.0f), 65504.0f); \
+        if (_p3 < _nh) p22_dn128_lds.y[_p3][16u * w + c_ep] = (f16)__builtin_fminf(__builtin_fmaxf((A3_)[_v], -65504.0f), 65504.0f); \
+      } \
+      lbarrier(); \
+      if (r_out4 < rows) { \
+        for (u32 _pj = w; _pj < _nh; _pj += 8u) { \
+          const u32 _pid = list[pb + _h0 + _pj]; \
+          G dwf17_h4 *_dst = (G dwf17_h4 *)((G f16 *)(Y + (unsigned long)_pid * ys) + r_out4); \
+          const dwf17_h4 _v4 = *(const LDSP dwf17_h4 *)&p22_dn128_lds.y[_pj][c4]; \
+          if (nt_y) __builtin_nontemporal_store(_v4, _dst); \
+          else *_dst = _v4; \
+        } \
+      } \
+    } \
+  } while (0)
+  P22D_EP(0u, acc0, acc1, acc2, acc3); P22D_EP(1u, acc4, acc5, acc6, acc7);
+#undef P22D_EP
+}
+KERNEL ie_gemm_x8_f16w_wl128_f16m(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb,
+                                  const G u32 *list, const G u32 *offs, const G u32 *tiles, const G u32 *ntiles,
+                                  u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind) {
+  p22_x8_f16w_wl128_f16m_body(qw0, qs0, X, Y, rows, nb, list, offs, tiles, ntiles, qwn, qsn, xs, ys, xdiv, kind, 0);
+}
+KERNEL ie_gemm_x8_f16w_wl128_f16m_nt(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb,
+                                     const G u32 *list, const G u32 *offs, const G u32 *tiles, const G u32 *ntiles,
+                                     u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind) {
+  p22_x8_f16w_wl128_f16m_body(qw0, qs0, X, Y, rows, nb, list, offs, tiles, ntiles, qwn, qsn, xs, ys, xdiv, kind, 1);
+}
+#endif
