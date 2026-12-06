@@ -3952,7 +3952,7 @@ static int moe_block(gb *B, const model *m, const layer *L, int x) {
  * keep: the inputs of the OP_HC_COMBINE just before (qwen4_hc_combine), kept live through the norm: the GPU backend
  * runs combine and norm as one launch (ie_hc_norm), whose outputs must not take their place. */
 static int qwen4_hc_mix(gb *B, const model *m, int res_hc, const vec *w_norm, const mat *w_down, const mat *w_up,
-                        int need_q8, int *out_q8, int *out_lo_inj, int keep[3]) {
+                        int need_q8, int *out_q8, int *out_lo_inj, int keep[7]) { /* r3_tail Pack 4: keep[7] */
   graph *g = B->g;
   const uint32_t dim = m->dim, hc = m->hc_count, hc_dim = m->hc_dim, hc_lr = m->hc_lr;
   const float inv_hc = 1.0f / (float)hc;
@@ -3962,7 +3962,7 @@ static int qwen4_hc_mix(gb *B, const model *m, int res_hc, const vec *w_norm, co
   o = emit(B, OP_GRMSNORM, res_hc, xn_hc, -1);
   o->n = dim, o->nh = hc, o->v = w_norm, o->qo = xn_q8;
   if (xn_q8 >= 0) use_last(B, xn_q8);
-  for (int k = 0; k < 3; k++) use_last(B, keep[k]), keep[k] = -1;
+  for (int k = 0; k < 7; k++) use_last(B, keep[k]), keep[k] = -1;
   int lo_inj = matvec(B, w_down, xn_hc, xn_q8, "hc_lo_inj", NULL, -1);
   int lo_silu = new_buf(g, "hc_lo_silu", hc_lr * 4u);
   int lo_q8 = reads_q8(w_up) ? new_buf(g, "hc_lo_q8", (uint32_t)q8_bytes(hc_lr / 32u)) : -1;
@@ -3980,7 +3980,7 @@ static int qwen4_hc_mix(gb *B, const model *m, int res_hc, const vec *w_norm, co
   return mixed;
 }
 
-static int qwen4_hc_combine(gb *B, const model *m, int res_hc, int block_out, int lo_inj, int keep[3]) {
+static int qwen4_hc_combine(gb *B, const model *m, int res_hc, int block_out, int lo_inj, int keep[7]) {
   graph *g = B->g;
   int res_next = new_buf(g, "res_hc", m->hc_dim * 4u);
   op *o = emit(B, OP_HC_COMBINE, res_hc, res_next, block_out);
@@ -4019,7 +4019,7 @@ static int qwen4_ple_block(gb *B, const model *m, const layer *L, int res_hc) {
 }
 
 /* qwen4 MoE block: takes HC-mixed hn/hq, returns ffn_out = moe_out + sigmoid(dot(hn, shexp_gate)) * shexp_out (no residual). */
-static int qwen4_moe_block(gb *B, const model *m, const layer *L, int hn, int hq) {
+static int qwen4_moe_block(gb *B, const model *m, const layer *L, int hn, int hq, int *mkeep) {
   graph *g = B->g;
   const uint32_t K = m->n_used, eff = m->eff, dim = m->dim;
   op *o;
@@ -4069,6 +4069,9 @@ static int qwen4_moe_block(gb *B, const model *m, const layer *L, int hn, int hq
   if (sh_gated >= 0) use_last(B, sh_gated);
   if (sh_raw >= 0) use_last(B, sh_raw);
   use_last(B, mq); /* hip.c ie_gexp_dnl: the down GEMV's workgroups still read it while the sums are written */
+  if (mkeep && !(getenv("IE_MOE_HC_KEEP") && getenv("IE_MOE_HC_KEEP")[0] == '0')) {
+    mkeep[0] = yd; mkeep[1] = rt; mkeep[2] = sh_raw; mkeep[3] = sh_gated;
+  }
   return xo;
 }
 
@@ -4078,11 +4081,14 @@ static int qwen4_build(gb *B, const model *m, uint32_t n_ctx, int x, int *out_xq
   int res_hc = new_buf(g, "res_hc", m->hc_dim * 4u);
   op *o = emit(B, OP_HC_INIT, x, res_hc, -1);
   o->n = dim, o->nh = m->hc_count;
-  int keep[3] = {-1, -1, -1};
+  int keep[7] = {-1, -1, -1, -1, -1, -1, -1};
   for (uint32_t l = 0; l < m->n_layer; l++) {
     const layer *L = &m->l[l];
     B->layer = (int)l;
-    if (L->has_ple) res_hc = qwen4_ple_block(B, m, L, res_hc), keep[0] = keep[1] = keep[2] = -1;
+    if (L->has_ple) {
+      res_hc = qwen4_ple_block(B, m, L, res_hc);
+      for (int kk = 0; kk < 7; kk++) keep[kk] = -1;
+    }
     int attn_q8 = -1, attn_lo = -1;
     int attn_in =
         qwen4_hc_mix(B, m, res_hc, &L->hc_anorm, &L->hc_adown, &L->hc_aup, layer_in_q8(L), &attn_q8, &attn_lo, keep);
@@ -4119,7 +4125,7 @@ static int qwen4_build(gb *B, const model *m, uint32_t n_ctx, int x, int *out_xq
 
     int ffn_q8 = -1, ffn_lo = -1;
     int ffn_in = qwen4_hc_mix(B, m, res_hc, &L->hc_fnorm, &L->hc_fdown, &L->hc_fup, 1, &ffn_q8, &ffn_lo, keep);
-    int ffn_out = qwen4_moe_block(B, m, L, ffn_in, ffn_q8);
+    int ffn_out = qwen4_moe_block(B, m, L, ffn_in, ffn_q8, keep + 3);
     res_hc = qwen4_hc_combine(B, m, res_hc, ffn_out, ffn_lo, keep);
     if (g->df_feat >= 0 && m->df) {
       const char *te = getenv("IE_DF_TAP");
@@ -4130,7 +4136,7 @@ static int qwen4_build(gb *B, const model *m, uint32_t n_ctx, int x, int *out_xq
             op *od = emit(B, OP_COPY, res_hc, g->df_feat, -1);
             od->n = dim, od->boff = j * dim * 4u;
           } else if (tap_mode == 3) {
-            int kt[3] = {-1, -1, -1};
+            int kt[7] = {-1, -1, -1, -1, -1, -1, -1};
             int collapsed = qwen4_hc_mix(B, m, res_hc, &m->out_hc_norm, &m->out_hc_down, &m->out_hc_up, 0, NULL, NULL, kt);
             op *od = emit(B, OP_COPY, collapsed, g->df_feat, -1);
             od->n = dim, od->boff = j * dim * 4u;
@@ -4835,14 +4841,14 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
       if (!eh_q8) g->ops[g->n_ops - 1u].aoff = c * dim * 4u;
     }
     use_last(&B, e2), use_last(&B, hn);
-    int keep[3] = {-1, -1, -1};
+    int keep[7] = {-1, -1, -1, -1, -1, -1, -1};
     int attn_q8 = -1, attn_lo = -1;
     int attn_in = qwen4_hc_mix(&B, m, Rm, &L->hc_anorm, &L->hc_adown, &L->hc_aup, layer_in_q8(L), &attn_q8, &attn_lo, keep);
     int attn_out = attn_block(&B, m, L, -1, attn_in, attn_q8, n_ctx);
     Rm = qwen4_hc_combine(&B, m, Rm, attn_out, attn_lo, keep);
     int ffn_q8 = -1, ffn_lo = -1;
     int ffn_in = qwen4_hc_mix(&B, m, Rm, &L->hc_fnorm, &L->hc_fdown, &L->hc_fup, 1, &ffn_q8, &ffn_lo, keep);
-    int ffn_out = qwen4_moe_block(&B, m, L, ffn_in, ffn_q8);
+    int ffn_out = qwen4_moe_block(&B, m, L, ffn_in, ffn_q8, NULL);
     Rm = qwen4_hc_combine(&B, m, Rm, ffn_out, ffn_lo, keep);
     g->mtp_g = Rm;
     B.layer = -1;
@@ -4856,7 +4862,7 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
       }
     }
     const mat *md = m->out_draft.rows ? &m->out_draft : &m->out;
-    int head_q8 = -1, keep_h[3] = {-1, -1, -1};
+    int head_q8 = -1, keep_h[7] = {-1, -1, -1, -1, -1, -1, -1};
     int head_x = qwen4_hc_mix(&B, m, g->mtp_g, &m->mtp_hc_norm, &m->mtp_hc_down, &m->mtp_hc_up, reads_q8(md), &head_q8, NULL, keep_h);
     g->mtp_logits = matvec(&B, md, head_x, head_q8, "mtp_logits", NULL, -1);
     g->mtp_argmax = new_buf(g, "mtp_argmax", 8);

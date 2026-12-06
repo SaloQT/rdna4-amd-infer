@@ -27599,3 +27599,467 @@ KERNEL ie_gexp_vt_dn_sum_ttft32(const G u32 *qw, const G u16 *qs, const G u8 *X,
   }
 }
 #endif
+/* === r3_tail Pack 4: ie_moe_sum_hc_norm_h2h_bf16[_nt] + ie_hc_upmix_rn_bf16_v5[_nt] === */
+#if defined(__GFX11__) || defined(IE_CPU_SIM)
+typedef f16 tp4_h8 __attribute__((ext_vector_type(8)));
+typedef int tp4_v4i __attribute__((ext_vector_type(4)));
+typedef int tp4_v8i __attribute__((ext_vector_type(8)));
+typedef float tp4_f8 __attribute__((ext_vector_type(8)));
+typedef u32 tp4_u2 __attribute__((ext_vector_type(2)));
+
+/* 4A. Fused OP_MOE_SUM (FP16 f16x8) + OP_HC_COMBINE (BF16 H2H) + OP_GRMSNORM (Q8_0):
+ * Eliminates the entire 33.55 MB ffn_out F32 write + 33.55 MB read per MoE layer (-2.62 GB @ 4K)!
+ * 0-ULP bitwise exact vs ie_moe_sum_f16v4 + ie_hc_norm_rn_h2h_bf16_v2.
+ * nt_y=0: temporal exp_down/res loads; nt_y=1: NT exp_down/res loads (protects 16 MB MALL). */
+static inline __attribute__((always_inline)) void moe_sum_hc_norm_h2h_bf16_body(
+    const G f16 *y, const G u32 *route, const G float *res, const G float *sg_vec, u32 K, u32 ys_h, u32 rts, u32 rs,
+    const G u16 *a, const G float *inj, float escale, G u16 *res_next, const G float *nw, G float *xn, G u8 *xq,
+    float eps, u32 as_h, u32 is, u32 rs_h, u32 xs, u32 qs, const int nt_y) {
+  const u32 tok = tokid();
+  y = (const G f16 *)((const G u8 *)y + (unsigned long)tok * ys_h);
+  route = (const G u32 *)((const G u8 *)route + (unsigned long)tok * rts);
+  if (res) res = (const G float *)((const G u8 *)res + (unsigned long)tok * rs);
+  a = (const G u16 *)((const G u8 *)a + (unsigned long)tok * as_h);
+  inj = (const G float *)((const G u8 *)inj + (unsigned long)tok * is);
+  res_next = (G u16 *)((G u8 *)res_next + (unsigned long)tok * rs_h);
+  xn = (G float *)((G u8 *)xn + (unsigned long)tok * xs);
+  xq += (unsigned long)tok * qs;
+
+  const u32 t0 = tid(), wid = t0 >> 5u, l = lane();
+  const u32 b = t0 >> 2u, ii = t0 & 3u, e0 = b * 32u + 8u * ii;
+
+  /* 1. Fused OP_MOE_SUM: 8 dims/thread via 128-bit f16x8 loads + optional fused shexp gate */
+  const G float *rw = (const G float *)(route + K);
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+  for (u32 k = 0u; k < K; k++) {
+    const float wk = rw[k];
+    const G u32x4 *yp = (const G u32x4 *)(y + (unsigned long)k * HC_N + e0);
+    const u32x4 raw_y = nt_y ? __builtin_nontemporal_load(yp) : *yp;
+    const tp4_h8 yk = __builtin_bit_cast(tp4_h8, raw_y);
+    a0 = __builtin_fmaf(wk, (float)yk[0], a0);
+    a1 = __builtin_fmaf(wk, (float)yk[1], a1);
+    a2 = __builtin_fmaf(wk, (float)yk[2], a2);
+    a3 = __builtin_fmaf(wk, (float)yk[3], a3);
+    a4 = __builtin_fmaf(wk, (float)yk[4], a4);
+    a5 = __builtin_fmaf(wk, (float)yk[5], a5);
+    a6 = __builtin_fmaf(wk, (float)yk[6], a6);
+    a7 = __builtin_fmaf(wk, (float)yk[7], a7);
+  }
+  f32x4 c0 = (f32x4){a0, a1, a2, a3};
+  f32x4 c1 = (f32x4){a4, a5, a6, a7};
+  if (res) {
+    const f32x4 rv0 = nt_y ? __builtin_nontemporal_load((const G f32x4 *)(res + e0))
+                           : *(const G f32x4 *)(res + e0);
+    const f32x4 rv1 = nt_y ? __builtin_nontemporal_load((const G f32x4 *)(res + e0 + 4u))
+                           : *(const G f32x4 *)(res + e0 + 4u);
+    if (sg_vec) {
+      const float sg = sg_vec[tok];
+      c0 += rv0 * sg;
+      c1 += rv1 * sg;
+    } else {
+      c0 += rv0;
+      c1 += rv1;
+    }
+  }
+
+  /* 2. Fused OP_HC_COMBINE (BF16 H2H) + OP_GRMSNORM (Q8_0): 0-ULP identical to ie_hc_norm_rn_h2h_bf16_v2 */
+  float ws[4];
+#pragma unroll
+  for (u32 s = 0u; s < HC_NH; s++) ws[s] = h17_fast_sig2(inj[s] * escale);
+
+  u32x4 raw[4];
+#pragma unroll
+  for (u32 s = 0u; s < HC_NH; s++)
+    raw[s] = __builtin_nontemporal_load((const G u32x4 *)(a + s * HC_N + e0));
+
+  f32x4 v0[4], v1[4];
+#pragma unroll
+  for (u32 s = 0u; s < HC_NH; s++) {
+    const f32x4 r0 = {
+        __builtin_bit_cast(float, (raw[s].x & 0xFFFFu) << 16u),
+        __builtin_bit_cast(float, raw[s].x & 0xFFFF0000u),
+        __builtin_bit_cast(float, (raw[s].y & 0xFFFFu) << 16u),
+        __builtin_bit_cast(float, raw[s].y & 0xFFFF0000u),
+    };
+    const f32x4 r1 = {
+        __builtin_bit_cast(float, (raw[s].z & 0xFFFFu) << 16u),
+        __builtin_bit_cast(float, raw[s].z & 0xFFFF0000u),
+        __builtin_bit_cast(float, (raw[s].w & 0xFFFFu) << 16u),
+        __builtin_bit_cast(float, raw[s].w & 0xFFFF0000u),
+    };
+    v0[s] = r0 + c0 * ws[s];
+    v1[s] = r1 + c1 * ws[s];
+    const u32x4 pk = {
+        h17_bf2(v0[s].x, v0[s].y), h17_bf2(v0[s].z, v0[s].w),
+        h17_bf2(v1[s].x, v1[s].y), h17_bf2(v1[s].z, v1[s].w),
+    };
+    __builtin_nontemporal_store(pk, (G u32x4 *)(res_next + s * HC_N + e0));
+    float ss = v0[s].x * v0[s].x + v0[s].y * v0[s].y + v0[s].z * v0[s].z + v0[s].w * v0[s].w
+             + v1[s].x * v1[s].x + v1[s].y * v1[s].y + v1[s].z * v1[s].z + v1[s].w * v1[s].w;
+    ss = wave_sum_all(ss);
+    if (l == 0u) hc17_red[s][wid] = ss;
+  }
+  lbarrier();
+
+#pragma unroll
+  for (u32 s = 0u; s < HC_NH; s++) {
+    const float tot = ((hc17_red[s][0] + hc17_red[s][1]) + (hc17_red[s][2] + hc17_red[s][3]))
+                    + ((hc17_red[s][4] + hc17_red[s][5]) + (hc17_red[s][6] + hc17_red[s][7]));
+    const float r = h17_rsqrt_nr(tot * (1.0f / (float)HC_N) + eps);
+    if (t0 == 0u) xn[s] = r;
+
+    const G f32x4 *np = (const G f32x4 *)(nw + s * HC_N + e0);
+    const f32x4 y0 = (v0[s] * r) * np[0];
+    const f32x4 y1 = (v1[s] * r) * np[1];
+
+    float am = __builtin_fmaxf(__builtin_fmaxf(__builtin_fabsf(y0.x), __builtin_fabsf(y0.y)),
+                               __builtin_fmaxf(__builtin_fabsf(y0.z), __builtin_fabsf(y0.w)));
+    am = __builtin_fmaxf(am, __builtin_fmaxf(__builtin_fmaxf(__builtin_fabsf(y1.x), __builtin_fabsf(y1.y)),
+                                             __builtin_fmaxf(__builtin_fabsf(y1.z), __builtin_fabsf(y1.w))));
+    am = __builtin_fmaxf(am, I2F(__builtin_amdgcn_update_dpp(F2I(am), F2I(am), 0xB1, 0xF, 0xF, false)));
+    am = __builtin_fmaxf(am, I2F(__builtin_amdgcn_update_dpp(F2I(am), F2I(am), 0x4E, 0xF, 0xF, false)));
+    const float d = am * (1.0f / 127.0f);
+    const float inv_d = h17_rcp_nr(d);
+
+    int q0 = (int)__builtin_roundf(y0.x * inv_d); q0 = q0 > 127 ? 127 : (q0 < -127 ? -127 : q0);
+    int q1 = (int)__builtin_roundf(y0.y * inv_d); q1 = q1 > 127 ? 127 : (q1 < -127 ? -127 : q1);
+    int q2 = (int)__builtin_roundf(y0.z * inv_d); q2 = q2 > 127 ? 127 : (q2 < -127 ? -127 : q2);
+    int q3 = (int)__builtin_roundf(y0.w * inv_d); q3 = q3 > 127 ? 127 : (q3 < -127 ? -127 : q3);
+    int q4 = (int)__builtin_roundf(y1.x * inv_d); q4 = q4 > 127 ? 127 : (q4 < -127 ? -127 : q4);
+    int q5 = (int)__builtin_roundf(y1.y * inv_d); q5 = q5 > 127 ? 127 : (q5 < -127 ? -127 : q5);
+    int q6 = (int)__builtin_roundf(y1.z * inv_d); q6 = q6 > 127 ? 127 : (q6 < -127 ? -127 : q6);
+    int q7 = (int)__builtin_roundf(y1.w * inv_d); q7 = q7 > 127 ? 127 : (q7 < -127 ? -127 : q7);
+
+    const u32 lo4 = ((u32)(u8)(i8)q0) | (((u32)(u8)(i8)q1) << 8u) | (((u32)(u8)(i8)q2) << 16u) | (((u32)(u8)(i8)q3) << 24u);
+    const u32 hi4 = ((u32)(u8)(i8)q4) | (((u32)(u8)(i8)q5) << 8u) | (((u32)(u8)(i8)q6) << 16u) | (((u32)(u8)(i8)q7) << 24u);
+    const unsigned long long pack8 = ((unsigned long long)hi4 << 32u) | (unsigned long long)lo4;
+    const u32 sb = s * 64u + b;
+    *(G unsigned long long *)(xq + sb * 32u + 8u * ii) = pack8;
+
+    u32 asum = (u32)(q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7);
+    asum += (u32)__builtin_amdgcn_update_dpp((int)asum, (int)asum, 0xB1, 0xF, 0xF, false);
+    asum += (u32)__builtin_amdgcn_update_dpp((int)asum, (int)asum, 0x4E, 0xF, 0xF, false);
+    if (ii == 0u) hc17_qd[sb] = d;
+    if (ii == 1u) hc17_qasum[sb] = asum;
+  }
+  lbarrier();
+  ((G float *)(xq + 32u * 256u))[t0] = hc17_qd[t0];
+  ((G u32 *)(xq + 36u * 256u))[t0] = hc17_qasum[t0];
+}
+
+KERNEL ie_moe_sum_hc_norm_h2h_bf16(
+    const G f16 *y, const G u32 *route, const G float *res, const G float *sg_vec, u32 K, u32 ys_h, u32 rts, u32 rs,
+    const G u16 *a, const G float *inj, float escale, G u16 *res_next, const G float *nw, G float *xn, G u8 *xq,
+    float eps, u32 as_h, u32 is, u32 rs_h, u32 xs, u32 qs) {
+  moe_sum_hc_norm_h2h_bf16_body(y, route, res, sg_vec, K, ys_h, rts, rs, a, inj, escale, res_next, nw, xn, xq, eps,
+                                as_h, is, rs_h, xs, qs, 0);
+}
+
+KERNEL ie_moe_sum_hc_norm_h2h_bf16_nt(
+    const G f16 *y, const G u32 *route, const G float *res, const G float *sg_vec, u32 K, u32 ys_h, u32 rts, u32 rs,
+    const G u16 *a, const G float *inj, float escale, G u16 *res_next, const G float *nw, G float *xn, G u8 *xq,
+    float eps, u32 as_h, u32 is, u32 rs_h, u32 xs, u32 qs) {
+  moe_sum_hc_norm_h2h_bf16_body(y, route, res, sg_vec, K, ys_h, rts, rs, a, inj, escale, res_next, nw, xn, xq, eps,
+                                as_h, is, rs_h, xs, qs, 1);
+}
+
+/* 4B. ie_hc_upmix_rn_bf16_v5[_nt]:
+ * aligned(16) 19,456 B LDS placing nw[4][64] (1,024 B) in epilogue slack, 0-branch stage_ly,
+ * clamp-free 4-wide pipelined tp4_sig4 (tp3_exp2f_hw), VOPD WMMA accum, SW-pipelined rn/rs_inv. */
+static LDS __attribute__((aligned(16))) union {
+  struct { u8 q[64u * TP3_U4_QS]; float d[512u]; } s;
+  struct { float y[16u][256u]; float nw[4u][64u]; } ep;
+} tp4_u5_lds;
+
+static inline __attribute__((always_inline)) f32x4 tp4_sig4(f32x4 g) {
+  const float k = -1.4426950408889634f;
+  const float s0 = g.x * k, s1 = g.y * k, s2 = g.z * k, s3 = g.w * k;
+  const float e0 = tp3_exp2f_hw(s0), e1 = tp3_exp2f_hw(s1);
+  const float e2 = tp3_exp2f_hw(s2), e3 = tp3_exp2f_hw(s3);
+  const float d0 = 1.0f + e0, d1 = 1.0f + e1, d2 = 1.0f + e2, d3 = 1.0f + e3;
+  return (f32x4){__builtin_amdgcn_rcpf(d0), __builtin_amdgcn_rcpf(d1),
+                 __builtin_amdgcn_rcpf(d2), __builtin_amdgcn_rcpf(d3)};
+}
+
+static inline __attribute__((always_inline)) f32x4 tp4_bf16x4_fma(
+    tp4_u2 rpk, float ri_s, f32x4 nw_s, f32x4 g_s, f32x4 acc) {
+  const f32x4 sg = tp4_sig4(g_s);
+  const float v0 = __builtin_bit_cast(float, (rpk.x & 0xFFFFu) << 16u);
+  const float v1 = __builtin_bit_cast(float, rpk.x & 0xFFFF0000u);
+  const float v2 = __builtin_bit_cast(float, (rpk.y & 0xFFFFu) << 16u);
+  const float v3 = __builtin_bit_cast(float, rpk.y & 0xFFFF0000u);
+  const f32x4 sc = nw_s * ri_s;
+  acc.x = __builtin_fmaf(v0 * sc.x, sg.x, acc.x);
+  acc.y = __builtin_fmaf(v1 * sc.y, sg.y, acc.y);
+  acc.z = __builtin_fmaf(v2 * sc.z, sg.z, acc.z);
+  acc.w = __builtin_fmaf(v3 * sc.w, sg.w, acc.w);
+  return acc;
+}
+
+static inline __attribute__((always_inline)) tp4_f8 tp4_accum_vopd(
+    tp4_v8i c0, f32x4 d0p, f32x4 d1p, float ws, tp4_f8 acc) {
+  const f32x4 s0 = d0p * ws;
+  const f32x4 s1 = d1p * ws;
+  float f0 = (float)c0[0], f1 = (float)c0[1], f2 = (float)c0[2], f3 = (float)c0[3];
+  float f4 = (float)c0[4], f5 = (float)c0[5], f6 = (float)c0[6], f7 = (float)c0[7];
+#if defined(__AMDGCN__) && !defined(IE_CPU_SIM)
+  __asm__ volatile("" : "+v"(f0), "+v"(f1), "+v"(f2), "+v"(f3));
+#endif
+  acc[0] = __builtin_fmaf(s0.x, f0, acc[0]);
+  acc[1] = __builtin_fmaf(s0.y, f1, acc[1]);
+  acc[2] = __builtin_fmaf(s0.z, f2, acc[2]);
+  acc[3] = __builtin_fmaf(s0.w, f3, acc[3]);
+#if defined(__AMDGCN__) && !defined(IE_CPU_SIM)
+  __asm__ volatile("" : "+v"(f4), "+v"(f5), "+v"(f6), "+v"(f7));
+#endif
+  acc[4] = __builtin_fmaf(s1.x, f4, acc[4]);
+  acc[5] = __builtin_fmaf(s1.y, f5, acc[5]);
+  acc[6] = __builtin_fmaf(s1.z, f6, acc[6]);
+  acc[7] = __builtin_fmaf(s1.w, f7, acc[7]);
+  return acc;
+}
+
+static inline __attribute__((always_inline)) void tp4_u5_stage_ly(
+    LDSP float (*ly)[256u], tp4_f8 a0, tp4_f8 a1, u32 col0, u32 col1, u32 h) {
+#pragma unroll
+  for (u32 v = 0u; v < 8u; v++) {
+    const u32 lt_w = 2u * v + h;
+    ly[lt_w][col0] = a0[v];
+    ly[lt_w][col1] = a1[v];
+  }
+}
+
+static inline __attribute__((always_inline)) void tp4_u5_compute_store(
+    u32 lt, u32 swz_c, tp4_u2 r0, tp4_u2 r1, tp4_u2 r2, tp4_u2 r3, f32x4 ri,
+    G float *out, u32 bs, G u8 *qo, u32 qstr, u32 n, u32 d0, u32 c, u32 tv,
+    int valid, float escale, const int nt_out) {
+  const f32x4 nw0 = *(const LDSP f32x4 *)&tp4_u5_lds.ep.nw[0u][4u * c];
+  const f32x4 g0  = *(const LDSP f32x4 *)&tp4_u5_lds.ep.y[lt][0u   + swz_c];
+  const f32x4 nw1 = *(const LDSP f32x4 *)&tp4_u5_lds.ep.nw[1u][4u * c];
+  const f32x4 g1  = *(const LDSP f32x4 *)&tp4_u5_lds.ep.y[lt][64u  + swz_c];
+  f32x4 acc = (f32x4)(0.0f);
+  acc = tp4_bf16x4_fma(r0, ri.x, nw0, g0, acc);
+  const f32x4 nw2 = *(const LDSP f32x4 *)&tp4_u5_lds.ep.nw[2u][4u * c];
+  const f32x4 g2  = *(const LDSP f32x4 *)&tp4_u5_lds.ep.y[lt][128u + swz_c];
+  acc = tp4_bf16x4_fma(r1, ri.y, nw1, g1, acc);
+  const f32x4 nw3 = *(const LDSP f32x4 *)&tp4_u5_lds.ep.nw[3u][4u * c];
+  const f32x4 g3  = *(const LDSP f32x4 *)&tp4_u5_lds.ep.y[lt][192u + swz_c];
+  acc = tp4_bf16x4_fma(r2, ri.z, nw2, g2, acc);
+  acc = tp4_bf16x4_fma(r3, ri.w, nw3, g3, acc);
+  const f32x4 yv = acc * escale;
+  if (valid && out) {
+    G f32x4 *odst = (G f32x4 *)((G float *)((G u8 *)out + (unsigned long)tv * bs) + d0 + 4u * c);
+    if (nt_out) __builtin_nontemporal_store(yv, odst);
+    else *odst = yv;
+  }
+  if (qo) {
+    tp3_u4_quant_f4_8lane(yv, (d0 >> 5) + (c >> 3), qo + (unsigned long)tv * qstr, n >> 5, valid);
+  }
+}
+
+static inline __attribute__((always_inline)) void hc_upmix_rn_bf16_v5_body(
+    const G u32 *qw, const G f16 *qs, const G u8 *xq, u32 xs,
+    const G u16 *rn, u32 rns_h, const G float *nw, const G float *rs_inv, u32 rsis,
+    G float *out, u32 bs, G u8 *qo, u32 qstr, u32 n, float escale, u32 T, const int nt_out) {
+  const u32 d0 = wgid() * 64u, p0 = tokid() * 64u;
+  if (p0 >= T) return;
+  const u32 np = T - p0 < 64u ? T - p0 : 64u;
+  const u32 t0 = tid(), w = t0 >> 5, l = lane(), h = l >> 4, c = l & 15u;
+  const u32 rw0 = (w >> 1) * n + d0 + (w & 1u) * 32u;
+  const u32 rw1 = rw0 + 16u;
+  const G u32x4 *wp0 = (const G u32x4 *)((const G u8 *)qw + (unsigned long)(rw0 + c) * 256u);
+  const G u32x4 *wp1 = (const G u32x4 *)((const G u8 *)qw + (unsigned long)(rw1 + c) * 256u);
+  const G f16 *srow0 = qs + (unsigned long)(rw0 + c) * 8u;
+  const G f16 *srow1 = qs + (unsigned long)(rw1 + c) * 8u;
+
+  const u32 oq = t0 & 15u;
+  const u32 pj0 = t0 >> 4, pj1 = pj0 + 16u, pj2 = pj0 + 32u, pj3 = pj0 + 48u;
+  const u32x4 rq0 = *(const G u32x4 *)(xq + (unsigned long)(p0 + (pj0 < np ? pj0 : 0u)) * xs + oq * 16u);
+  const u32x4 rq1 = *(const G u32x4 *)(xq + (unsigned long)(p0 + (pj1 < np ? pj1 : 0u)) * xs + oq * 16u);
+  const u32x4 rq2 = *(const G u32x4 *)(xq + (unsigned long)(p0 + (pj2 < np ? pj2 : 0u)) * xs + oq * 16u);
+  const u32x4 rq3 = *(const G u32x4 *)(xq + (unsigned long)(p0 + (pj3 < np ? pj3 : 0u)) * xs + oq * 16u);
+  const u32 dk0 = t0 >> 6, dj0 = t0 & 63u, dm0 = dj0 & 15u;
+  const u32 d_off0 = (dj0 & ~15u) + (dm0 & 1u) * 8u + (dm0 >> 1);
+  const float rd0 = ((const G float *)(xq + (unsigned long)(p0 + (dj0 < np ? dj0 : 0u)) * xs + 256u))[dk0];
+  const float rd1 = ((const G float *)(xq + (unsigned long)(p0 + (dj0 < np ? dj0 : 0u)) * xs + 256u))[dk0 + 4u];
+  *(LDSP u32x4 *)(tp4_u5_lds.s.q + pj0 * TP3_U4_QS + oq * 16u) = rq0;
+  *(LDSP u32x4 *)(tp4_u5_lds.s.q + pj1 * TP3_U4_QS + oq * 16u) = rq1;
+  *(LDSP u32x4 *)(tp4_u5_lds.s.q + pj2 * TP3_U4_QS + oq * 16u) = rq2;
+  *(LDSP u32x4 *)(tp4_u5_lds.s.q + pj3 * TP3_U4_QS + oq * 16u) = rq3;
+  tp4_u5_lds.s.d[dk0 * 64u + d_off0] = rd0;
+  tp4_u5_lds.s.d[(dk0 + 4u) * 64u + d_off0] = rd1;
+
+  tp4_v8i x8z = (tp4_v8i)(0);
+#if defined(__AMDGCN__) && !defined(IE_CPU_SIM)
+  __asm__ volatile("" : "+v"(x8z));
+#endif
+  tp4_f8 a00 = (tp4_f8)(0.0f), a01 = (tp4_f8)(0.0f), a02 = (tp4_f8)(0.0f), a03 = (tp4_f8)(0.0f);
+  lbarrier();
+
+  /* Loop 0: rw0 */
+#pragma clang loop unroll(disable)
+  for (u32 k = 0u; k < 8u; k++) {
+    const tp4_v4i w00 = __builtin_bit_cast(tp4_v4i, wp0[2u * k]);
+    const tp4_v4i w01 = __builtin_bit_cast(tp4_v4i, wp0[2u * k + 1u]);
+    const f16 sh0 = srow0[k];
+    float ws0 = 0.0f;
+#define TP4_U5_STEP0(JJ, ACC) do { \
+      const LDSP u8 *ap = tp4_u5_lds.s.q + (16u * (JJ) + c) * TP3_U4_QS + (k << 5); \
+      const tp4_v4i aa0 = *(const LDSP tp4_v4i *)ap, aa1 = *(const LDSP tp4_v4i *)(ap + 16u); \
+      tp4_v8i cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, aa0, true, w00, x8z, false); \
+      cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, aa1, true, w01, cc, false); \
+      if ((JJ) == 0u) { \
+        ws0 = (float)sh0; \
+        __asm__ volatile("" : "+v"(ws0)); \
+      } \
+      const LDSP f32x4 *dp = (const LDSP f32x4 *)(tp4_u5_lds.s.d + k * 64u + 16u * (JJ) + 8u * h); \
+      ACC = tp4_accum_vopd(cc, dp[0], dp[1], ws0, ACC); \
+    } while (0)
+#if defined(IE_CPU_SIM)
+#undef TP4_U5_STEP0
+#define TP4_U5_STEP0(JJ, ACC) do { \
+      const LDSP u8 *ap = tp4_u5_lds.s.q + (16u * (JJ) + c) * TP3_U4_QS + (k << 5); \
+      const tp4_v4i aa0 = *(const LDSP tp4_v4i *)ap, aa1 = *(const LDSP tp4_v4i *)(ap + 16u); \
+      tp4_v8i cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, aa0, true, w00, x8z, false); \
+      cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, aa1, true, w01, cc, false); \
+      if ((JJ) == 0u) ws0 = (float)sh0; \
+      const LDSP f32x4 *dp = (const LDSP f32x4 *)(tp4_u5_lds.s.d + k * 64u + 16u * (JJ) + 8u * h); \
+      ACC = tp4_accum_vopd(cc, dp[0], dp[1], ws0, ACC); \
+    } while (0)
+#endif
+    TP4_U5_STEP0(0u, a00); TP4_U5_STEP0(1u, a01); TP4_U5_STEP0(2u, a02); TP4_U5_STEP0(3u, a03);
+#undef TP4_U5_STEP0
+  }
+
+  /* Loop 1: rw1 */
+  tp4_f8 a10 = (tp4_f8)(0.0f), a11 = (tp4_f8)(0.0f), a12 = (tp4_f8)(0.0f), a13 = (tp4_f8)(0.0f);
+#pragma clang loop unroll(disable)
+  for (u32 k = 0u; k < 8u; k++) {
+    const tp4_v4i w10 = __builtin_bit_cast(tp4_v4i, wp1[2u * k]);
+    const tp4_v4i w11 = __builtin_bit_cast(tp4_v4i, wp1[2u * k + 1u]);
+    const f16 sh1 = srow1[k];
+    float ws1 = 0.0f;
+#if !defined(IE_CPU_SIM)
+#define TP4_U5_STEP1(JJ, ACC) do { \
+      const LDSP u8 *ap = tp4_u5_lds.s.q + (16u * (JJ) + c) * TP3_U4_QS + (k << 5); \
+      const tp4_v4i aa0 = *(const LDSP tp4_v4i *)ap, aa1 = *(const LDSP tp4_v4i *)(ap + 16u); \
+      tp4_v8i cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, aa0, true, w10, x8z, false); \
+      cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, aa1, true, w11, cc, false); \
+      if ((JJ) == 0u) { \
+        ws1 = (float)sh1; \
+        __asm__ volatile("" : "+v"(ws1)); \
+      } \
+      const LDSP f32x4 *dp = (const LDSP f32x4 *)(tp4_u5_lds.s.d + k * 64u + 16u * (JJ) + 8u * h); \
+      ACC = tp4_accum_vopd(cc, dp[0], dp[1], ws1, ACC); \
+    } while (0)
+#else
+#define TP4_U5_STEP1(JJ, ACC) do { \
+      const LDSP u8 *ap = tp4_u5_lds.s.q + (16u * (JJ) + c) * TP3_U4_QS + (k << 5); \
+      const tp4_v4i aa0 = *(const LDSP tp4_v4i *)ap, aa1 = *(const LDSP tp4_v4i *)(ap + 16u); \
+      tp4_v8i cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, aa0, true, w10, x8z, false); \
+      cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, aa1, true, w11, cc, false); \
+      if ((JJ) == 0u) ws1 = (float)sh1; \
+      const LDSP f32x4 *dp = (const LDSP f32x4 *)(tp4_u5_lds.s.d + k * 64u + 16u * (JJ) + 8u * h); \
+      ACC = tp4_accum_vopd(cc, dp[0], dp[1], ws1, ACC); \
+    } while (0)
+#endif
+    TP4_U5_STEP1(0u, a10); TP4_U5_STEP1(1u, a11); TP4_U5_STEP1(2u, a12); TP4_U5_STEP1(3u, a13);
+#undef TP4_U5_STEP1
+  }
+
+  /* Epilogue: 0-branch ly + 1x nw[4][64] into LDS slack + SW-pipelined rn/rs_inv */
+  const u32 col0 = 32u * w + (h ? 16u : 0u) + c;
+  const u32 col1 = 32u * w + (h ? 0u : 16u) + c;
+  const u32 lt = 2u * w + h;
+  const u32 swz_c = (4u * c) ^ (h ? 16u : 0u);
+
+  const float nw_my = nw[(t0 >> 6) * n + d0 + (t0 & 63u)];
+  lbarrier();
+  tp4_u5_lds.ep.nw[t0 >> 6][t0 & 63u] = nw_my;
+  tp4_u5_stage_ly(tp4_u5_lds.ep.y, a00, a10, col0, col1, h);
+
+  const int vld0 = (lt < np);
+  const u32 tv0 = p0 + (vld0 ? lt : 0u);
+  const G u16 *rnp0 = (const G u16 *)((const G u8 *)rn + (unsigned long)tv0 * rns_h) + d0 + 4u * c;
+  tp4_u2 r0 = __builtin_nontemporal_load((const G tp4_u2 *)(rnp0 + 0u * n));
+  tp4_u2 r1 = __builtin_nontemporal_load((const G tp4_u2 *)(rnp0 + 1u * n));
+  tp4_u2 r2 = __builtin_nontemporal_load((const G tp4_u2 *)(rnp0 + 2u * n));
+  tp4_u2 r3 = __builtin_nontemporal_load((const G tp4_u2 *)(rnp0 + 3u * n));
+  f32x4 ri = *(const G f32x4 *)((const G u8 *)rs_inv + (unsigned long)tv0 * rsis);
+  lbarrier();
+
+  /* Phase 0 + prefetch Phase 1 */
+  const int vld1 = (16u + lt < np);
+  const u32 tv1 = p0 + (vld1 ? (16u + lt) : 0u);
+  const G u16 *rnp1 = (const G u16 *)((const G u8 *)rn + (unsigned long)tv1 * rns_h) + d0 + 4u * c;
+  tp4_u2 nr0 = __builtin_nontemporal_load((const G tp4_u2 *)(rnp1 + 0u * n));
+  tp4_u2 nr1 = __builtin_nontemporal_load((const G tp4_u2 *)(rnp1 + 1u * n));
+  tp4_u2 nr2 = __builtin_nontemporal_load((const G tp4_u2 *)(rnp1 + 2u * n));
+  tp4_u2 nr3 = __builtin_nontemporal_load((const G tp4_u2 *)(rnp1 + 3u * n));
+  f32x4 nri = *(const G f32x4 *)((const G u8 *)rs_inv + (unsigned long)tv1 * rsis);
+  tp4_u5_compute_store(lt, swz_c, r0, r1, r2, r3, ri,
+                       out, bs, qo, qstr, n, d0, c, tv0, vld0, escale, nt_out);
+  if (16u >= np) return;
+
+  /* Phase 1 + prefetch Phase 2 */
+  r0 = nr0; r1 = nr1; r2 = nr2; r3 = nr3; ri = nri;
+  lbarrier();
+  tp4_u5_stage_ly(tp4_u5_lds.ep.y, a01, a11, col0, col1, h);
+  lbarrier();
+  const int vld2 = (32u + lt < np);
+  const u32 tv2 = p0 + (vld2 ? (32u + lt) : 0u);
+  const G u16 *rnp2 = (const G u16 *)((const G u8 *)rn + (unsigned long)tv2 * rns_h) + d0 + 4u * c;
+  nr0 = __builtin_nontemporal_load((const G tp4_u2 *)(rnp2 + 0u * n));
+  nr1 = __builtin_nontemporal_load((const G tp4_u2 *)(rnp2 + 1u * n));
+  nr2 = __builtin_nontemporal_load((const G tp4_u2 *)(rnp2 + 2u * n));
+  nr3 = __builtin_nontemporal_load((const G tp4_u2 *)(rnp2 + 3u * n));
+  nri = *(const G f32x4 *)((const G u8 *)rs_inv + (unsigned long)tv2 * rsis);
+  tp4_u5_compute_store(lt, swz_c, r0, r1, r2, r3, ri,
+                       out, bs, qo, qstr, n, d0, c, tv1, vld1, escale, nt_out);
+  if (32u >= np) return;
+
+  /* Phase 2 + prefetch Phase 3 */
+  r0 = nr0; r1 = nr1; r2 = nr2; r3 = nr3; ri = nri;
+  lbarrier();
+  tp4_u5_stage_ly(tp4_u5_lds.ep.y, a02, a12, col0, col1, h);
+  lbarrier();
+  const int vld3 = (48u + lt < np);
+  const u32 tv3 = p0 + (vld3 ? (48u + lt) : 0u);
+  const G u16 *rnp3 = (const G u16 *)((const G u8 *)rn + (unsigned long)tv3 * rns_h) + d0 + 4u * c;
+  nr0 = __builtin_nontemporal_load((const G tp4_u2 *)(rnp3 + 0u * n));
+  nr1 = __builtin_nontemporal_load((const G tp4_u2 *)(rnp3 + 1u * n));
+  nr2 = __builtin_nontemporal_load((const G tp4_u2 *)(rnp3 + 2u * n));
+  nr3 = __builtin_nontemporal_load((const G tp4_u2 *)(rnp3 + 3u * n));
+  nri = *(const G f32x4 *)((const G u8 *)rs_inv + (unsigned long)tv3 * rsis);
+  tp4_u5_compute_store(lt, swz_c, r0, r1, r2, r3, ri,
+                       out, bs, qo, qstr, n, d0, c, tv2, vld2, escale, nt_out);
+  if (48u >= np) return;
+
+  /* Phase 3 */
+  r0 = nr0; r1 = nr1; r2 = nr2; r3 = nr3; ri = nri;
+  lbarrier();
+  tp4_u5_stage_ly(tp4_u5_lds.ep.y, a03, a13, col0, col1, h);
+  lbarrier();
+  tp4_u5_compute_store(lt, swz_c, r0, r1, r2, r3, ri,
+                       out, bs, qo, qstr, n, d0, c, tv3, vld3, escale, nt_out);
+}
+
+#if defined(__AMDGCN__) && !defined(IE_CPU_SIM)
+__attribute__((amdgpu_waves_per_eu(12, 12)))
+#endif
+KERNEL ie_hc_upmix_rn_bf16_v5(const G u32 *qw, const G f16 *qs, const G u8 *xq, u32 xs,
+                              const G u16 *rn, u32 rns_h, const G float *nw, const G float *rs_inv, u32 rsis,
+                              G float *out, u32 bs, G u8 *qo, u32 qstr, u32 n, float escale, u32 T) {
+  hc_upmix_rn_bf16_v5_body(qw, qs, xq, xs, rn, rns_h, nw, rs_inv, rsis, out, bs, qo, qstr, n, escale, T, 0);
+}
+
+#if defined(__AMDGCN__) && !defined(IE_CPU_SIM)
+__attribute__((amdgpu_waves_per_eu(12, 12)))
+#endif
+KERNEL ie_hc_upmix_rn_bf16_v5_nt(const G u32 *qw, const G f16 *qs, const G u8 *xq, u32 xs,
+                                 const G u16 *rn, u32 rns_h, const G float *nw, const G float *rs_inv, u32 rsis,
+                                 G float *out, u32 bs, G u8 *qo, u32 qstr, u32 n, float escale, u32 T) {
+  hc_upmix_rn_bf16_v5_body(qw, qs, xq, xs, rn, rns_h, nw, rs_inv, rsis, out, bs, qo, qstr, n, escale, T, 1);
+}
+#endif
