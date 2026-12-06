@@ -619,6 +619,7 @@ static void cpu_set_rope(backend *bk, uint32_t pos0, uint32_t n, const float *co
 }
 
 backend *cpu_open(const model *m, const graph *g) {
+  graph_ensure_rope((graph *)(uintptr_t)g, m);
   cpu_backend *b = calloc(1, sizeof *b);
   b->base.step = cpu_step;
   b->base.close = cpu_close;
@@ -946,6 +947,9 @@ static uint32_t cpu_step(backend *bk, uint32_t tok, uint32_t pos, float *logits,
       case OP_LOGIT_CAP:
         for (u32 j = 0; j < o->nh; j++) bb[j] = o->clamp > 0.0f ? o->clamp * tanhf(a[j] / o->clamp) : a[j];
         for (u32 j = o->nh; j < o->n; j++) bb[j] = -1e30f;
+        break;
+      case OP_QSA_INDEX:
+        ie_die("IE_DSA=1 (OP_QSA_INDEX) requires the GPU backend");
         break;
       case OP_HC_INIT:
         for (u32 s = 0; s < o->nh; s++) memcpy(bb + (size_t)s * o->n, a, (size_t)o->n * 4u);

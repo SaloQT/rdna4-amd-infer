@@ -158,8 +158,8 @@ int main(int argc, char **argv) {
   {
     const char *spe = getenv("IE_KV_SYNTH_POS");
     if (spe && *spe && atol(spe) > 0) {
-      if (m.arch != ARCH_INKLING2 || strcmp(be, "gpu") != 0)
-        ie_die("IE_KV_SYNTH_POS is only supported for inkling2 on GPU");
+      if ((m.arch != ARCH_INKLING2 && m.arch != ARCH_QWEN4 && m.arch != ARCH_QWEN35) || strcmp(be, "gpu") != 0)
+        ie_die("IE_KV_SYNTH_POS is only supported for inkling2, qwen4, and qwen35 on GPU");
       synth_pos = (uint32_t)strtoul(spe, NULL, 10);
     }
   }

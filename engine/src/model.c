@@ -1521,6 +1521,47 @@ static void qwen4_layer(model *m, layer *L, gguf_file *g, uint32_t i, uint32_t i
     load_mat(&L->wo, g, NAME("attn_output.weight"), m->dim, qd, &m->weight_bytes, 1);
     mat *qkv[3] = {&L->wq, &L->wk, &L->wv};
     concat_mats(&L->wqkv, qkv, 3);
+    /* Opt-in Qwen4 QSA/DSA sparse indexer (IE_DSA=1): load [q_proj; k_proj] lossless BF16 + F32 norms */
+    const char *dsa_e = getenv("IE_DSA");
+    if (dsa_e && atoi(dsa_e) > 0 && m->idx_nh == 4u && m->idx_hd == 128u && m->idx_topk >= 4u) {
+      uint32_t kpool = 4u;
+      const gguf_kv *cr = gguf_find(g, "qwen4exp.attention.compress_ratios");
+      if (cr && cr->type == GGUF_ARR && (cr->arr_type == GGUF_U32 || cr->arr_type == GGUF_I32) && i < cr->arr_n) {
+        memcpy(&kpool, cr->arr_data + 4u * i, 4);
+      }
+      const gguf_tensor *tq = gguf_tensor_find(g, NAME("indexer.q_proj.weight"));
+      const gguf_tensor *tk = gguf_tensor_find(g, NAME("indexer.k_proj.weight"));
+      if (kpool == 4u && tq && tk && tq->ne[0] == m->dim && tq->ne[1] == m->idx_nh * m->idx_hd &&
+          tk->ne[0] == m->dim && tk->ne[1] == m->idx_hd && tq->data && tk->data) {
+        const uint32_t qrows = m->idx_nh * m->idx_hd, krows = m->idx_hd;
+        const size_t tot = (size_t)(qrows + krows) * m->dim;
+        L->idx_wqk = ie_alloc(tot * sizeof(uint16_t));
+        const gguf_tensor *ts[2] = {tq, tk};
+        const uint32_t rs[2] = {qrows, krows};
+        size_t off_e = 0;
+        for (int p = 0; p < 2; p++) {
+          const size_t ne = (size_t)rs[p] * m->dim;
+          if (ts[p]->type == GGML_BF16) {
+            memcpy(L->idx_wqk + off_e, ts[p]->data, ne * 2u);
+          } else {
+            float *tmp = ie_alloc(ne * sizeof(float));
+            dequant_raw(ts[p]->type, (const uint8_t *)ts[p]->data, ts[p]->name, 0, (uint64_t)ne, tmp);
+            for (size_t j = 0; j < ne; j++) {
+              uint32_t u;
+              memcpy(&u, &tmp[j], 4);
+              if ((u & 0x7FFFFFFFu) > 0x7F800000u) L->idx_wqk[off_e + j] = (uint16_t)((u >> 16) | 0x0040u);
+              else L->idx_wqk[off_e + j] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+            }
+            free(tmp);
+          }
+          off_e += ne;
+        }
+        load_vec(&L->idx_q_norm, g, NAME("indexer.q_norm.weight"), m->idx_hd, 0);
+        load_vec(&L->idx_k_norm, g, NAME("indexer.k_norm.weight"), m->idx_hd, 0);
+        L->idx_kpool = kpool;
+        m->n_idx_layers++;
+      }
+    }
   }
 
   /* MoE + sigmoid-gated shared expert */
@@ -1932,6 +1973,9 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
       m->ple_rows = pt->ne[1];
       m->ple_row_bytes = (uint32_t)ggml_nbytes(pt->type, m->ple_hd);
       if (!m->ple_row_bytes) ie_die("qwen4: unsupported per_layer_token_embd type %s", ggml_type_name(pt->type));
+      m->idx_nh = opt_u32(g, arch, "attention.indexer.head_count", 0);
+      m->idx_hd = opt_u32(g, arch, "attention.indexer.key_length", 0);
+      m->idx_topk = opt_u32(g, arch, "attention.indexer.top_k", 0);
       fprintf(stderr, "qwen4: %u layers (%u full, %u GDN), hc %ux%u (lr %u), MoE %ux%u (eff %u, sff %u), PLE %llu rows (%s, host mmap 0 VRAM)\n",
               m->n_layer, m->n_layer / interval, m->n_layer - m->n_layer / interval, m->hc_count, m->dim, m->hc_lr,
               m->n_exp, m->n_used, m->eff, m->sff, (unsigned long long)m->ple_rows, ggml_type_name(m->ple_type));
@@ -3319,6 +3363,7 @@ void model_free(model *m) {
     free_mat(&L->hc_adown), free_mat(&L->hc_aup), free_mat(&L->hc_fdown), free_mat(&L->hc_fup);
     free_mat(&L->ple_key), free_mat(&L->ple_val);
     free(L->ple_conv.f), free(L->ple_nkey.f), free(L->ple_nqry.f), free(L->ple_nconv.f);
+    free(L->idx_wqk), free(L->idx_q_norm.f), free(L->idx_k_norm.f);
   }
   free(m->l);
   for (uint32_t i = 0; i < m->n_tokens; i++) free(m->tokens[i]);
@@ -3472,7 +3517,23 @@ static int buf_used_outside(const graph *g, int id, uint32_t lo, uint32_t hi) {
 }
 
 void graph_cap_exp_gu(graph *g, const model *m) {
-  if (!m || m->arch != ARCH_INKLING2) return;
+  if (!m) return;
+  if ((m->arch == ARCH_QWEN4 || m->arch == ARCH_QWEN35) && ie_att_long_ok(m) && !getenv("IE_ATTN")) {
+    /* On GPU, T=1 decode uses ie_attn_dec_f16 (<= 64 splits/kv = 128 WGs) and fallback ie_attn_long
+     * uses lazy b->at_part, so shared scores only needs max(old_ctx splits, 64 * IE_ATL_PSZ) (~1.06 MiB
+     * instead of 153.4 MiB at 1M context). CPU backend never calls graph_cap_exp_gu(). */
+    const uint32_t old_ctx = ie_att_long_min() < g->n_ctx ? ie_att_long_min() : g->n_ctx;
+    const uint32_t old_need = m->n_head * ie_att_max_split(old_ctx) * (m->hd + 2u);
+    const uint32_t dec_need = m->n_head * 64u * IE_ATL_PSZ;
+    const uint32_t gpu_sc = (old_need > dec_need ? old_need : dec_need) * 4u;
+    for (uint32_t i = 0; i < g->n_ops; i++) {
+      if (g->ops[i].kind != OP_ATTN || g->ops[i].c < 0) continue;
+      buf *sb = &g->bufs[g->ops[i].c];
+      if (sb->stride == 0u && sb->size > gpu_sc) sb->size = gpu_sc;
+    }
+    return;
+  }
+  if (m->arch != ARCH_INKLING2) return;
   const char *cap_env = getenv("IE_INK_CAP_EXP_GU");
   if (cap_env && cap_env[0] == '0') return;
   /* R41 (H40): On GPU, OP_REL_ATTN T=1 caps max_sp <= 64 (T>1 uses b->at_part), so shared scores needs at most
@@ -3787,6 +3848,10 @@ static int attn_block(gb *B, const model *m, const layer *L, int x, int xn, int 
     } else {
       o = emit(B, OP_ROPE_KV, qkv, qkv, qkv), o->n = qd, o->nh = m->n_head, o->kvi = L->kvi;
       o->boff = qd * 4, o->coff = (qd + kvd) * 4;
+    }
+    if (m->arch == ARCH_QWEN4 && L->idx_kpool == 4u && L->idx_wqk != NULL && xn >= 0) {
+      op *oq = emit(B, OP_QSA_INDEX, xn, -1, -1);
+      oq->n = m->dim, oq->nh = m->idx_nh, oq->kvi = L->kvi;
     }
     int att = new_buf(g, "attn", qd * 4);
     const uint32_t sc_cpu = m->n_head * n_ctx, sc_gpu = ie_att_part_floats(m, n_ctx);
@@ -4934,19 +4999,28 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
   }
   for (uint32_t i = 0; i < nkv; i++) g->kv_off[i] = g->kv_total, g->kv_total += g->kv_len[i];
 
-  /* RoPE tables: theta_i = pos * base^(-2i/n_rot), i < n_rot / 2 */
-  uint32_t h2 = m->n_rot / 2;
-  g->rope_cos = ie_alloc((size_t)n_ctx * h2 * 4);
-  g->rope_sin = ie_alloc((size_t)n_ctx * h2 * 4);
+  /* RoPE tables: defer above 16K when GPU on-the-fly RoPE may be used (saves 268 MB + 33.5M trig calls at 1M). */
+  const char *rotf = getenv("IE_ROPE_OTF");
+  const int defer_rope = (n_ctx > 16384u) && !(rotf && rotf[0] == '0') &&
+                         m->arch != ARCH_FLINT && m->arch != ARCH_RICURSIVE;
+  if (!defer_rope) graph_ensure_rope(g, m);
+}
+
+void graph_ensure_rope(graph *g, const model *m) {
+  if (!g || !m || g->rope_cos != NULL) return;
+  const uint32_t h2 = m->n_rot / 2u;
+  const uint32_t n_ctx = g->n_ctx;
+  g->rope_cos = ie_alloc((size_t)n_ctx * h2 * 4u);
+  g->rope_sin = ie_alloc((size_t)n_ctx * h2 * 4u);
   double *inv_freq = h2 ? malloc((size_t)h2 * sizeof(double)) : NULL;
-  if (h2 && !inv_freq) ie_die("graph_build: out of memory");
+  if (h2 && !inv_freq) ie_die("graph_ensure_rope: out of memory");
   for (uint32_t i = 0; i < h2; i++)
     inv_freq[i] = pow((double)m->rope_base, -2.0 * (double)i / (double)m->n_rot);
   for (uint32_t p = 0; p < n_ctx; p++)
     for (uint32_t i = 0; i < h2; i++) {
       double th = (double)p * inv_freq[i];
-      g->rope_cos[p * h2 + i] = (float)cos(th);
-      g->rope_sin[p * h2 + i] = (float)sin(th);
+      g->rope_cos[(size_t)p * h2 + i] = (float)cos(th);
+      g->rope_sin[(size_t)p * h2 + i] = (float)sin(th);
     }
   free(inv_freq);
 }
