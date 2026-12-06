@@ -6141,4 +6141,1144 @@ KERNEL ie_gemm_q8w_260x32_f16m(const G u32 *qw, const G f16 *qs, const G u8 *xq,
   Q26032_EP(1u, a0_1, a1_1);
 #undef Q26032_EP
 }
+
+
+/* === PATCH 19: NATIVE INT8 WMMA (iu8) EVERYWHERE === */
+#define P19_128_TP 128u
+#define P19_128_KB 2u
+#define P19_128_QS 80u   /* 64 B data + 16 B pad -> 0-conflict 16-lane ds_load_b128 */
+
+typedef f16 p19_h2 __attribute__((ext_vector_type(2)));
+
+#if defined(IE_CPU_SIM)
+#define p19_rfl(x) (x)
+#else
+#define p19_rfl(x) __builtin_amdgcn_readfirstlane((int)(x))
+#endif
+
+/* VOPD-friendly iu8 scale-convert-fmac: 0 v_fma_mix, max v_dual_mul_f32 + v_dual_fmac_f32 */
+#define P19_IU8_ACC(ACC_, CC_, WK0_, WK1_, D0_, D1_) do { \
+    const float _s0 = (WK0_) * (D0_).x, _s1 = (WK1_) * (D0_).y, _s2 = (WK0_) * (D0_).z, _s3 = (WK1_) * (D0_).w; \
+    const float _s4 = (WK0_) * (D1_).x, _s5 = (WK1_) * (D1_).y, _s6 = (WK0_) * (D1_).z, _s7 = (WK1_) * (D1_).w; \
+    const float _c0 = (float)(CC_)[0], _c1 = (float)(CC_)[1], _c2 = (float)(CC_)[2], _c3 = (float)(CC_)[3]; \
+    const float _c4 = (float)(CC_)[4], _c5 = (float)(CC_)[5], _c6 = (float)(CC_)[6], _c7 = (float)(CC_)[7]; \
+    (ACC_)[0] += _s0 * _c0; (ACC_)[1] += _s1 * _c1; (ACC_)[2] += _s2 * _c2; (ACC_)[3] += _s3 * _c3; \
+    (ACC_)[4] += _s4 * _c4; (ACC_)[5] += _s5 * _c5; (ACC_)[6] += _s6 * _c6; (ACC_)[7] += _s7 * _c7; \
+  } while (0)
+
+/* -------------------------------------------------------------------------
+ * 19A-1: ie_gemm_q8w_256x64_v4[_nt]
+ *   0-ULP exact iu8, 174v / 26s / 20,480 B / w=8 (2 WGs/CU), 0 v_fma_mix, vopd=228.
+ * ------------------------------------------------------------------------- */
+static LDS union {
+  struct {
+    u8 q[2][Q6_TP * Q6_QS];    /* 18,432 B */
+    float d[2][Q6_KB * Q6_TP]; /*  2,048 B -> 20,480 B */
+  } s;
+  float y[16u][256u];          /* 16,384 B */
+} p19_256_lds __attribute__((aligned(16)));
+
+static inline __attribute__((always_inline)) void p19_256x64_v4_body(
+    const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+    const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs, const int nt_y) {
+  const u32 n_tx = (T + Q6_TP - 1u) / Q6_TP, n_ry = (rows + 255u) / 256u;
+  u32 tx = wgid(), ry = tokid();
+  if (n_ry > 1u && n_tx >= 4u) {
+    const u32 lin = ry * n_tx + tx;
+    const u32 g_band = (nb <= 64u) ? 4u : 2u;
+    const u32 blk = g_band * n_tx, b_id = lin / blk, rem = lin - b_id * blk;
+    const u32 ry0 = b_id * g_band, g_sz = n_ry - ry0 < g_band ? n_ry - ry0 : g_band;
+    ry = ry0 + (rem % g_sz); tx = rem / g_sz;
+  }
+  const u32 p0 = tx * Q6_TP, rb = ry * 256u;
+  if (p0 >= T || rb >= rows) return;
+  const u32 npp = T - p0 < Q6_TP ? T - p0 : Q6_TP;
+  const u32 t0 = tid(), w = (u32)p19_rfl(t0 >> 5u), l = lane(), h = l >> 4u, c = l & 15u;
+  const u32 rw = rb + w * 32u, r_a = rw + c, r_b = rw + 16u + c;
+  const u32 rr_a = r_a < rows ? r_a : rows - 1u, rr_b = r_b < rows ? r_b : rows - 1u;
+  const G u8 *wrow_a = (const G u8 *)qw + (unsigned long)rr_a * nb * 32u;
+  const G u8 *wrow_b = (const G u8 *)qw + (unsigned long)rr_b * nb * 32u;
+  const G f16 *srow_a = qs + (unsigned long)rr_a * nb, *srow_b = qs + (unsigned long)rr_b * nb;
+
+  const u32 pj0 = t0 >> 3u, o0 = t0 & 7u;
+  const G u8 *xp0 = xq + (unsigned long)(p0 + (pj0 < npp ? pj0 : 0u)) * xs + o0 * 16u;
+  const u32 lq0 = pj0 * Q6_QS + o0 * 16u;
+  const u32 pj1 = 32u + pj0;
+  const G u8 *xp1 = xq + (unsigned long)(p0 + (pj1 < npp ? pj1 : 0u)) * xs + o0 * 16u;
+  const u32 lq1 = pj1 * Q6_QS + o0 * 16u;
+
+  const u32 dk = t0 >> 6u, dj = t0 & 63u, dm = dj & 15u;
+  const u32 ld = dk * Q6_TP + (dj & ~15u) + (dm & 1u) * 8u + (dm >> 1u);
+  const G float *xd = (const G float *)(xq + (unsigned long)(p0 + (dj < npp ? dj : 0u)) * xs + 32u * nb) + dk;
+
+  u32x4 rq0, rq1;
+  float rd;
+  v8i x8z = (v8i)(0);
+  __asm__ volatile("" : "+v"(x8z));
+  f8 aa0 = (f8)(0.0f), aa1 = (f8)(0.0f), aa2 = (f8)(0.0f), aa3 = (f8)(0.0f);
+  f8 ab0 = (f8)(0.0f), ab1 = (f8)(0.0f), ab2 = (f8)(0.0f), ab3 = (f8)(0.0f);
+
+  rq0 = *(const G u32x4 *)xp0; rq1 = *(const G u32x4 *)xp1; rd = xd[0];
+  *(LDSP u32x4 *)(p19_256_lds.s.q[0] + lq0) = rq0;
+  *(LDSP u32x4 *)(p19_256_lds.s.q[0] + lq1) = rq1;
+  p19_256_lds.s.d[0][ld] = rd;
+  lbarrier();
+
+  x8_v4i wa0 = __builtin_bit_cast(x8_v4i, ((const G u32x4 *)wrow_a)[0]);
+  x8_v4i wa1 = __builtin_bit_cast(x8_v4i, ((const G u32x4 *)wrow_a)[1]);
+  x8_v4i wb0 = __builtin_bit_cast(x8_v4i, ((const G u32x4 *)wrow_b)[0]);
+  x8_v4i wb1 = __builtin_bit_cast(x8_v4i, ((const G u32x4 *)wrow_b)[1]);
+  q6_h4 sha = *(const G q6_h4 *)srow_a;
+  q6_h4 shb = *(const G q6_h4 *)srow_b;
+
+  u32 bf = 0u;
+  for (u32 kb0 = 0u; kb0 < nb; kb0 += Q6_KB) {
+    const int more = kb0 + Q6_KB < nb;
+    const u32 s_next = more ? Q6_KB : 0u, w_next = more ? (Q6_KB << 5u) : 0u;
+    if (more) {
+      rq0 = *(const G u32x4 *)(xp0 + ((kb0 + Q6_KB) << 5u));
+      rq1 = *(const G u32x4 *)(xp1 + ((kb0 + Q6_KB) << 5u));
+      rd = xd[kb0 + Q6_KB];
+    }
+    if (rw < rows) {
+      const q6_h4 shan = *(const G q6_h4 *)(srow_a + s_next);
+      const q6_h4 shbn = *(const G q6_h4 *)(srow_b + s_next);
+#pragma unroll
+      for (u32 k = 0u; k < Q6_KB; k++) {
+        const u32 w_off = (k + 1u < Q6_KB) ? ((k + 1u) << 5u) : w_next;
+        const G u32x4 *pa = (const G u32x4 *)(wrow_a + w_off);
+        const G u32x4 *pb = (const G u32x4 *)(wrow_b + w_off);
+        float wka0 = (float)sha[k], wkb0 = (float)shb[k];
+        __asm__ volatile("" : "+v"(wka0), "+v"(wkb0));
+        float wka1 = wka0, wkb1 = wkb0;
+        __asm__ volatile("" : "+v"(wka1), "+v"(wkb1));
+
+#define P19_256_STEP(J_, AA_, AB_, IS_LAST_) do { \
+          const LDSP u8 *_ap = p19_256_lds.s.q[bf] + (16u * (J_) + c) * Q6_QS + (k << 5u); \
+          const x8_v4i _a0 = *(const LDSP x8_v4i *)_ap, _a1 = *(const LDSP x8_v4i *)(_ap + 16u); \
+          const LDSP f32x4 *_dp = (const LDSP f32x4 *)(p19_256_lds.s.d[bf] + k * Q6_TP + 16u * (J_) + 8u * h); \
+          const f32x4 _d0 = _dp[0], _d1 = _dp[1]; \
+          v8i _ca = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, _a0, true, wa0, x8z, false); \
+          if (IS_LAST_) wa0 = __builtin_bit_cast(x8_v4i, pa[0]); \
+          _ca = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, _a1, true, wa1, _ca, false); \
+          if (IS_LAST_) wa1 = __builtin_bit_cast(x8_v4i, pa[1]); \
+          P19_IU8_ACC(AA_, _ca, wka0, wka1, _d0, _d1); \
+          v8i _cb = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, _a0, true, wb0, x8z, false); \
+          if (IS_LAST_) wb0 = __builtin_bit_cast(x8_v4i, pb[0]); \
+          _cb = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, _a1, true, wb1, _cb, false); \
+          if (IS_LAST_) wb1 = __builtin_bit_cast(x8_v4i, pb[1]); \
+          P19_IU8_ACC(AB_, _cb, wkb0, wkb1, _d0, _d1); \
+        } while (0)
+
+        P19_256_STEP(0u, aa0, ab0, 0);
+        P19_256_STEP(1u, aa1, ab1, 0);
+        P19_256_STEP(2u, aa2, ab2, 0);
+        P19_256_STEP(3u, aa3, ab3, 1);
+#undef P19_256_STEP
+      }
+      sha = shan; shb = shbn;
+      wrow_a += Q6_KB * 32u; wrow_b += Q6_KB * 32u;
+      srow_a += Q6_KB; srow_b += Q6_KB;
+    }
+    if (more) {
+      *(LDSP u32x4 *)(p19_256_lds.s.q[bf ^ 1u] + lq0) = rq0;
+      *(LDSP u32x4 *)(p19_256_lds.s.q[bf ^ 1u] + lq1) = rq1;
+      p19_256_lds.s.d[bf ^ 1u][ld] = rd;
+    }
+    lbarrier();
+    bf ^= 1u;
+  }
+
+  const float bva = (bias && r_a < rows) ? bias[r_a] : 0.0f;
+  const float bvb = (bias && r_b < rows) ? bias[r_b] : 0.0f;
+  const u32 r_out = rb + t0;
+#define P19_256_EP(J_, AA_, AB_) do { \
+    const u32 _h0 = (J_) * 16u; \
+    if (_h0 < npp) { \
+      const u32 _nh = npp - _h0 < 16u ? npp - _h0 : 16u; \
+      if (J_) lbarrier(); \
+      _Pragma("unroll") for (u32 _v = 0u; _v < 8u; _v++) { \
+        const u32 _pj = 2u * _v + h; \
+        if (_pj < _nh) { \
+          p19_256_lds.y[_pj][32u * w + c] = (AA_)[_v] + bva; \
+          p19_256_lds.y[_pj][32u * w + 16u + c] = (AB_)[_v] + bvb; \
+        } \
+      } \
+      lbarrier(); \
+      if (r_out < rows) { \
+        for (u32 _pj = 0u; _pj < _nh; _pj++) { \
+          const u32 _pid = p0 + _h0 + _pj; \
+          float _val = p19_256_lds.y[_pj][t0]; \
+          if (!nt_y && res) _val += res[(unsigned long)_pid * rs + r_out]; \
+          G float *_dst = y + (unsigned long)_pid * ys + r_out; \
+          if (nt_y) __builtin_nontemporal_store(_val, _dst); \
+          else *_dst = _val; \
+        } \
+      } \
+    } \
+  } while (0)
+  P19_256_EP(0u, aa0, ab0); P19_256_EP(1u, aa1, ab1);
+  P19_256_EP(2u, aa2, ab2); P19_256_EP(3u, aa3, ab3);
+#undef P19_256_EP
+}
+
+KERNEL ie_gemm_q8w_256x64_v4(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+                             const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
+  p19_256x64_v4_body(qw, qs, xq, y, rows, nb, bias, res, T, xs, ys, rs, 0);
+}
+KERNEL ie_gemm_q8w_256x64_v4_nt(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+                                const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
+  p19_256x64_v4_body(qw, qs, xq, y, rows, nb, bias, res, T, xs, ys, rs, 1);
+}
+
+/* -------------------------------------------------------------------------
+ * 19A-2: ie_gemm_q8w_128x128_iu8[_nt]
+ *   DIRECT-W iu8 (0-ULP exact), 153v / 26s / 22,528 B / w=9 (2 WGs/CU), half W reads, p19_h2 b32 scales.
+ * ------------------------------------------------------------------------- */
+static LDS union {
+  struct {
+    u8 q[2][P19_128_TP * P19_128_QS];    /* 20,480 B */
+    float d[2][P19_128_KB * P19_128_TP]; /*  2,048 B -> 22,528 B */
+  } s;
+  float y[32u][128u];                    /* 16,384 B */
+} p19_128_lds __attribute__((aligned(16)));
+
+static inline __attribute__((always_inline)) void p19_128x128_iu8_body(
+    const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+    const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs, const int nt_y) {
+  const u32 n_tx = (T + 127u) >> 7u, n_ry = (rows + 127u) >> 7u;
+  u32 tx = wgid(), ry = tokid();
+  if (n_ry > 1u && n_tx >= 4u) {
+    const u32 lin = ry * n_tx + tx;
+    const u32 g_band = (nb <= 64u) ? 8u : 4u;
+    const u32 blk = g_band * n_tx, b_id = lin / blk, rem = lin - b_id * blk;
+    const u32 ry0 = b_id * g_band, g_sz = n_ry - ry0 < g_band ? n_ry - ry0 : g_band;
+    ry = ry0 + (rem % g_sz); tx = rem / g_sz;
+  }
+  const u32 p0 = tx << 7u, rb = ry << 7u;
+  if (p0 >= T || rb >= rows) return;
+  const u32 npp = T - p0 < 128u ? T - p0 : 128u;
+  const u32 t0 = tid(), w = (u32)p19_rfl(t0 >> 5u), l = lane(), h = l >> 4u, c = l & 15u;
+  const u32 rw = rb + w * 16u, r_my = rw + c, rr = r_my < rows ? r_my : rows - 1u;
+  const G u8 *wrow = (const G u8 *)qw + (unsigned long)rr * nb * 32u;
+  const G f16 *srow = qs + (unsigned long)rr * nb;
+
+  const u32 pj0 = t0 >> 2u, o0 = t0 & 3u;
+  const G u8 *xp0 = xq + (unsigned long)(p0 + (pj0 < npp ? pj0 : 0u)) * xs + o0 * 16u;
+  const u32 lq0 = pj0 * P19_128_QS + o0 * 16u;
+  const u32 pj1 = 64u + pj0;
+  const G u8 *xp1 = xq + (unsigned long)(p0 + (pj1 < npp ? pj1 : 0u)) * xs + o0 * 16u;
+  const u32 lq1 = pj1 * P19_128_QS + o0 * 16u;
+
+  const u32 dk = t0 >> 7u, dj = t0 & 127u, dm = dj & 15u;
+  const u32 ld = dk * P19_128_TP + (dj & ~15u) + (dm & 1u) * 8u + (dm >> 1u);
+  const G float *xd = (const G float *)(xq + (unsigned long)(p0 + (dj < npp ? dj : 0u)) * xs + 32u * nb) + dk;
+
+  u32x4 rq0, rq1;
+  float rd;
+  v8i x8z = (v8i)(0);
+  __asm__ volatile("" : "+v"(x8z));
+  f8 a0 = (f8)(0.0f), a1 = (f8)(0.0f), a2 = (f8)(0.0f), a3 = (f8)(0.0f);
+  f8 a4 = (f8)(0.0f), a5 = (f8)(0.0f), a6 = (f8)(0.0f), a7 = (f8)(0.0f);
+
+  rq0 = *(const G u32x4 *)xp0; rq1 = *(const G u32x4 *)xp1; rd = xd[0];
+  *(LDSP u32x4 *)(p19_128_lds.s.q[0] + lq0) = rq0;
+  *(LDSP u32x4 *)(p19_128_lds.s.q[0] + lq1) = rq1;
+  p19_128_lds.s.d[0][ld] = rd;
+  lbarrier();
+
+  x8_v4i w0[2], w1[2];
+  w0[0] = __builtin_bit_cast(x8_v4i, ((const G u32x4 *)wrow)[0]);
+  w1[0] = __builtin_bit_cast(x8_v4i, ((const G u32x4 *)wrow)[1]);
+  p19_h2 sh = *(const G p19_h2 *)srow;
+
+  u32 bf = 0u;
+  for (u32 kb0 = 0u; kb0 < nb; kb0 += P19_128_KB) {
+    const int more = kb0 + P19_128_KB < nb;
+    const u32 s_next = more ? P19_128_KB : 0u, w_next = more ? (P19_128_KB << 5u) : 0u;
+    if (more) {
+      rq0 = *(const G u32x4 *)(xp0 + ((kb0 + P19_128_KB) << 5u));
+      rq1 = *(const G u32x4 *)(xp1 + ((kb0 + P19_128_KB) << 5u));
+      rd = xd[kb0 + P19_128_KB];
+    }
+    if (rw < rows) {
+      float wd0 = (float)sh[0], wd1 = (float)sh[1];
+      __asm__ volatile("" : "+v"(wd0), "+v"(wd1));
+      const float wda[2] = {wd0, wd1};
+      sh = *(const G p19_h2 *)(srow + s_next);
+#pragma unroll
+      for (u32 k = 0u; k < P19_128_KB; k++) {
+        const u32 sc = k & 1u, sn = sc ^ 1u;
+        const u32 w_off = (k + 1u < P19_128_KB) ? ((k + 1u) << 5u) : w_next;
+        const G u32x4 *p = (const G u32x4 *)(wrow + w_off);
+        w0[sn] = __builtin_bit_cast(x8_v4i, p[0]);
+        w1[sn] = __builtin_bit_cast(x8_v4i, p[1]);
+        const float wdk0 = wda[k];
+        float wdk1 = wdk0;
+        __asm__ volatile("" : "+v"(wdk1));
+#define P19_128_STEP(J_, A_) do { \
+          const LDSP u8 *_ap = p19_128_lds.s.q[bf] + (16u * (J_) + c) * P19_128_QS + (k << 5u); \
+          const x8_v4i _a0 = *(const LDSP x8_v4i *)_ap, _a1 = *(const LDSP x8_v4i *)(_ap + 16u); \
+          const LDSP f32x4 *_dp = (const LDSP f32x4 *)(p19_128_lds.s.d[bf] + k * P19_128_TP + 16u * (J_) + 8u * h); \
+          const f32x4 _d0 = _dp[0], _d1 = _dp[1]; \
+          v8i _cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, _a0, true, w0[sc], x8z, false); \
+          _cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, _a1, true, w1[sc], _cc, false); \
+          P19_IU8_ACC(A_, _cc, wdk0, wdk1, _d0, _d1); \
+        } while (0)
+        P19_128_STEP(0u, a0); P19_128_STEP(1u, a1); P19_128_STEP(2u, a2); P19_128_STEP(3u, a3);
+        P19_128_STEP(4u, a4); P19_128_STEP(5u, a5); P19_128_STEP(6u, a6); P19_128_STEP(7u, a7);
+#undef P19_128_STEP
+      }
+      wrow += P19_128_KB * 32u; srow += P19_128_KB;
+    }
+    if (more) {
+      *(LDSP u32x4 *)(p19_128_lds.s.q[bf ^ 1u] + lq0) = rq0;
+      *(LDSP u32x4 *)(p19_128_lds.s.q[bf ^ 1u] + lq1) = rq1;
+      p19_128_lds.s.d[bf ^ 1u][ld] = rd;
+    }
+    lbarrier();
+    bf ^= 1u;
+  }
+
+  const float bv = (bias && r_my < rows) ? bias[r_my] : 0.0f;
+  const u32 col_w = (w & 3u) * 32u + l, r_out = rb + col_w, half_w = w >> 2u;
+#define P19_128_EP(HP_, A0_, A1_) do { \
+    const u32 _h0 = (HP_) * 32u; \
+    if (_h0 < npp) { \
+      const u32 _nh = npp - _h0 < 32u ? npp - _h0 : 32u; \
+      if (HP_) lbarrier(); \
+      _Pragma("unroll") for (u32 _v = 0u; _v < 8u; _v++) { \
+        const u32 _p0 = 2u * _v + h, _p1 = 16u + _p0; \
+        if (_p0 < _nh) p19_128_lds.y[_p0][16u * w + c] = (A0_)[_v] + bv; \
+        if (_p1 < _nh) p19_128_lds.y[_p1][16u * w + c] = (A1_)[_v] + bv; \
+      } \
+      lbarrier(); \
+      if (r_out < rows) { \
+        for (u32 _pj = half_w; _pj < _nh; _pj += 2u) { \
+          const u32 _pid = p0 + _h0 + _pj; \
+          float _val = p19_128_lds.y[_pj][col_w]; \
+          if (!nt_y && res) _val += res[(unsigned long)_pid * rs + r_out]; \
+          G float *_dst = y + (unsigned long)_pid * ys + r_out; \
+          if (nt_y) __builtin_nontemporal_store(_val, _dst); \
+          else *_dst = _val; \
+        } \
+      } \
+    } \
+  } while (0)
+  P19_128_EP(0u, a0, a1); P19_128_EP(1u, a2, a3); P19_128_EP(2u, a4, a5); P19_128_EP(3u, a6, a7);
+#undef P19_128_EP
+}
+
+KERNEL ie_gemm_q8w_128x128_iu8(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+                               const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
+  p19_128x128_iu8_body(qw, qs, xq, y, rows, nb, bias, res, T, xs, ys, rs, 0);
+}
+KERNEL ie_gemm_q8w_128x128_iu8_nt(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+                                  const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
+  p19_128x128_iu8_body(qw, qs, xq, y, rows, nb, bias, res, T, xs, ys, rs, 1);
+}
+
+/* -------------------------------------------------------------------------
+ * 19B-1: ie_gemm_x8_gul_wl64_iu8
+ *   Native iu8 LPT tsz=64 KB=4 gate/up+SwiGLU+Q8: 115v / 34s / 20,480 B / w=12 (3 WGs/CU!).
+ * ------------------------------------------------------------------------- */
+static LDS union {
+  struct {
+    u8 q[2][Q6_TP * Q6_QS];    /* 18,432 B */
+    float d[2][Q6_KB * Q6_TP]; /*  2,048 B -> 20,480 B */
+  } s;
+  float y[32u][128u];          /* 16,384 B */
+} p19_gul64_lds __attribute__((aligned(16)));
+
+KERNEL ie_gemm_x8_gul_wl64_iu8(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *MQ, u32 eff, u32 nb,
+                               const G u32 *list, const G u32 *offs, const G u32 *tiles, const G u32 *ntiles,
+                               u32 qwn, u32 qsn, u32 xs, u32 qstr, u32 xdiv, u32 kind) {
+  const u32 tid_wl = tokid();
+  if (tid_wl >= ntiles[0]) return;
+  const u32 rb = wgid() * 64u;
+  if (rb >= eff) return;
+  const u32 e = tiles[2u * tid_wl] & 0x7FFFFFFFu;
+  const u32 pb = tiles[2u * tid_wl + 1u];
+  const u32 p1 = offs[e + 1u];
+  const u32 npp = p1 - pb < Q6_TP ? p1 - pb : Q6_TP;
+  const int do_hi = (npp > 32u);
+
+  const u32 t0 = tid(), w = (u32)p19_rfl(t0 >> 5u), l = lane(), h = l >> 4u, c = l & 15u;
+  const u32 rw = (w >= 4u ? eff : 0u) + rb + (w & 3u) * 16u;
+  const u32 tiled = kind == IE_KIND_Q8T;
+  const u32 wst = tiled ? 512u : 32u, sst = tiled ? 16u : 1u;
+  const G u8 *qw = (const G u8 *)(qw0 + (unsigned long)e * qwn);
+  const G f16 *qs = (const G f16 *)(qs0 + (unsigned long)e * qsn);
+  const u32 rr = rw + c;
+  const unsigned long bi = tiled ? (unsigned long)(rr >> 4u) * nb * 16u + (rr & 15u) : (unsigned long)rr * nb;
+  const G u8 *wrow = qw + bi * 32u;
+  const G f16 *srow = qs + bi;
+
+  const u32 pj0 = t0 >> 3u, o0 = t0 & 7u;
+  const u32 pid0 = list[pb + (pj0 < npp ? pj0 : 0u)];
+  const G u8 *xp0 = X + (unsigned long)(pid0 / xdiv) * xs + o0 * 16u;
+  const u32 lq0 = pj0 * Q6_QS + o0 * 16u;
+  const u32 pj1 = 32u + pj0;
+  const u32 pid1 = list[pb + (pj1 < npp ? pj1 : 0u)];
+  const G u8 *xp1 = X + (unsigned long)(pid1 / xdiv) * xs + o0 * 16u;
+  const u32 lq1 = pj1 * Q6_QS + o0 * 16u;
+
+  const u32 dk = t0 >> 6u, dj = t0 & 63u, dm = dj & 15u;
+  const u32 ld = dk * Q6_TP + (dj & ~15u) + (dm & 1u) * 8u + (dm >> 1u);
+  const u32 pid_d = list[pb + (dj < npp ? dj : 0u)];
+  const G float *xd = (const G float *)(X + (unsigned long)(pid_d / xdiv) * xs + 32u * nb) + dk;
+
+  u32x4 rq0, rq1;
+  float rd;
+  v8i x8z = (v8i)(0);
+  __asm__ volatile("" : "+v"(x8z));
+  f8 a0 = (f8)(0.0f), a1 = (f8)(0.0f), a2 = (f8)(0.0f), a3 = (f8)(0.0f);
+
+  rq0 = *(const G u32x4 *)xp0;
+  if (do_hi) rq1 = *(const G u32x4 *)xp1;
+  rd = xd[0];
+  *(LDSP u32x4 *)(p19_gul64_lds.s.q[0] + lq0) = rq0;
+  if (do_hi) *(LDSP u32x4 *)(p19_gul64_lds.s.q[0] + lq1) = rq1;
+  p19_gul64_lds.s.d[0][ld] = rd;
+  lbarrier();
+
+  x8_v4i w0[2], w1[2];
+  f16 wd[2];
+  w0[0] = __builtin_bit_cast(x8_v4i, ((const G u32x4 *)wrow)[0]);
+  w1[0] = __builtin_bit_cast(x8_v4i, ((const G u32x4 *)wrow)[1]);
+  wd[0] = srow[0];
+
+  u32 bf = 0u;
+  for (u32 kb0 = 0u; kb0 < nb; kb0 += Q6_KB) {
+    const int more = kb0 + Q6_KB < nb;
+    const u32 w_next = more ? (Q6_KB * wst) : 0u, s_next = more ? (Q6_KB * sst) : 0u;
+    if (more) {
+      rq0 = *(const G u32x4 *)(xp0 + ((kb0 + Q6_KB) << 5u));
+      if (do_hi) rq1 = *(const G u32x4 *)(xp1 + ((kb0 + Q6_KB) << 5u));
+      rd = xd[kb0 + Q6_KB];
+    }
+#pragma unroll
+    for (u32 k = 0u; k < Q6_KB; k++) {
+      const u32 sc = k & 1u, sn = sc ^ 1u;
+      const u32 w_off = (k + 1u < Q6_KB) ? ((k + 1u) * wst) : w_next;
+      const u32 s_off = (k + 1u < Q6_KB) ? ((k + 1u) * sst) : s_next;
+      const G u32x4 *p = (const G u32x4 *)(wrow + w_off);
+      w0[sn] = __builtin_bit_cast(x8_v4i, p[0]);
+      w1[sn] = __builtin_bit_cast(x8_v4i, p[1]);
+      wd[sn] = srow[s_off];
+      float wdk0 = (float)wd[sc];
+      __asm__ volatile("" : "+v"(wdk0));
+      float wdk1 = wdk0;
+      __asm__ volatile("" : "+v"(wdk1));
+#define P19_GUL64_STEP(J_, A_) do { \
+        const LDSP u8 *_ap = p19_gul64_lds.s.q[bf] + (16u * (J_) + c) * Q6_QS + (k << 5u); \
+        const x8_v4i _a0 = *(const LDSP x8_v4i *)_ap, _a1 = *(const LDSP x8_v4i *)(_ap + 16u); \
+        const LDSP f32x4 *_dp = (const LDSP f32x4 *)(p19_gul64_lds.s.d[bf] + k * Q6_TP + 16u * (J_) + 8u * h); \
+        const f32x4 _d0 = _dp[0], _d1 = _dp[1]; \
+        v8i _cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, _a0, true, w0[sc], x8z, false); \
+        _cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, _a1, true, w1[sc], _cc, false); \
+        P19_IU8_ACC(A_, _cc, wdk0, wdk1, _d0, _d1); \
+        __asm__ volatile("" : "+v"(A_)); \
+      } while (0)
+      P19_GUL64_STEP(0u, a0); P19_GUL64_STEP(1u, a1);
+      if (do_hi) { P19_GUL64_STEP(2u, a2); P19_GUL64_STEP(3u, a3); }
+#undef P19_GUL64_STEP
+    }
+    wrow += Q6_KB * wst; srow += Q6_KB * sst;
+    if (more) {
+      *(LDSP u32x4 *)(p19_gul64_lds.s.q[bf ^ 1u] + lq0) = rq0;
+      if (do_hi) *(LDSP u32x4 *)(p19_gul64_lds.s.q[bf ^ 1u] + lq1) = rq1;
+      p19_gul64_lds.s.d[bf ^ 1u][ld] = rd;
+    }
+    lbarrier();
+    bf ^= 1u;
+  }
+
+  const u32 blk = w & 1u, wtok = w >> 1u, b_idx = (rb >> 5u) + blk, nb_eff = eff >> 5u;
+  const u32 n0 = npp < 32u ? npp : 32u;
+#pragma unroll
+  for (u32 v = 0u; v < 8u; v++) {
+    const u32 p0_o = 2u * v + h, p1_o = 16u + p0_o;
+    if (p0_o < n0) p19_gul64_lds.y[p0_o][16u * w + c] = a0[v];
+    if (p1_o < n0) p19_gul64_lds.y[p1_o][16u * w + c] = a1[v];
+  }
+  lbarrier();
+  for (u32 pj_o = wtok; pj_o < n0; pj_o += 4u) {
+    const u32 pid = list[pb + pj_o];
+    const float g = p19_gul64_lds.y[pj_o][32u * blk + l];
+    const float u = p19_gul64_lds.y[pj_o][64u + 32u * blk + l];
+    quant_wave(p17_fast_silu(g) * u, b_idx, MQ + (unsigned long)pid * qstr, nb_eff);
+  }
+  if (do_hi) {
+    const u32 n1 = npp - 32u;
+    lbarrier();
+#pragma unroll
+    for (u32 v = 0u; v < 8u; v++) {
+      const u32 p0_o = 2u * v + h, p1_o = 16u + p0_o;
+      if (p0_o < n1) p19_gul64_lds.y[p0_o][16u * w + c] = a2[v];
+      if (p1_o < n1) p19_gul64_lds.y[p1_o][16u * w + c] = a3[v];
+    }
+    lbarrier();
+    for (u32 pj_o = wtok; pj_o < n1; pj_o += 4u) {
+      const u32 pid = list[pb + 32u + pj_o];
+      const float g = p19_gul64_lds.y[pj_o][32u * blk + l];
+      const float u = p19_gul64_lds.y[pj_o][64u + 32u * blk + l];
+      quant_wave(p17_fast_silu(g) * u, b_idx, MQ + (unsigned long)pid * qstr, nb_eff);
+    }
+  }
+}
+
+/* -------------------------------------------------------------------------
+ * 19B-2: ie_gemm_x8_gul_wl128_iu8
+ *   Native iu8 LPT tsz=128 KB=2: 153v / 34s / 22,528 B / w=9 (2 WGs/CU), 2x fewer W loads, 4-tier skip.
+ * ------------------------------------------------------------------------- */
+static LDS union {
+  struct {
+    u8 q[2][P19_128_TP * P19_128_QS];    /* 20,480 B */
+    float d[2][P19_128_KB * P19_128_TP]; /*  2,048 B -> 22,528 B */
+  } s;
+  float y[32u][128u];                    /* 16,384 B */
+} p19_gul128_lds __attribute__((aligned(16)));
+
+KERNEL ie_gemm_x8_gul_wl128_iu8(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *MQ, u32 eff, u32 nb,
+                                const G u32 *list, const G u32 *offs, const G u32 *tiles, const G u32 *ntiles,
+                                u32 qwn, u32 qsn, u32 xs, u32 qstr, u32 xdiv, u32 kind) {
+  const u32 tid_wl = tokid();
+  if (tid_wl >= ntiles[0]) return;
+  const u32 rb = wgid() * 64u;
+  if (rb >= eff) return;
+  const u32 e = tiles[2u * tid_wl] & 0x7FFFFFFFu;
+  const u32 pb = tiles[2u * tid_wl + 1u];
+  const u32 p1 = offs[e + 1u];
+  const u32 npp = p1 - pb < 128u ? p1 - pb : 128u;
+  const int do_32 = (npp > 32u), do_64 = (npp > 64u), do_96 = (npp > 96u);
+
+  const u32 t0 = tid(), w = (u32)p19_rfl(t0 >> 5u), l = lane(), h = l >> 4u, c = l & 15u;
+  const u32 rw = (w >= 4u ? eff : 0u) + rb + (w & 3u) * 16u;
+  const u32 tiled = kind == IE_KIND_Q8T;
+  const u32 wst = tiled ? 512u : 32u, sst = tiled ? 16u : 1u;
+  const G u8 *qw = (const G u8 *)(qw0 + (unsigned long)e * qwn);
+  const G f16 *qs = (const G f16 *)(qs0 + (unsigned long)e * qsn);
+  const u32 rr = rw + c;
+  const unsigned long bi = tiled ? (unsigned long)(rr >> 4u) * nb * 16u + (rr & 15u) : (unsigned long)rr * nb;
+  const G u8 *wrow = qw + bi * 32u;
+  const G f16 *srow = qs + bi;
+
+  const u32 pj0 = t0 >> 2u, o0 = t0 & 3u;
+  const u32 pid0 = list[pb + (pj0 < npp ? pj0 : 0u)];
+  const G u8 *xp0 = X + (unsigned long)(pid0 / xdiv) * xs + o0 * 16u;
+  const u32 lq0 = pj0 * P19_128_QS + o0 * 16u;
+  const u32 pj1 = 64u + pj0;
+  const u32 pid1 = list[pb + (pj1 < npp ? pj1 : 0u)];
+  const G u8 *xp1 = X + (unsigned long)(pid1 / xdiv) * xs + o0 * 16u;
+  const u32 lq1 = pj1 * P19_128_QS + o0 * 16u;
+
+  const u32 dk = t0 >> 7u, dj = t0 & 127u, dm = dj & 15u;
+  const u32 ld = dk * P19_128_TP + (dj & ~15u) + (dm & 1u) * 8u + (dm >> 1u);
+  const u32 pid_d = list[pb + (dj < npp ? dj : 0u)];
+  const G float *xd = (const G float *)(X + (unsigned long)(pid_d / xdiv) * xs + 32u * nb) + dk;
+
+  u32x4 rq0, rq1;
+  float rd;
+  v8i x8z = (v8i)(0);
+  __asm__ volatile("" : "+v"(x8z));
+  f8 a0 = (f8)(0.0f), a1 = (f8)(0.0f), a2 = (f8)(0.0f), a3 = (f8)(0.0f);
+  f8 a4 = (f8)(0.0f), a5 = (f8)(0.0f), a6 = (f8)(0.0f), a7 = (f8)(0.0f);
+
+  rq0 = *(const G u32x4 *)xp0;
+  if (do_64) rq1 = *(const G u32x4 *)xp1;
+  rd = xd[0];
+  *(LDSP u32x4 *)(p19_gul128_lds.s.q[0] + lq0) = rq0;
+  if (do_64) *(LDSP u32x4 *)(p19_gul128_lds.s.q[0] + lq1) = rq1;
+  p19_gul128_lds.s.d[0][ld] = rd;
+  lbarrier();
+
+  x8_v4i w0[2], w1[2];
+  f16 wd[2];
+  w0[0] = __builtin_bit_cast(x8_v4i, ((const G u32x4 *)wrow)[0]);
+  w1[0] = __builtin_bit_cast(x8_v4i, ((const G u32x4 *)wrow)[1]);
+  wd[0] = srow[0];
+
+  u32 bf = 0u;
+  for (u32 kb0 = 0u; kb0 < nb; kb0 += P19_128_KB) {
+    const int more = kb0 + P19_128_KB < nb;
+    const u32 w_next = more ? (P19_128_KB * wst) : 0u, s_next = more ? (P19_128_KB * sst) : 0u;
+    if (more) {
+      rq0 = *(const G u32x4 *)(xp0 + ((kb0 + P19_128_KB) << 5u));
+      if (do_64) rq1 = *(const G u32x4 *)(xp1 + ((kb0 + P19_128_KB) << 5u));
+      rd = xd[kb0 + P19_128_KB];
+    }
+#pragma unroll
+    for (u32 k = 0u; k < P19_128_KB; k++) {
+      const u32 sc = k & 1u, sn = sc ^ 1u;
+      const u32 w_off = (k + 1u < P19_128_KB) ? ((k + 1u) * wst) : w_next;
+      const u32 s_off = (k + 1u < P19_128_KB) ? ((k + 1u) * sst) : s_next;
+      const G u32x4 *p = (const G u32x4 *)(wrow + w_off);
+      w0[sn] = __builtin_bit_cast(x8_v4i, p[0]);
+      w1[sn] = __builtin_bit_cast(x8_v4i, p[1]);
+      wd[sn] = srow[s_off];
+      float wdk0 = (float)wd[sc];
+      __asm__ volatile("" : "+v"(wdk0));
+      float wdk1 = wdk0;
+      __asm__ volatile("" : "+v"(wdk1));
+#define P19_GUL128_STEP(J_, A_) do { \
+        const LDSP u8 *_ap = p19_gul128_lds.s.q[bf] + (16u * (J_) + c) * P19_128_QS + (k << 5u); \
+        const x8_v4i _a0 = *(const LDSP x8_v4i *)_ap, _a1 = *(const LDSP x8_v4i *)(_ap + 16u); \
+        const LDSP f32x4 *_dp = (const LDSP f32x4 *)(p19_gul128_lds.s.d[bf] + k * P19_128_TP + 16u * (J_) + 8u * h); \
+        const f32x4 _d0 = _dp[0], _d1 = _dp[1]; \
+        v8i _cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, _a0, true, w0[sc], x8z, false); \
+        _cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, _a1, true, w1[sc], _cc, false); \
+        P19_IU8_ACC(A_, _cc, wdk0, wdk1, _d0, _d1); \
+        __asm__ volatile("" : "+v"(A_)); \
+      } while (0)
+      P19_GUL128_STEP(0u, a0); P19_GUL128_STEP(1u, a1);
+      if (do_32) { P19_GUL128_STEP(2u, a2); P19_GUL128_STEP(3u, a3); }
+      if (do_64) { P19_GUL128_STEP(4u, a4); P19_GUL128_STEP(5u, a5); }
+      if (do_96) { P19_GUL128_STEP(6u, a6); P19_GUL128_STEP(7u, a7); }
+#undef P19_GUL128_STEP
+    }
+    wrow += P19_128_KB * wst; srow += P19_128_KB * sst;
+    if (more) {
+      *(LDSP u32x4 *)(p19_gul128_lds.s.q[bf ^ 1u] + lq0) = rq0;
+      if (do_64) *(LDSP u32x4 *)(p19_gul128_lds.s.q[bf ^ 1u] + lq1) = rq1;
+      p19_gul128_lds.s.d[bf ^ 1u][ld] = rd;
+    }
+    lbarrier();
+    bf ^= 1u;
+  }
+
+  const u32 blk = w & 1u, wtok = w >> 1u, b_idx = (rb >> 5u) + blk, nb_eff = eff >> 5u;
+#define P19_GUL128_EP(HP_, A0_, A1_) do { \
+    const u32 _h0 = (HP_) * 32u; \
+    if (_h0 < npp) { \
+      const u32 _nh = npp - _h0 < 32u ? npp - _h0 : 32u; \
+      if (HP_) lbarrier(); \
+      _Pragma("unroll") for (u32 _v = 0u; _v < 8u; _v++) { \
+        const u32 _p0 = 2u * _v + h, _p1 = 16u + _p0; \
+        if (_p0 < _nh) p19_gul128_lds.y[_p0][16u * w + c] = (A0_)[_v]; \
+        if (_p1 < _nh) p19_gul128_lds.y[_p1][16u * w + c] = (A1_)[_v]; \
+      } \
+      lbarrier(); \
+      for (u32 _pj = wtok; _pj < _nh; _pj += 4u) { \
+        const u32 _pid = list[pb + _h0 + _pj]; \
+        const float _g = p19_gul128_lds.y[_pj][32u * blk + l]; \
+        const float _u = p19_gul128_lds.y[_pj][64u + 32u * blk + l]; \
+        quant_wave(p17_fast_silu(_g) * _u, b_idx, MQ + (unsigned long)_pid * qstr, nb_eff); \
+      } \
+    } \
+  } while (0)
+  P19_GUL128_EP(0u, a0, a1); P19_GUL128_EP(1u, a2, a3);
+  P19_GUL128_EP(2u, a4, a5); P19_GUL128_EP(3u, a6, a7);
+#undef P19_GUL128_EP
+}
+
+/* -------------------------------------------------------------------------
+ * 19C-1: ie_gemm_x8_f16w_wl64_iu8[_nt]
+ *   Native iu8 LPT tsz=64 KB=4 MoE down: 115v / 34s / 20,480 B / w=12 (3 WGs/CU!), 256B NT Y.
+ * ------------------------------------------------------------------------- */
+static LDS union {
+  struct {
+    u8 q[2][Q6_TP * Q6_QS];    /* 18,432 B */
+    float d[2][Q6_KB * Q6_TP]; /*  2,048 B -> 20,480 B */
+  } s;
+  f16 y[32u][128u];            /*  8,192 B */
+} p19_dn64_lds __attribute__((aligned(16)));
+
+static inline __attribute__((always_inline)) void p19_dn64_body(
+    const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb,
+    const G u32 *list, const G u32 *offs, const G u32 *tiles, const G u32 *ntiles,
+    u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind, const int nt_y) {
+  const u32 tid_wl = tokid();
+  if (tid_wl >= ntiles[0]) return;
+  const u32 rb = wgid() * 128u;
+  if (rb >= rows) return;
+  const u32 e = tiles[2u * tid_wl] & 0x7FFFFFFFu;
+  const u32 pb = tiles[2u * tid_wl + 1u];
+  const u32 p1 = offs[e + 1u];
+  const u32 npp = p1 - pb < Q6_TP ? p1 - pb : Q6_TP;
+  const int do_hi = (npp > 32u);
+
+  const u32 t0 = tid(), w = (u32)p19_rfl(t0 >> 5u), l = lane(), h = l >> 4u, c = l & 15u;
+  const u32 rw = rb + w * 16u;
+  const u32 tiled = kind == IE_KIND_Q8T;
+  const u32 wst = tiled ? 512u : 32u, sst = tiled ? 16u : 1u;
+  const G u8 *qw = (const G u8 *)(qw0 + (unsigned long)e * qwn);
+  const G f16 *qs = (const G f16 *)(qs0 + (unsigned long)e * qsn);
+  const u32 r_my = rw + c, rr = r_my < rows ? r_my : rows - 1u;
+  const unsigned long bi = tiled ? (unsigned long)(rr >> 4u) * nb * 16u + (rr & 15u) : (unsigned long)rr * nb;
+  const G u8 *wrow = qw + bi * 32u;
+  const G f16 *srow = qs + bi;
+
+  const u32 pj0 = t0 >> 3u, o0 = t0 & 7u;
+  const u32 pid0 = list[pb + (pj0 < npp ? pj0 : 0u)];
+  const G u8 *xp0 = X + (unsigned long)(pid0 / xdiv) * xs + o0 * 16u;
+  const u32 lq0 = pj0 * Q6_QS + o0 * 16u;
+  const u32 pj1 = 32u + pj0;
+  const u32 pid1 = list[pb + (pj1 < npp ? pj1 : 0u)];
+  const G u8 *xp1 = X + (unsigned long)(pid1 / xdiv) * xs + o0 * 16u;
+  const u32 lq1 = pj1 * Q6_QS + o0 * 16u;
+
+  const u32 dk = t0 >> 6u, dj = t0 & 63u, dm = dj & 15u;
+  const u32 ld = dk * Q6_TP + (dj & ~15u) + (dm & 1u) * 8u + (dm >> 1u);
+  const u32 pid_d = list[pb + (dj < npp ? dj : 0u)];
+  const G float *xd = (const G float *)(X + (unsigned long)(pid_d / xdiv) * xs + 32u * nb) + dk;
+
+  u32x4 rq0, rq1;
+  float rd;
+  v8i x8z = (v8i)(0);
+  __asm__ volatile("" : "+v"(x8z));
+  f8 a0 = (f8)(0.0f), a1 = (f8)(0.0f), a2 = (f8)(0.0f), a3 = (f8)(0.0f);
+
+  rq0 = *(const G u32x4 *)xp0;
+  if (do_hi) rq1 = *(const G u32x4 *)xp1;
+  rd = xd[0];
+  *(LDSP u32x4 *)(p19_dn64_lds.s.q[0] + lq0) = rq0;
+  if (do_hi) *(LDSP u32x4 *)(p19_dn64_lds.s.q[0] + lq1) = rq1;
+  p19_dn64_lds.s.d[0][ld] = rd;
+  lbarrier();
+
+  x8_v4i w0[2], w1[2];
+  f16 wd[2];
+  w0[0] = __builtin_bit_cast(x8_v4i, ((const G u32x4 *)wrow)[0]);
+  w1[0] = __builtin_bit_cast(x8_v4i, ((const G u32x4 *)wrow)[1]);
+  wd[0] = srow[0];
+
+  u32 bf = 0u;
+  for (u32 kb0 = 0u; kb0 < nb; kb0 += Q6_KB) {
+    const int more = kb0 + Q6_KB < nb;
+    const u32 w_next = more ? (Q6_KB * wst) : 0u, s_next = more ? (Q6_KB * sst) : 0u;
+    if (more) {
+      rq0 = *(const G u32x4 *)(xp0 + ((kb0 + Q6_KB) << 5u));
+      if (do_hi) rq1 = *(const G u32x4 *)(xp1 + ((kb0 + Q6_KB) << 5u));
+      rd = xd[kb0 + Q6_KB];
+    }
+    if (rw < rows) {
+#pragma unroll
+      for (u32 k = 0u; k < Q6_KB; k++) {
+        const u32 sc = k & 1u, sn = sc ^ 1u;
+        const u32 w_off = (k + 1u < Q6_KB) ? ((k + 1u) * wst) : w_next;
+        const u32 s_off = (k + 1u < Q6_KB) ? ((k + 1u) * sst) : s_next;
+        const G u32x4 *p = (const G u32x4 *)(wrow + w_off);
+        w0[sn] = __builtin_bit_cast(x8_v4i, p[0]);
+        w1[sn] = __builtin_bit_cast(x8_v4i, p[1]);
+        wd[sn] = srow[s_off];
+        float wdk0 = (float)wd[sc];
+        __asm__ volatile("" : "+v"(wdk0));
+        float wdk1 = wdk0;
+        __asm__ volatile("" : "+v"(wdk1));
+#define P19_DN64_STEP(J_, A_) do { \
+          const LDSP u8 *_ap = p19_dn64_lds.s.q[bf] + (16u * (J_) + c) * Q6_QS + (k << 5u); \
+          const x8_v4i _a0 = *(const LDSP x8_v4i *)_ap, _a1 = *(const LDSP x8_v4i *)(_ap + 16u); \
+          const LDSP f32x4 *_dp = (const LDSP f32x4 *)(p19_dn64_lds.s.d[bf] + k * Q6_TP + 16u * (J_) + 8u * h); \
+          const f32x4 _d0 = _dp[0], _d1 = _dp[1]; \
+          v8i _cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, _a0, true, w0[sc], x8z, false); \
+          _cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, _a1, true, w1[sc], _cc, false); \
+          P19_IU8_ACC(A_, _cc, wdk0, wdk1, _d0, _d1); \
+          __asm__ volatile("" : "+v"(A_)); \
+        } while (0)
+        P19_DN64_STEP(0u, a0); P19_DN64_STEP(1u, a1);
+        if (do_hi) { P19_DN64_STEP(2u, a2); P19_DN64_STEP(3u, a3); }
+#undef P19_DN64_STEP
+      }
+      wrow += Q6_KB * wst; srow += Q6_KB * sst;
+    }
+    if (more) {
+      *(LDSP u32x4 *)(p19_dn64_lds.s.q[bf ^ 1u] + lq0) = rq0;
+      if (do_hi) *(LDSP u32x4 *)(p19_dn64_lds.s.q[bf ^ 1u] + lq1) = rq1;
+      p19_dn64_lds.s.d[bf ^ 1u][ld] = rd;
+    }
+    lbarrier();
+    bf ^= 1u;
+  }
+
+  const u32 c4 = l * 4u, r_out4 = rb + c4;
+  const u32 n0 = npp < 32u ? npp : 32u;
+#pragma unroll
+  for (u32 v = 0u; v < 8u; v++) {
+    const u32 p0_o = 2u * v + h, p1_o = 16u + p0_o;
+    if (p0_o < n0) p19_dn64_lds.y[p0_o][16u * w + c] = (f16)__builtin_fminf(__builtin_fmaxf(a0[v], -65504.0f), 65504.0f);
+    if (p1_o < n0) p19_dn64_lds.y[p1_o][16u * w + c] = (f16)__builtin_fminf(__builtin_fmaxf(a1[v], -65504.0f), 65504.0f);
+  }
+  lbarrier();
+  if (r_out4 < rows) {
+    for (u32 pj_o = w; pj_o < n0; pj_o += 8u) {
+      const u32 pid = list[pb + pj_o];
+      G dwf17_h4 *dst = (G dwf17_h4 *)((G f16 *)(Y + (unsigned long)pid * ys) + r_out4);
+      const dwf17_h4 v4 = *(const LDSP dwf17_h4 *)&p19_dn64_lds.y[pj_o][c4];
+      if (nt_y) __builtin_nontemporal_store(v4, dst);
+      else *dst = v4;
+    }
+  }
+  if (do_hi) {
+    const u32 n1 = npp - 32u;
+    lbarrier();
+#pragma unroll
+    for (u32 v = 0u; v < 8u; v++) {
+      const u32 p0_o = 2u * v + h, p1_o = 16u + p0_o;
+      if (p0_o < n1) p19_dn64_lds.y[p0_o][16u * w + c] = (f16)__builtin_fminf(__builtin_fmaxf(a2[v], -65504.0f), 65504.0f);
+      if (p1_o < n1) p19_dn64_lds.y[p1_o][16u * w + c] = (f16)__builtin_fminf(__builtin_fmaxf(a3[v], -65504.0f), 65504.0f);
+    }
+    lbarrier();
+    if (r_out4 < rows) {
+      for (u32 pj_o = w; pj_o < n1; pj_o += 8u) {
+        const u32 pid = list[pb + 32u + pj_o];
+        G dwf17_h4 *dst = (G dwf17_h4 *)((G f16 *)(Y + (unsigned long)pid * ys) + r_out4);
+        const dwf17_h4 v4 = *(const LDSP dwf17_h4 *)&p19_dn64_lds.y[pj_o][c4];
+        if (nt_y) __builtin_nontemporal_store(v4, dst);
+        else *dst = v4;
+      }
+    }
+  }
+}
+
+KERNEL ie_gemm_x8_f16w_wl64_iu8(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb,
+                                const G u32 *list, const G u32 *offs, const G u32 *tiles, const G u32 *ntiles,
+                                u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind) {
+  p19_dn64_body(qw0, qs0, X, Y, rows, nb, list, offs, tiles, ntiles, qwn, qsn, xs, ys, xdiv, kind, 0);
+}
+KERNEL ie_gemm_x8_f16w_wl64_iu8_nt(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb,
+                                   const G u32 *list, const G u32 *offs, const G u32 *tiles, const G u32 *ntiles,
+                                   u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind) {
+  p19_dn64_body(qw0, qs0, X, Y, rows, nb, list, offs, tiles, ntiles, qwn, qsn, xs, ys, xdiv, kind, 1);
+}
+
+/* -------------------------------------------------------------------------
+ * 19C-2: ie_gemm_x8_f16w_wl128_iu8[_nt]
+ *   Native iu8 LPT tsz=128 KB=2 MoE down: 157v / 38s / 22,528 B / w=9 (2 WGs/CU), 2x fewer W loads.
+ * ------------------------------------------------------------------------- */
+static LDS union {
+  struct {
+    u8 q[2][P19_128_TP * P19_128_QS];    /* 20,480 B */
+    float d[2][P19_128_KB * P19_128_TP]; /*  2,048 B -> 22,528 B */
+  } s;
+  f16 y[32u][128u];                      /*  8,192 B */
+} p19_dn128_lds __attribute__((aligned(16)));
+
+static inline __attribute__((always_inline)) void p19_dn128_body(
+    const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb,
+    const G u32 *list, const G u32 *offs, const G u32 *tiles, const G u32 *ntiles,
+    u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind, const int nt_y) {
+  const u32 tid_wl = tokid();
+  if (tid_wl >= ntiles[0]) return;
+  const u32 rb = wgid() * 128u;
+  if (rb >= rows) return;
+  const u32 e = tiles[2u * tid_wl] & 0x7FFFFFFFu;
+  const u32 pb = tiles[2u * tid_wl + 1u];
+  const u32 p1 = offs[e + 1u];
+  const u32 npp = p1 - pb < 128u ? p1 - pb : 128u;
+  const int do_32 = (npp > 32u), do_64 = (npp > 64u), do_96 = (npp > 96u);
+
+  const u32 t0 = tid(), w = (u32)p19_rfl(t0 >> 5u), l = lane(), h = l >> 4u, c = l & 15u;
+  const u32 rw = rb + w * 16u;
+  const u32 tiled = kind == IE_KIND_Q8T;
+  const u32 wst = tiled ? 512u : 32u, sst = tiled ? 16u : 1u;
+  const G u8 *qw = (const G u8 *)(qw0 + (unsigned long)e * qwn);
+  const G f16 *qs = (const G f16 *)(qs0 + (unsigned long)e * qsn);
+  const u32 r_my = rw + c, rr = r_my < rows ? r_my : rows - 1u;
+  const unsigned long bi = tiled ? (unsigned long)(rr >> 4u) * nb * 16u + (rr & 15u) : (unsigned long)rr * nb;
+  const G u8 *wrow = qw + bi * 32u;
+  const G f16 *srow = qs + bi;
+
+  const u32 pj0 = t0 >> 2u, o0 = t0 & 3u;
+  const u32 pid0 = list[pb + (pj0 < npp ? pj0 : 0u)];
+  const G u8 *xp0 = X + (unsigned long)(pid0 / xdiv) * xs + o0 * 16u;
+  const u32 lq0 = pj0 * P19_128_QS + o0 * 16u;
+  const u32 pj1 = 64u + pj0;
+  const u32 pid1 = list[pb + (pj1 < npp ? pj1 : 0u)];
+  const G u8 *xp1 = X + (unsigned long)(pid1 / xdiv) * xs + o0 * 16u;
+  const u32 lq1 = pj1 * P19_128_QS + o0 * 16u;
+
+  const u32 dk = t0 >> 7u, dj = t0 & 127u, dm = dj & 15u;
+  const u32 ld = dk * P19_128_TP + (dj & ~15u) + (dm & 1u) * 8u + (dm >> 1u);
+  const u32 pid_d = list[pb + (dj < npp ? dj : 0u)];
+  const G float *xd = (const G float *)(X + (unsigned long)(pid_d / xdiv) * xs + 32u * nb) + dk;
+
+  u32x4 rq0, rq1;
+  float rd;
+  v8i x8z = (v8i)(0);
+  __asm__ volatile("" : "+v"(x8z));
+  f8 a0 = (f8)(0.0f), a1 = (f8)(0.0f), a2 = (f8)(0.0f), a3 = (f8)(0.0f);
+  f8 a4 = (f8)(0.0f), a5 = (f8)(0.0f), a6 = (f8)(0.0f), a7 = (f8)(0.0f);
+
+  rq0 = *(const G u32x4 *)xp0;
+  if (do_64) rq1 = *(const G u32x4 *)xp1;
+  rd = xd[0];
+  *(LDSP u32x4 *)(p19_dn128_lds.s.q[0] + lq0) = rq0;
+  if (do_64) *(LDSP u32x4 *)(p19_dn128_lds.s.q[0] + lq1) = rq1;
+  p19_dn128_lds.s.d[0][ld] = rd;
+  lbarrier();
+
+  x8_v4i w0[2], w1[2];
+  f16 wd[2];
+  w0[0] = __builtin_bit_cast(x8_v4i, ((const G u32x4 *)wrow)[0]);
+  w1[0] = __builtin_bit_cast(x8_v4i, ((const G u32x4 *)wrow)[1]);
+  wd[0] = srow[0];
+
+  u32 bf = 0u;
+  for (u32 kb0 = 0u; kb0 < nb; kb0 += P19_128_KB) {
+    const int more = kb0 + P19_128_KB < nb;
+    const u32 w_next = more ? (P19_128_KB * wst) : 0u, s_next = more ? (P19_128_KB * sst) : 0u;
+    if (more) {
+      rq0 = *(const G u32x4 *)(xp0 + ((kb0 + P19_128_KB) << 5u));
+      if (do_64) rq1 = *(const G u32x4 *)(xp1 + ((kb0 + P19_128_KB) << 5u));
+      rd = xd[kb0 + P19_128_KB];
+    }
+    if (rw < rows) {
+#pragma unroll
+      for (u32 k = 0u; k < P19_128_KB; k++) {
+        const u32 sc = k & 1u, sn = sc ^ 1u;
+        const u32 w_off = (k + 1u < P19_128_KB) ? ((k + 1u) * wst) : w_next;
+        const u32 s_off = (k + 1u < P19_128_KB) ? ((k + 1u) * sst) : s_next;
+        const G u32x4 *p = (const G u32x4 *)(wrow + w_off);
+        w0[sn] = __builtin_bit_cast(x8_v4i, p[0]);
+        w1[sn] = __builtin_bit_cast(x8_v4i, p[1]);
+        wd[sn] = srow[s_off];
+        float wdk0 = (float)wd[sc];
+        __asm__ volatile("" : "+v"(wdk0));
+        float wdk1 = wdk0;
+        __asm__ volatile("" : "+v"(wdk1));
+#define P19_DN128_STEP(J_, A_) do { \
+          const LDSP u8 *_ap = p19_dn128_lds.s.q[bf] + (16u * (J_) + c) * P19_128_QS + (k << 5u); \
+          const x8_v4i _a0 = *(const LDSP x8_v4i *)_ap, _a1 = *(const LDSP x8_v4i *)(_ap + 16u); \
+          const LDSP f32x4 *_dp = (const LDSP f32x4 *)(p19_dn128_lds.s.d[bf] + k * P19_128_TP + 16u * (J_) + 8u * h); \
+          const f32x4 _d0 = _dp[0], _d1 = _dp[1]; \
+          v8i _cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, _a0, true, w0[sc], x8z, false); \
+          _cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, _a1, true, w1[sc], _cc, false); \
+          P19_IU8_ACC(A_, _cc, wdk0, wdk1, _d0, _d1); \
+          __asm__ volatile("" : "+v"(A_)); \
+        } while (0)
+        P19_DN128_STEP(0u, a0); P19_DN128_STEP(1u, a1);
+        if (do_32) { P19_DN128_STEP(2u, a2); P19_DN128_STEP(3u, a3); }
+        if (do_64) { P19_DN128_STEP(4u, a4); P19_DN128_STEP(5u, a5); }
+        if (do_96) { P19_DN128_STEP(6u, a6); P19_DN128_STEP(7u, a7); }
+#undef P19_DN128_STEP
+      }
+      wrow += P19_128_KB * wst; srow += P19_128_KB * sst;
+    }
+    if (more) {
+      *(LDSP u32x4 *)(p19_dn128_lds.s.q[bf ^ 1u] + lq0) = rq0;
+      if (do_64) *(LDSP u32x4 *)(p19_dn128_lds.s.q[bf ^ 1u] + lq1) = rq1;
+      p19_dn128_lds.s.d[bf ^ 1u][ld] = rd;
+    }
+    lbarrier();
+    bf ^= 1u;
+  }
+
+  const u32 c4 = l * 4u, r_out4 = rb + c4;
+#define P19_DN128_EP(HP_, A0_, A1_) do { \
+    const u32 _h0 = (HP_) * 32u; \
+    if (_h0 < npp) { \
+      const u32 _nh = npp - _h0 < 32u ? npp - _h0 : 32u; \
+      if (HP_) lbarrier(); \
+      _Pragma("unroll") for (u32 _v = 0u; _v < 8u; _v++) { \
+        const u32 _p0 = 2u * _v + h, _p1 = 16u + _p0; \
+        if (_p0 < _nh) p19_dn128_lds.y[_p0][16u * w + c] = (f16)__builtin_fminf(__builtin_fmaxf((A0_)[_v], -65504.0f), 65504.0f); \
+        if (_p1 < _nh) p19_dn128_lds.y[_p1][16u * w + c] = (f16)__builtin_fminf(__builtin_fmaxf((A1_)[_v], -65504.0f), 65504.0f); \
+      } \
+      lbarrier(); \
+      if (r_out4 < rows) { \
+        for (u32 _pj = w; _pj < _nh; _pj += 8u) { \
+          const u32 _pid = list[pb + _h0 + _pj]; \
+          G dwf17_h4 *_dst = (G dwf17_h4 *)((G f16 *)(Y + (unsigned long)_pid * ys) + r_out4); \
+          const dwf17_h4 _v4 = *(const LDSP dwf17_h4 *)&p19_dn128_lds.y[_pj][c4]; \
+          if (nt_y) __builtin_nontemporal_store(_v4, _dst); \
+          else *_dst = _v4; \
+        } \
+      } \
+    } \
+  } while (0)
+  P19_DN128_EP(0u, a0, a1); P19_DN128_EP(1u, a2, a3);
+  P19_DN128_EP(2u, a4, a5); P19_DN128_EP(3u, a6, a7);
+#undef P19_DN128_EP
+}
+
+KERNEL ie_gemm_x8_f16w_wl128_iu8(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb,
+                                 const G u32 *list, const G u32 *offs, const G u32 *tiles, const G u32 *ntiles,
+                                 u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind) {
+  p19_dn128_body(qw0, qs0, X, Y, rows, nb, list, offs, tiles, ntiles, qwn, qsn, xs, ys, xdiv, kind, 0);
+}
+KERNEL ie_gemm_x8_f16w_wl128_iu8_nt(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb,
+                                    const G u32 *list, const G u32 *offs, const G u32 *tiles, const G u32 *ntiles,
+                                    u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind) {
+  p19_dn128_body(qw0, qs0, X, Y, rows, nb, list, offs, tiles, ntiles, qwn, qsn, xs, ys, xdiv, kind, 1);
+}
+
+/* -------------------------------------------------------------------------
+ * 19D: ie_gemm_q8w_260x64_iu8
+ *   Native iu8 1-WG-all-260-rows x 64 toks: 175v / 28s / 20,480 B / w=8 (2 WGs/CU = 1 wave!).
+ *   row_a <-> row_b ping-pong hides 100% L2 latency, 2x fewer W loads, 1x X DRAM read, 0-ULP exact.
+ * ------------------------------------------------------------------------- */
+static LDS union {
+  struct {
+    u8 q[2][Q6_TP * Q6_QS];    /* 18,432 B */
+    float d[2][Q6_KB * Q6_TP]; /*  2,048 B -> 20,480 B */
+  } s;
+  float y[16u][264u];          /* 16,896 B */
+} p19_260_lds __attribute__((aligned(16)));
+
+KERNEL ie_gemm_q8w_260x64_iu8(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+                              const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
+  (void)rows;
+  const u32 p0 = wgid() << 6u;
+  if (p0 >= T) return;
+  const u32 npp = T - p0 < 64u ? T - p0 : 64u;
+  const u32 t0 = tid(), w = (u32)p19_rfl(t0 >> 5u), l = lane(), h = l >> 4u, c = l & 15u;
+  const u32 r_a = w * 32u + c, r_b = r_a + 16u;
+  const unsigned long w_d16 = (unsigned long)nb * 512u, s_d16 = (unsigned long)nb * 16u;
+  const G u8 *wrow_a = (const G u8 *)qw + (unsigned long)r_a * nb * 32u;
+  const G f16 *srow_a = qs + (unsigned long)r_a * nb;
+
+  const u32 pj0 = t0 >> 3u, o0 = t0 & 7u;
+  const G u8 *xp0 = xq + (unsigned long)(p0 + (pj0 < npp ? pj0 : 0u)) * xs + o0 * 16u;
+  const u32 lq0 = pj0 * Q6_QS + o0 * 16u;
+  const u32 pj1 = 32u + pj0;
+  const G u8 *xp1 = xq + (unsigned long)(p0 + (pj1 < npp ? pj1 : 0u)) * xs + o0 * 16u;
+  const u32 lq1 = pj1 * Q6_QS + o0 * 16u;
+
+  const u32 dk = t0 >> 6u, dj = t0 & 63u, dm = dj & 15u;
+  const u32 ld = dk * Q6_TP + (dj & ~15u) + (dm & 1u) * 8u + (dm >> 1u);
+  const G float *xd = (const G float *)(xq + (unsigned long)(p0 + (dj < npp ? dj : 0u)) * xs + 32u * nb) + dk;
+
+  u32x4 rq0, rq1;
+  float rd;
+  v8i x8z = (v8i)(0);
+  __asm__ volatile("" : "+v"(x8z));
+  f8 aa0 = (f8)(0.0f), aa1 = (f8)(0.0f), aa2 = (f8)(0.0f), aa3 = (f8)(0.0f);
+  f8 ab0 = (f8)(0.0f), ab1 = (f8)(0.0f), ab2 = (f8)(0.0f), ab3 = (f8)(0.0f);
+  f8 ae = (f8)(0.0f);
+
+  rq0 = *(const G u32x4 *)xp0; rq1 = *(const G u32x4 *)xp1; rd = xd[0];
+  *(LDSP u32x4 *)(p19_260_lds.s.q[0] + lq0) = rq0;
+  *(LDSP u32x4 *)(p19_260_lds.s.q[0] + lq1) = rq1;
+  p19_260_lds.s.d[0][ld] = rd;
+  lbarrier();
+
+  x8_v4i wc0 = __builtin_bit_cast(x8_v4i, ((const G u32x4 *)wrow_a)[0]);
+  x8_v4i wc1 = __builtin_bit_cast(x8_v4i, ((const G u32x4 *)wrow_a)[1]);
+  f16 sc = srow_a[0];
+
+  u32 bf = 0u;
+  for (u32 kb0 = 0u; kb0 < nb; kb0 += Q6_KB) {
+    const int more = kb0 + Q6_KB < nb;
+    const u32 s_next = more ? Q6_KB : 0u, w_next = more ? (Q6_KB << 5u) : 0u;
+    if (more) {
+      rq0 = *(const G u32x4 *)(xp0 + ((kb0 + Q6_KB) << 5u));
+      rq1 = *(const G u32x4 *)(xp1 + ((kb0 + Q6_KB) << 5u));
+      rd = xd[kb0 + Q6_KB];
+    }
+#pragma clang loop unroll(disable)
+    for (u32 k = 0u; k < Q6_KB; k++) {
+      const u32 w_off = (k + 1u < Q6_KB) ? ((k + 1u) << 5u) : w_next;
+      const u32 s_off = (k + 1u < Q6_KB) ? (k + 1u) : s_next;
+      const G u32x4 *pb = (const G u32x4 *)(wrow_a + w_d16 + (k << 5u));
+      const x8_v4i wn0 = __builtin_bit_cast(x8_v4i, pb[0]);
+      const x8_v4i wn1 = __builtin_bit_cast(x8_v4i, pb[1]);
+      const f16 sn = srow_a[s_d16 + k];
+      {
+        float wk0 = (float)sc;
+        __asm__ volatile("" : "+v"(wk0));
+        float wk1 = wk0;
+        __asm__ volatile("" : "+v"(wk1));
+#define P19_260_J(J_, A_, W0_, W1_) do { \
+          const LDSP u8 *_ap = p19_260_lds.s.q[bf] + (16u * (J_) + c) * Q6_QS + (k << 5u); \
+          const x8_v4i _a0 = *(const LDSP x8_v4i *)_ap, _a1 = *(const LDSP x8_v4i *)(_ap + 16u); \
+          const LDSP f32x4 *_dp = (const LDSP f32x4 *)(p19_260_lds.s.d[bf] + k * Q6_TP + 16u * (J_) + 8u * h); \
+          const f32x4 _d0 = _dp[0], _d1 = _dp[1]; \
+          v8i _cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, _a0, true, (W0_), x8z, false); \
+          _cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, _a1, true, (W1_), _cc, false); \
+          P19_IU8_ACC(A_, _cc, wk0, wk1, _d0, _d1); \
+          __asm__ volatile("" : "+v"(A_)); \
+        } while (0)
+        P19_260_J(0u, aa0, wc0, wc1); P19_260_J(1u, aa1, wc0, wc1);
+        P19_260_J(2u, aa2, wc0, wc1); P19_260_J(3u, aa3, wc0, wc1);
+      }
+      const G u32x4 *pa = (const G u32x4 *)(wrow_a + w_off);
+      wc0 = __builtin_bit_cast(x8_v4i, pa[0]);
+      wc1 = __builtin_bit_cast(x8_v4i, pa[1]);
+      sc = srow_a[s_off];
+      {
+        float wk0 = (float)sn;
+        __asm__ volatile("" : "+v"(wk0));
+        float wk1 = wk0;
+        __asm__ volatile("" : "+v"(wk1));
+        P19_260_J(0u, ab0, wn0, wn1); P19_260_J(1u, ab1, wn0, wn1);
+        P19_260_J(2u, ab2, wn0, wn1); P19_260_J(3u, ab3, wn0, wn1);
+#undef P19_260_J
+      }
+    }
+    if (w < 4u) {
+      const unsigned long bi_e = (unsigned long)(256u + (c & 3u)) * nb + kb0;
+      const G u8 *wrow_e = (const G u8 *)qw + bi_e * 32u;
+      const G f16 *srow_e = qs + bi_e;
+#pragma clang loop unroll(disable)
+      for (u32 k = 0u; k < Q6_KB; k++) {
+        const G u32x4 *pe = (const G u32x4 *)(wrow_e + (k << 5u));
+        const x8_v4i we0 = __builtin_bit_cast(x8_v4i, pe[0]);
+        const x8_v4i we1 = __builtin_bit_cast(x8_v4i, pe[1]);
+        float wke0 = (float)srow_e[k];
+        __asm__ volatile("" : "+v"(wke0));
+        float wke1 = wke0;
+        __asm__ volatile("" : "+v"(wke1));
+        const LDSP u8 *ap = p19_260_lds.s.q[bf] + (16u * w + c) * Q6_QS + (k << 5u);
+        const x8_v4i a0 = *(const LDSP x8_v4i *)ap, a1 = *(const LDSP x8_v4i *)(ap + 16u);
+        const LDSP f32x4 *dp = (const LDSP f32x4 *)(p19_260_lds.s.d[bf] + k * Q6_TP + 16u * w + 8u * h);
+        const f32x4 d0 = dp[0], d1 = dp[1];
+        v8i ce = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, we0, x8z, false);
+        ce = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, we1, ce, false);
+        P19_IU8_ACC(ae, ce, wke0, wke1, d0, d1);
+        __asm__ volatile("" : "+v"(ae));
+      }
+    }
+    wrow_a += Q6_KB * 32u;
+    srow_a += Q6_KB;
+    if (more) {
+      *(LDSP u32x4 *)(p19_260_lds.s.q[bf ^ 1u] + lq0) = rq0;
+      *(LDSP u32x4 *)(p19_260_lds.s.q[bf ^ 1u] + lq1) = rq1;
+      p19_260_lds.s.d[bf ^ 1u][ld] = rd;
+    }
+    lbarrier();
+    bf ^= 1u;
+  }
+
+  const float bva = bias ? bias[r_a] : 0.0f;
+  const float bvb = bias ? bias[r_b] : 0.0f;
+  const float bve = (bias && w < 4u && c < 4u) ? bias[256u + c] : 0.0f;
+#define P19_260_EP(J_, AA_, AB_) do { \
+    const u32 _j0 = (J_) * 16u; \
+    if (_j0 < npp) { \
+      const u32 _nj = (npp - _j0 < 16u) ? (npp - _j0) : 16u; \
+      if (J_) lbarrier(); \
+      _Pragma("unroll") for (u32 _v = 0u; _v < 8u; _v++) { \
+        const u32 _pj = 2u * _v + h; \
+        if (_pj < _nj) { \
+          p19_260_lds.y[_pj][r_a] = (AA_)[_v] + bva; \
+          p19_260_lds.y[_pj][r_b] = (AB_)[_v] + bvb; \
+          if (w == (J_) && c < 4u) p19_260_lds.y[_pj][256u + c] = ae[_v] + bve; \
+        } \
+      } \
+      lbarrier(); \
+      for (u32 _pj = w; _pj < _nj; _pj += 8u) { \
+        const u32 _pid = p0 + _j0 + _pj; \
+        G float *_dst = y + (unsigned long)_pid * ys; \
+        const G float *_rp = res ? res + (unsigned long)_pid * rs : 0; \
+        _Pragma("clang loop unroll(disable)") for (u32 _ci = 0u; _ci < 8u; _ci++) { \
+          const u32 _col = _ci * 32u + l; \
+          float _val = p19_260_lds.y[_pj][_col]; \
+          if (_rp) _val += _rp[_col]; \
+          _dst[_col] = _val; \
+        } \
+        if (l < 4u) { \
+          const u32 _col = 256u + l; \
+          float _val = p19_260_lds.y[_pj][_col]; \
+          if (_rp) _val += _rp[_col]; \
+          _dst[_col] = _val; \
+        } \
+      } \
+    } \
+  } while (0)
+  P19_260_EP(0u, aa0, ab0); P19_260_EP(1u, aa1, ab1);
+  P19_260_EP(2u, aa2, ab2); P19_260_EP(3u, aa3, ab3);
+#undef P19_260_EP
+}
+
 #endif
