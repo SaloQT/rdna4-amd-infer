@@ -338,6 +338,10 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_HC_NORM_RN_H2H_F16, K_HC_NORM_RN_H2H_BF16, K_HC_NORM_RN_HEDGE_F16, K_HC_NORM_RN_HEDGE_BF16,
        K_HC_UPMIX_RN_F16, K_HC_UPMIX_RN_F16_NT, K_HC_UPMIX_RN_BF16, K_HC_UPMIX_RN_BF16_NT,
        K_ATTN_FA_HD256_V2, K_ATTN_FA_W8,
+       K_GEMM_Q8W_260X32, K_GEMM_Q8W_260X32_NTX, K_MOE_TILE_PACK, K_GEMM_X8_GUL_WL32, K_GEMM_X8_GUL_WL64_F16M, K_SHEXP_INIT_F4, K_GEMM_X8_ATF32_F16M,
+       K_GEMM_Q8W_128X64_V4, K_GEMM_Q8W_128X64_V4_NT, K_GEMM_Q8W_F16C_128X128, K_GEMM_Q8W_F16C_128X128_NT,
+       K_GEMM_Q8W_128X64_V4P, K_GEMM_Q8W_128X64_V4P_NT, K_ATTN_FA_HD256_V3,
+       K_GEMM_Q8W_32X64_V2, K_GEMM_Q8W_64X128_V2, K_GDN_SEQ_BF16_D32_V2, K_GDN_WY_BF16_V3,
        K_SALUKI_LORA_B, K_SALUKI_IQ2XXS_TR8, K_SALUKI_ATTN_LONG_MP, K_SALUKI_IQ1S_Q8_TR8, K_SALUKI_GDN1P,
        K_SALUKI_IQ2S_TR8, K_SALUKI_IQ1S_TR8, K_SALUKI_IQ1S_DOWN_TR8, K_SALUKI_LORA_B_T32, K_SALUKI_IQ2XXS_TR9,
        K_SALUKI_LORA_A_T4, K_SALUKI_LORA_A_T1, K_SALUKI_LORA_A_V4,
@@ -512,7 +516,11 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
     "ie_hc_norm_rn_h2h_f16", "ie_hc_norm_rn_h2h_bf16", "ie_hc_norm_rn_hedge_f16", "ie_hc_norm_rn_hedge_bf16",
                "ie_hc_upmix_rn_f16", "ie_hc_upmix_rn_f16_nt", "ie_hc_upmix_rn_bf16", "ie_hc_upmix_rn_bf16_nt",
                "ie_attn_fa_hd256_v2", "ie_attn_fa_w8",
-               "ie_saluki_lora_b", "ie_saluki_iq2xxs_tr8_r4", "ie_saluki_attn_long_mp", "ie_saluki_iq1s_q8_tr8", "ie_saluki_gdn1p",
+               "ie_gemm_q8w_260x32", "ie_gemm_q8w_260x32_ntx", "ie_moe_tile_pack", "ie_gemm_x8_gul_wl32", "ie_gemm_x8_gul_wl64_f16m", "ie_shexp_init_f4", "ie_gemm_x8_atf32_f16m",
+    "ie_gemm_q8w_128x64_v4", "ie_gemm_q8w_128x64_v4_nt", "ie_gemm_q8w_f16c_128x128", "ie_gemm_q8w_f16c_128x128_nt",
+              "ie_gemm_q8w_128x64_v4p", "ie_gemm_q8w_128x64_v4p_nt", "ie_attn_fa_hd256_v3",
+              "ie_gemm_q8w_32x64_v2", "ie_gemm_q8w_64x128_v2", "ie_gdn_seq_bf16_d32_v2", "ie_gdn_wy_bf16_v3",
+              "ie_saluki_lora_b", "ie_saluki_iq2xxs_tr8_r4", "ie_saluki_attn_long_mp", "ie_saluki_iq1s_q8_tr8", "ie_saluki_gdn1p",
                "ie_saluki_iq2s_tr8", "ie_saluki_iq1s_tr8", "ie_saluki_iq1s_down_tr8", "ie_saluki_lora_b_t32", "ie_saluki_iq2xxs_tr9",
                "ie_saluki_lora_a_t4", "ie_saluki_lora_a_t1", "ie_saluki_lora_a_v4",
                "ie_saluki_q2k_tr8_r4", "ie_saluki_iq2xs_tr9", "ie_saluki_iq1m_tr8_r4",
@@ -875,6 +883,8 @@ typedef struct {
   u32 *moe_cnt; /* device, zeroed: the block counters of ie_gexp_gul / ie_gexp_dnl (qwen4_moe_fuse) */
   void *xt8_sk_part; size_t xt8_sk_bytes; /* split-K partial sums for ie_gemv_q8q8_xt8_sk4 */
   u32 *ms_packs1, *ms_npacks1, *ms_packsM, *ms_npacksM; /* R8 adaptive nj==1 vs nj==2..4 packs */
+  u32 *ms_wl, *ms_nwl; /* Patch 14: LPT dynamic MoE tile worklist */
+  int moe_atomic_done_buf;
   int ink_moe_all_slot;                          /* 1 if every OP_GEMV_EXP supports R6 slot kernels */
   int ink_iq3_flute;                             /* R42 (H34+H01): 1 iff all 24 physical IQ3_XXS egu buffers are FLUTE SoA */
   int attn_kv;             /* use ie_attn_kv for decode and verify (the K/V of a split read once; not IE_ATTN=split) */
@@ -3336,7 +3346,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     }
     if (i == K_ATTN_DEC_F16 || i == K_EMBED_Q8_T || i == K_GEXP_DNL_R4T || i == K_HC_UPMIX_T || i == K_HC_NORM_RN_T || i == K_HC_UPMIX_RN_T || i == K_PF_RUN || i == K_GEMM_Q8W64 || i == K_GEMM_X8_GUL || i == K_GEXP_VT || i == K_GEXP_VT_GUL || i == K_GEXP_VT_GUL_T || i == K_GEXP_VT_GUL_C || i == K_GEXP_VT_GUL_ACT8 || i == K_GEXP_VT_GUL_ACT16 || i == K_GEXP_VT_DN || i == K_GEXP_VT_DN_T || i == K_GEXP_VT_DN_SUM || i == K_GEMV_Q8_XT8 || i == K_GEMV_Q8_XT8_64 || i == K_GEMV_Q8_XT8_64R2 || i == K_GEMV_Q8_XT8_128 || i == K_GEMV_Q8_XT8_K || i == K_GEMV_Q8_XT8_K2 || i == K_GEMV_Q8_XT8_SK4 || i == K_HC_NORM_DOWN_XT8 || i == K_HC_NORM_DOWN_XT16 || i == K_GEMV_Q8_XT16 || i == K_GEMV_Q8_XT16_64R2 || i == K_GEMV_Q8_XT16_K64 || i == K_GEMV_Q8_XT16_128SK2 || i == K_GEMV_Q8_XT16_SK4 || i == K_Q4_ROUTER_ROUTE_XT8 || i == K_Q4_ROUTER_ROUTE_XT8_V2 || i == K_Q4_ROUTER_ROUTE_XT16_V2 || i == K_GDN_PREP_RING_S || i == K_ATTN_FA_FAST || i == K_GEMM_F32_T64 || i == K_GEMM_Q8W64_K4 || i == K_GEXP_GUL || i == K_GEXP_GUL_R4T || i == K_GEXP_DNL || i == K_GDN1_T1 || i == K_GDN1_T1_V6_F16R || i == K_GDN1_T1_V6_F16R_T || i == K_HC_NORM_DOWN || i == K_HC_NORM_DOWN_X || i == K_HC_POST_X || i == K_Q4_SHEXP_DOWN || i == K_Q4_SHEXP_DOWN_X || i == K_GDN_WY_BF16 || i == K_GDN_SEQ_BF16 || i == K_GEMM_F32_BF16 || i == K_GEMM_F32_BF16P || i == K_GEMM_X8_F16W || i == K_MOE_SUM_F16V4 || i == K_MOE_SUM_F32V4 || i == K_SHEXP_DOT || i == K_Q4_SHEXP_DOWN_XT || i == K_HC_NORM_RN_F4 || i == K_HC_NORM_RN_F4_NT || i == K_HC_NORM_RN_F4_S || i == K_GEMM_Q8W_128X64 || i == K_GEMM_Q8W_256X64 || i == K_GEMM_X8_GUL_64 || i == K_GEMM_X8_64 || i == K_GEMM_X8_F16W_64 || i == K_SHEXP_DOT_V2 || i == K_GEMM_F32_BF16_64 || i == K_HC_UPMIX_RN_V2 || i == K_HC_UPMIX_RN_V2_NT || i == K_HC_UPMIX_RN_T8 || i == K_HC_UPMIX_RN_T8_NT || i == K_HC_UPMIX_RN_T16 || i == K_HC_UPMIX_RN_T16_NT || i == K_GEMM_Q8W_F16M || i == K_GEMM_Q8W_F16M128 || i == K_GEMM_X8_GUL_F16M || i == K_GEMM_X8_F16W_F16M || i == K_GEMM_Q8W_128X64_V3 || i == K_GEMM_Q8W_128X64_V3_NT || i == K_GEMM_X8_GUL_V2 || i == K_GEMM_F32_BF16_256X64 || i == K_GDN_PREP_BF16 || i == K_GDN_WY_BF16_V2 || i == K_GDN_SEQ_BF16_D32 || i == K_GDN_GNORM_Q8_BF16 || i == K_HC_NORM_RN_H2H_F16 || i == K_HC_NORM_RN_H2H_BF16 || i == K_HC_NORM_RN_HEDGE_F16 ||
           i == K_HC_NORM_RN_HEDGE_BF16 || i == K_HC_UPMIX_RN_F16 || i == K_HC_UPMIX_RN_F16_NT ||
-          i == K_HC_UPMIX_RN_BF16 || i == K_HC_UPMIX_RN_BF16_NT || i == K_ATTN_FA_HD256_V2 || i == K_ATTN_FA_W8 || i == K_Q4_ROUTER_ROUTE) { /* optional: without them, one launch per token / the GEMM and mix apart */
+          i == K_HC_UPMIX_RN_BF16 || i == K_HC_UPMIX_RN_BF16_NT || i == K_ATTN_FA_HD256_V2 || i == K_ATTN_FA_W8 || i == K_GEMM_Q8W_260X32 || i == K_GEMM_Q8W_260X32_NTX || i == K_MOE_TILE_PACK || i == K_GEMM_X8_GUL_WL32 || i == K_GEMM_X8_GUL_WL64_F16M || i == K_SHEXP_INIT_F4 || i == K_GEMM_X8_ATF32_F16M || i == K_GEMM_Q8W_128X64_V4 || i == K_GEMM_Q8W_128X64_V4_NT || i == K_GEMM_Q8W_F16C_128X128 || i == K_GEMM_Q8W_F16C_128X128_NT || i == K_GEMM_Q8W_128X64_V4P || i == K_GEMM_Q8W_128X64_V4P_NT || i == K_ATTN_FA_HD256_V3 || i == K_GEMM_Q8W_32X64_V2 || i == K_GEMM_Q8W_64X128_V2 || i == K_GDN_SEQ_BF16_D32_V2 || i == K_GDN_WY_BF16_V3 || i == K_Q4_ROUTER_ROUTE) { /* optional: without them, one launch per token / the GEMM and mix apart */
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -3999,6 +4009,8 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     HIP(H.Malloc((void **)&b->ms_npacks1, 4u));
     HIP(H.Malloc((void **)&b->ms_packsM, 512u * 4u));
     HIP(H.Malloc((void **)&b->ms_npacksM, 4u));
+    HIP(H.Malloc((void **)&b->ms_wl, 2048u * 2u * 4u));
+    HIP(H.Malloc((void **)&b->ms_nwl, 4u));
   }
   b->ink_moe_all_slot = (m->arch == ARCH_INKLING2 && m->n_exp > 0u);
   if (b->ink_moe_all_slot) {
@@ -5023,6 +5035,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
   b->moe_f16_buf = -1;
   b->shexp_raw_buf = -1;
   b->shexp_sg_buf = -1;
+  b->moe_atomic_done_buf = -1;
   route_stats_init(b);
   return &b->base;
 }
@@ -5383,7 +5396,18 @@ static void launch_lds(gpu_backend *b, int k, unsigned groups, unsigned lds_byte
 static void launch_t(gpu_backend *b, int k, unsigned groups, unsigned T, void **args) {
   launch_grid(b, k, groups, T, 0, args);
 }
-static void launch(gpu_backend *b, int k, unsigned groups, void **args) { launch_lds(b, k, groups, 0, args); }
+static void launch(gpu_backend *b, int k, unsigned groups, void **args) {
+  if (k == K_GDN_WY_BF16_V2) {
+    static int gdn_wy3 = -1;
+    if (gdn_wy3 < 0) { const char *e = getenv("IE_GDN_WY_V3"); gdn_wy3 = (e && *e) ? atoi(e) : 1; }
+    if (gdn_wy3 > 0 && b->k[K_GDN_WY_BF16_V3]) k = K_GDN_WY_BF16_V3;
+  } else if (k == K_GDN_SEQ_BF16_D32) {
+    static int gdn_sq2 = -1;
+    if (gdn_sq2 < 0) { const char *e = getenv("IE_GDN_SEQ_V2"); gdn_sq2 = (e && *e) ? atoi(e) : 1; }
+    if (gdn_sq2 > 0 && b->k[K_GDN_SEQ_BF16_D32_V2]) k = K_GDN_SEQ_BF16_D32_V2;
+  }
+  launch_lds(b, k, groups, 0, args);
+}
 
 /* Tokens per launch of the multi-token GEMVs (ie_gemv_raw_*_tr,
  * ie_gemv_iq4xsq8_tr; up to 8): IE_TR_TMAX, default 8 (one weight read for
@@ -6583,6 +6607,22 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
               if (q64 < 0) q64 = !getenv("IE_Q8W64") || atoi(getenv("IE_Q8W64")) != 0;
               if (q64k4 < 0) q64k4 = !getenv("IE_Q8W64_K4") || atoi(getenv("IE_Q8W64_K4")) != 0;
               if (q64max < 0) q64max = getenv("IE_Q8W64_MAX") ? atoi(getenv("IE_Q8W64_MAX")) : 128;
+              static int q8_ttft = -1;
+              if (q8_ttft < 0) { const char *e = getenv("IE_Q8W_TTFT"); q8_ttft = (e && *e) ? atoi(e) : 0; }
+              if (q8_ttft > 0 && nb > 0u && T >= 17u && T < 1024u) {
+                const u32 ntx128_t = (T + 127u) / 128u, nry64_t = (rows + 63u) / 64u;
+                if (b->k[K_GEMM_Q8W_64X128_V2] &&
+                    ((T > 128u && ntx128_t * nry64_t >= 64u) ||
+                     (T >= 65u && T <= 128u && nry64_t >= 80u) ||
+                     (q8_ttft == 2 && T >= 65u))) {
+                  launch_t(b, K_GEMM_Q8W_64X128_V2, ntx128_t, nry64_t, args);
+                  break;
+                } else if (b->k[K_GEMM_Q8W_32X64_V2] &&
+                           (T <= 128u || q8_ttft == 3 || (T > 128u && ntx128_t * nry64_t < 64u))) {
+                  launch_t(b, K_GEMM_Q8W_32X64_V2, (T + 63u) / 64u, (rows + 31u) / 32u, args);
+                  break;
+                }
+              }
               if (q64 && q64k4 && b->k[K_GEMM_Q8W64_K4] && (int)T <= q64max)
                 launch_t(b, K_GEMM_Q8W64_K4, (T + 63u) / 64u, (rows + 31u) / 32u, args);
               else if (T <= 64u && q64 && b->k[K_GEMM_Q8W64]) /* one 64-token pass: the weights read once */
@@ -6600,18 +6640,47 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
                     break;
                   }
                 }
+                static int q8v4 = -1, q8v4_min = -1, q8v4_nt = -1, q8v4_260 = -1;
+                if (q8v4 < 0) { const char *e = getenv("IE_Q8W_V4"); q8v4 = (e && *e) ? atoi(e) : 0; }
+                if (q8v4_min < 0) { const char *e = getenv("IE_Q8W_V4_MIN"); q8v4_min = (e && *e) ? atoi(e) : 1024; }
+                if (q8v4_nt < 0) { const char *e = getenv("IE_Q8W_V4_NT"); q8v4_nt = (e && *e) ? atoi(e) : 1; }
+                if (q8v4_260 < 0) { const char *e = getenv("IE_Q8W_260"); q8v4_260 = (e && *e) ? atoi(e) : 1; }
+                if (q8v4 > 0 && nb > 0u && (int)T >= q8v4_min && (rows != 260u || q8v4_260 == 0)) {
+                  const u32 ntx64_4 = (T + 63u) / 64u, ntx128_4 = (T + 127u) / 128u, nry128_4 = (rows + 127u) / 128u;
+                  const int can_nt4 = (q8v4_nt > 0) && !R && ((rows & 31u) == 0u) && ((ys & 31u) == 0u) &&
+                                      ((((uintptr_t)B) & 127u) == 0u) &&
+                                      ((unsigned long)T * (unsigned long)ys >= 4194304ul);
+                  if ((q8v4 == 4 || (q8v4 == 2 && ntx128_4 * nry128_4 >= 80u)) && b->k[K_GEMM_Q8W_F16C_128X128]) {
+                    const int kf = (can_nt4 && b->k[K_GEMM_Q8W_F16C_128X128_NT]) ? K_GEMM_Q8W_F16C_128X128_NT : K_GEMM_Q8W_F16C_128X128;
+                    launch_t(b, kf, ntx128_4, nry128_4, args);
+                    break;
+                  } else if (q8v4 == 3 && b->k[K_GEMM_Q8W_128X64_V4P]) {
+                    const int kp = (can_nt4 && b->k[K_GEMM_Q8W_128X64_V4P_NT]) ? K_GEMM_Q8W_128X64_V4P_NT : K_GEMM_Q8W_128X64_V4P;
+                    launch_t(b, kp, ntx64_4, nry128_4, args);
+                    break;
+                  } else if (b->k[K_GEMM_Q8W_128X64_V4]) {
+                    const int kv = (can_nt4 && b->k[K_GEMM_Q8W_128X64_V4_NT]) ? K_GEMM_Q8W_128X64_V4_NT : K_GEMM_Q8W_128X64_V4;
+                    launch_t(b, kv, ntx64_4, nry128_4, args);
+                    break;
+                  }
+                }
                 static int q8v2 = -1;
                 if (q8v2 < 0) { const char *e = getenv("IE_Q8W_V2"); q8v2 = (e && *e) ? atoi(e) : 1; }
                 const u32 ntx64 = (T + 63u) / 64u, nry256 = (rows + 255u) / 256u, nry128 = (rows + 127u) / 128u;
                 if (q8v2 && b->k[K_GEMM_Q8W_256X64] && (q8v2 == 3 || (q8v2 == 2 && rows >= 256u && ntx64 * nry256 >= 80u)))
                   launch_t(b, K_GEMM_Q8W_256X64, ntx64, nry256, args);
                 else if (q8v2 && T >= 1024u && (b->k[K_GEMM_Q8W_128X64_V3] || b->k[K_GEMM_Q8W_128X64])) {
+                  static int q8_260 = -1;
+                  if (q8_260 < 0) { const char *e = getenv("IE_Q8W_260"); q8_260 = (e && *e) ? atoi(e) : 1; }
                   static int q8v3 = -1;
                   if (q8v3 < 0) { const char *e = getenv("IE_Q8W_V3"); q8v3 = (e && *e) ? atoi(e) : 2; }
                   const int can_nt = (q8v3 == 2) && b->k[K_GEMM_Q8W_128X64_V3_NT] && !R && ((rows & 31u) == 0u) &&
                                      ((ys & 31u) == 0u) && ((((uintptr_t)B) & 127u) == 0u) &&
                                      ((unsigned long)T * (unsigned long)ys >= 4194304ul);
-                  if (q8v3 > 0 && b->k[K_GEMM_Q8W_128X64_V3])
+                  if (q8_260 > 0 && rows == 260u && (nb & 3u) == 0u && nb > 0u && T >= 1024u && b->k[K_GEMM_Q8W_260X32]) {
+                    const int k260 = (q8_260 == 2 && b->k[K_GEMM_Q8W_260X32_NTX]) ? K_GEMM_Q8W_260X32_NTX : K_GEMM_Q8W_260X32;
+                    launch_t(b, k260, (T + 31u) / 32u, 1u, args);
+                  } else if (q8v3 > 0 && b->k[K_GEMM_Q8W_128X64_V3])
                     launch_t(b, can_nt ? K_GEMM_Q8W_128X64_V3_NT : K_GEMM_Q8W_128X64_V3, ntx64, nry128, args);
                   else if (T >= 1024u && b->k[K_GEMM_Q8W_128X64])
                     launch_t(b, K_GEMM_Q8W_128X64, ntx64, nry128, args);
@@ -7496,7 +7565,64 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             if (x8_dn_ns < 0) { const char *e = getenv("IE_X8_DN_NS"); x8_dn_ns = (e && *e) ? atoi(e) : 0; }
             const int use64 = x8_64 && (int)T >= x8_64_min;
             if (use64 && x8_dn_ns > 0 && !(getenv("IE_X8_NS") && getenv("IE_X8_NS")[0])) ns = (u32)x8_dn_ns;
-            if (can_f16) {
+            static int moe_at = -1, moe_at_min = -1;
+            if (moe_at < 0) { const char *e = getenv("IE_MOE_ATOMIC"); moe_at = (e && *e) ? atoi(e) : 0; }
+            if (moe_at_min < 0) { const char *e = getenv("IE_MOE_ATOMIC_MIN"); moe_at_min = (e && *e) ? atoi(e) : 1024; }
+            const op *o_sum = (i + 1u < g->n_ops) ? &g->ops[i + 1u] : NULL;
+            const u32 max_t64 = (T * K) / 64u + m->n_exp;
+            int can_at = (moe_at > 0 && (int)T >= moe_at_min && o_sum && o_sum->kind == OP_MOE_SUM &&
+                          o_sum->a == o->b && !o->boff && !o_sum->aoff && !o_sum->boff &&
+                          o_sum->n == rows && o_sum->nh == K && (rows & 3u) == 0u &&
+                          (g->bufs[o_sum->b].stride & 15u) == 0u &&
+                          m->n_exp > 0u && m->n_exp <= 256u && T * K <= IE_MS_MAXP && max_t64 <= 2048u &&
+                          b->ms_wl && b->ms_nwl && b->k[K_MOE_TILE_PACK] &&
+                          b->k[K_SHEXP_INIT_F4] && b->k[K_GEMM_X8_ATF32_F16M]);
+            void *OUT_at = NULL, *R_init = NULL, *SG_init = NULL;
+            u32 os_at = 0u, rs_init = 0u;
+            int used_sh = 0;
+            if (can_at) {
+              OUT_at = b->arena + g->bufs[o_sum->b].off;
+              os_at = g->bufs[o_sum->b].stride;
+              const int res_id = o_sum->res;
+              if (b->shexp_sg_buf >= 0 && res_id == b->shexp_sg_buf) {
+                R_init = b->shexp_raw_ptr;
+                rs_init = g->bufs[b->shexp_raw_buf].stride;
+                SG_init = b->shexp_sg_ptr;
+                used_sh = 1;
+              } else if (res_id >= 0) {
+                R_init = b->arena + g->bufs[res_id].off;
+                rs_init = g->bufs[res_id].stride;
+              }
+              if ((((uintptr_t)OUT_at) & 15u) != 0u ||
+                  (R_init && (((rs_init & 15u) != 0u) || ((((uintptr_t)R_init) & 15u) != 0u))))
+                can_at = 0;
+              if (can_at) {
+                int ins[4]; int n_in = 0;
+                ins[n_in++] = o->a;
+                ins[n_in++] = o_sum->c;
+                if (used_sh) { ins[n_in++] = b->shexp_raw_buf; ins[n_in++] = b->shexp_sg_buf; }
+                else if (res_id >= 0) { ins[n_in++] = res_id; }
+                const buf *bo = &g->bufs[o_sum->b];
+                for (int oi = 0; oi < n_in; oi++) {
+                  const buf *bx = &g->bufs[ins[oi]];
+                  if (bo->off < bx->off + bx->size && bx->off < bo->off + bo->size) { can_at = 0; break; }
+                }
+              }
+            }
+            if (can_at) {
+              if (used_sh) { b->shexp_sg_buf = -1; b->shexp_raw_buf = -1; }
+              void *ia[] = {&OUT_at, &R_init, &SG_init, &rows, &os_at, &rs_init};
+              launch_t(b, K_SHEXP_INIT_F4, ((rows >> 2u) + 255u) / 256u, T, ia);
+              u32 ne_u = m->n_exp, tsz64 = 64u;
+              void *pa[] = {&b->ms_offs, &b->ms_wl, &b->ms_nwl, &ne_u, &tsz64};
+              launch_t(b, K_MOE_TILE_PACK, 1u, 1u, pa);
+              void *RT_at = b->arena + g->bufs[o_sum->c].off;
+              u32 rts_at = g->bufs[o_sum->c].stride, K_at = K;
+              void *ata[] = {&w0, &w1, &A, &OUT_at, &rows, &nb, &b->ms_list, &b->ms_offs,
+                             &b->ms_wl, &b->ms_nwl, &RT_at, &rts_at, &K_at, &qwn, &qsn, &xs, &os_at, &xdiv, &kind};
+              launch_t(b, K_GEMM_X8_ATF32_F16M, max_t64, (rows + 127u) / 128u, ata);
+              b->moe_atomic_done_buf = o_sum->b;
+            } else if (can_f16) {
               u32 bs_f16 = bs >> 1u;
               ta[12] = &bs_f16;
               b->moe_f16_buf = o->b;
@@ -7659,6 +7785,10 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         break;
       }
       case OP_MOE_SUM: {
+        if (b->moe_atomic_done_buf >= 0 && o->b == b->moe_atomic_done_buf) {
+          b->moe_atomic_done_buf = -1;
+          break;
+        }
         if (g->bufs[o->a].rows && T > g->bufs[o->a].rows)
           ie_die("OP_MOE_SUM: exp_down capped to %u rows (T=%u) without bit 113 scatter", g->bufs[o->a].rows, T);
         u32 K = o->nh;
@@ -8218,11 +8348,14 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
                      (use_saluki_pl_r10 || use_saluki_pl) && pl_g >= 253u && pl_g <= 256u ? 257u : pl_g, apl);
             } else {
               static int fa_v2 = -1;
-              if (fa_v2 < 0) { const char *e = getenv("IE_FA_V2"); fa_v2 = (e && *e) ? atoi(e) : 1; }
+              if (fa_v2 < 0) { const char *e = getenv("IE_FA_V2"); fa_v2 = (e && *e) ? atoi(e) : 3; }
               const int can_fa_v2 = fa_v2 > 0 && hd == 256u && b->kvb == 2u && !b->kvq4 && !b->kvq8 &&
                                     (qst & 15u) == 0u && (((uintptr_t)A) & 15u) == 0u &&
                                     (((uintptr_t)kc) & 15u) == 0u && (((uintptr_t)vc) & 15u) == 0u;
-              if (can_fa_v2 && fa_v2 == 1 && b->k[K_ATTN_FA_HD256_V2]) {
+              if (can_fa_v2 && fa_v2 == 3 && b->k[K_ATTN_FA_HD256_V3]) {
+                void *a13[] = {&A, &kc, &vc, &Bout, &pos, (void *)&hd, (void *)&nhd, (void *)&nkv, &GT, &gs, &qst, &ost, &gst, &TT, &Q, &oqst};
+                launch(b, K_ATTN_FA_HD256_V3, nkv * ((TT + 31u) / 32u) * (nhd / nkv), a13);
+              } else if (can_fa_v2 && fa_v2 == 1 && b->k[K_ATTN_FA_HD256_V2]) {
                 void *a13[] = {&A, &kc, &vc, &Bout, &pos, (void *)&hd, (void *)&nhd, (void *)&nkv, &GT, &gs, &qst, &ost, &gst, &TT, &Q, &oqst};
                 launch(b, K_ATTN_FA_HD256_V2, nkv * ntile * ((nhd / nkv + 7u) / 8u), a13);
               } else if (can_fa_v2 && fa_v2 == 2 && b->k[K_ATTN_FA_W8]) {
@@ -13032,6 +13165,24 @@ static u32 qwen4_moe_pf_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
   u32 eff_arg = eff, xs_arg = xs, qs_arg = qstr;
   void *ta[] = {&w0, &w1, &A, &MQ, &eff_arg, &nb, &b->ms_list, &b->ms_offs, &ns, &qwn, &qsn, &xs_arg, &qs_arg, &xdiv, &kind};
   tr_span(g, i, 2u);
+  static int gul_wl = -1;
+  if (gul_wl < 0) { const char *e = getenv("IE_X8_GUL_WL"); gul_wl = (e && *e) ? atoi(e) : 2; }
+  if (gul_wl > 0 && T >= 1024u && b->m->n_exp > 0u && b->m->n_exp <= 256u &&
+      T * K <= IE_MS_MAXP && b->ms_wl && b->ms_nwl && b->k[K_MOE_TILE_PACK]) {
+    const int use_w64 = (gul_wl == 2 && b->k[K_GEMM_X8_GUL_WL64_F16M]);
+    const int kwl = use_w64 ? K_GEMM_X8_GUL_WL64_F16M : K_GEMM_X8_GUL_WL32;
+    u32 tsz = use_w64 ? 64u : 32u;
+    const u32 max_t = (T * K) / tsz + b->m->n_exp;
+    if (b->k[kwl] && max_t <= 2048u) {
+      u32 ne_u = b->m->n_exp;
+      void *pa[] = {&b->ms_offs, &b->ms_wl, &b->ms_nwl, &ne_u, &tsz};
+      launch_t(b, K_MOE_TILE_PACK, 1u, 1u, pa);
+      void *wla[] = {&w0, &w1, &A, &MQ, &eff_arg, &nb, &b->ms_list, &b->ms_offs,
+                     &b->ms_wl, &b->ms_nwl, &qwn, &qsn, &xs_arg, &qs_arg, &xdiv, &kind};
+      launch_t(b, kwl, eff / 64u, max_t, wla);
+      return 2u;
+    }
+  }
   static int gul_f16m = -1;
   if (gul_f16m < 0) { const char *e = getenv("IE_X8_F16M"); gul_f16m = (e && *e) ? atoi(e) : 3; }
   static int gul_v2 = -1;
@@ -17163,6 +17314,8 @@ static void gpu_close(backend *bk) {
   if (b->ink_lc_count) H.Free(b->ink_lc_count);
   if (b->ms_packs) H.Free(b->ms_packs);
   if (b->ms_npacks) H.Free(b->ms_npacks);
+  if (b->ms_wl) H.Free(b->ms_wl);
+  if (b->ms_nwl) H.Free(b->ms_nwl);
   if (tr_f) fprintf(stderr, "trace: wrote %u launches in %u runs\n", tr_n, tr_call), fclose(tr_f), tr_f = NULL;
   if (tr_gpu) {
     fclose(tr_gpu), tr_gpu = NULL;

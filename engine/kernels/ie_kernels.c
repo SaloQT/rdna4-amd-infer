@@ -8801,6 +8801,338 @@ KERNEL ie_attn_fa_hd256_v2(const G float *q, const G kvt *kc, const G kvt *vc, G
   }
 }
 
+#if defined(__GFX11__) && !defined(IE_KV_Q4) && !defined(IE_KV_Q8) && !defined(IE_KV_F32)
+/* === Patch 15B: ie_attn_fa_hd256_v3 (Split-D 2-WG/CU nparts=1 hd=256 FA + L2 GQA Lockstep) === */
+typedef f16 fa15_h16 __attribute__((ext_vector_type(16)));
+typedef f16 fa15_h4  __attribute__((ext_vector_type(4)));
+typedef u32 fa15_u2  __attribute__((ext_vector_type(2)));
+
+static LDS struct {
+  union {
+    fa15_h16 k[32u][16u];            /* 16,384 B: K[tk][ch ^ (tk & 15)] */
+    float s_red[2u][4u][2u][8u][32u];/* 16,384 B: partial Q*K^T (lane-inner -> 0 bank conflicts) */
+    fa15_u2 v[256u][8u];             /* 16,384 B: transposed V[d][q4_swz*2 + sub] (4 f16s = u32x2) */
+    float ep[16u][256u];             /* 16,384 B: epilogue transpose (16 toks x 256 dims) */
+  } kv;                              /* 16,384 B */
+  f16 p[2u][16u][40u];               /*  2,560 B: P_f16[w_q][row][k] (stride 40 -> 0 bank conflicts) */
+  float alpha[2u][16u];              /*    128 B */
+  float l_inv[2u][16u];              /*    128 B */
+} fa15_lds __attribute__((aligned(16))); /* 19,200 B -> 3 WGs/CU LDS cap, 2 WGs/CU @ <=192v! */
+
+static inline __attribute__((always_inline)) float fa15_max16(float x) {
+  x = fa13_dpp_max(x);
+  x = __builtin_fmaxf(x, fa13_swz_f(x, 0x101F));
+  x = __builtin_fmaxf(x, fa13_swz_f(x, 0x201F));
+  return x;
+}
+static inline __attribute__((always_inline)) float fa15_sum16(float x) {
+  x += I2F(__builtin_amdgcn_update_dpp(F2I(x), F2I(x), 0xB1, 0xF, 0xF, false));
+  x += I2F(__builtin_amdgcn_update_dpp(F2I(x), F2I(x), 0x4E, 0xF, 0xF, false));
+  x += fa13_swz_f(x, 0x101F);
+  x += fa13_swz_f(x, 0x201F);
+  return x;
+}
+
+KERNEL ie_attn_fa_hd256_v3(const G float *q, const G kvt *kc, const G kvt *vc, G float *out, u32 pos0, u32 hd,
+                           u32 n_head, u32 n_kv, const G float *gate, u32 gstride, u32 qs, u32 os, u32 gs, u32 T,
+                           G u8 *qo, u32 oqs) {
+  (void)hd;
+  const u32 ga = n_head / n_kv;
+  const u32 n_tiles = (T + 31u) >> 5u;
+  /* L2 GQA Lockstep grid: gh varies fastest so all 8 Q-heads of (kv_h, tile_id) read same KV simultaneously! */
+  const u32 wid = wgid();
+  const u32 gh = wid % ga;
+  const u32 tmp = wid / ga;
+  const u32 raw_tile = tmp % n_tiles;
+  const u32 kv_h = tmp / n_tiles;
+  if (kv_h >= n_kv) return;
+  const u32 tile_id = n_tiles - 1u - raw_tile;
+  const u32 t0_blk = tile_id << 5u;
+  const u32 head = kv_h * ga + gh;
+
+  const u32 kv_stride = n_kv * 256u;
+  const u32 t0 = tid(), w = t0 >> 5u, l = lane(), h = l >> 4u, c = l & 15u;
+  const u32 w_q = w >> 2u, w_d = w & 3u;
+  const u32 q_row = t0_blk + 16u * w_q + c;
+
+  /* 1. Load Q into 32 VGPRs pre-scaled by (1/sqrt(256) * log2(e)) -> saves 3 muls/row in softmax! */
+  const float qscale = 0.0625f * 1.4426950408889634f;
+  fa15_h16 q_reg[4];
+  {
+    const u32 qt = q_row < T ? q_row : T - 1u;
+    const G f32x4 *p4 = (const G f32x4 *)((const G float *)((const G u8 *)q + (unsigned long)qt * qs)
+                                          + (unsigned long)head * 256u + 64u * w_d);
+#pragma unroll
+    for (u32 ds = 0u; ds < 4u; ds++) {
+      const f32x4 a0 = p4[4u * ds + 0u] * qscale;
+      const f32x4 a1 = p4[4u * ds + 1u] * qscale;
+      const f32x4 a2 = p4[4u * ds + 2u] * qscale;
+      const f32x4 a3 = p4[4u * ds + 3u] * qscale;
+      q_reg[ds] = (fa15_h16){
+          (f16)a0.x, (f16)a0.y, (f16)a0.z, (f16)a0.w,
+          (f16)a1.x, (f16)a1.y, (f16)a1.z, (f16)a1.w,
+          (f16)a2.x, (f16)a2.y, (f16)a2.z, (f16)a2.w,
+          (f16)a3.x, (f16)a3.y, (f16)a3.z, (f16)a3.w};
+    }
+  }
+
+  v8f o_reg[4];
+#pragma unroll
+  for (u32 di = 0u; di < 4u; di++) o_reg[di] = (v8f)(0.0f);
+
+  float m_row[2] = {-1e30f, -1e30f};
+  float l_row[2] = {0.0f, 0.0f};
+
+  const u32 max_pos = pos0 + (t0_blk + 31u < T ? (t0_blk + 31u) : (T - 1u));
+  const u32 k_end = max_pos + 1u;
+  const u32 k_tiles = (k_end + 31u) >> 5u;
+
+  const u32 k_tk0 = t0 >> 4u, k_ch = t0 & 15u;
+  const u32 v_tk0 = w << 2u;
+  const G kvt *kc_h = kc + (unsigned long)kv_h * 256u + k_ch * 16u;
+  const G kvt *vc_h = vc + (unsigned long)kv_h * 256u + l * 8u;
+
+  u32x4 kv_buf[4];
+#define FA15_FETCH_K(kb_)                                                                         \
+  do {                                                                                            \
+    const u32 _r0 = ((kb_) + k_tk0 < k_end) ? ((kb_) + k_tk0) : 0u;                               \
+    const u32 _r1 = ((kb_) + k_tk0 + 16u < k_end) ? ((kb_) + k_tk0 + 16u) : 0u;                   \
+    const G u32x4 *_p0 = (const G u32x4 *)(kc_h + (unsigned long)_r0 * kv_stride);                \
+    const G u32x4 *_p1 = (const G u32x4 *)(kc_h + (unsigned long)_r1 * kv_stride);                \
+    kv_buf[0] = _p0[0]; kv_buf[1] = _p0[1];                                                       \
+    kv_buf[2] = _p1[0]; kv_buf[3] = _p1[1];                                                       \
+  } while (0)
+#define FA15_STORE_K()                                                                            \
+  do {                                                                                            \
+    LDSP u32x4 *_d0 = (LDSP u32x4 *)&fa15_lds.kv.k[k_tk0][k_ch ^ k_tk0];                          \
+    LDSP u32x4 *_d1 = (LDSP u32x4 *)&fa15_lds.kv.k[k_tk0 + 16u][k_ch ^ k_tk0];                    \
+    _d0[0] = kv_buf[0]; _d0[1] = kv_buf[1];                                                       \
+    _d1[0] = kv_buf[2]; _d1[1] = kv_buf[3];                                                       \
+  } while (0)
+
+  FA15_FETCH_K(0u);
+  FA15_STORE_K();
+  lbarrier();
+
+  for (u32 kt = 0u; kt < k_tiles; kt++) {
+    const u32 kb = kt << 5u;
+    const int more = (kt + 1u < k_tiles);
+
+    /* 1. Issue V(kb) loads into shared kv_buf[0..3] overlapped behind Q*K^T WMMAs! */
+#pragma unroll
+    for (u32 vi = 0u; vi < 4u; vi++) {
+      const u32 vp = kb + v_tk0 + vi;
+      const u32 vr = (vp < k_end) ? vp : 0u;
+      kv_buf[vi] = *(const G u32x4 *)(vc_h + (unsigned long)vr * kv_stride);
+    }
+
+    /* 2. Q * K^T (8 native gfx11 WMMAs, ping-pong bk0/bk1 -> 0 cold LDS stalls!) */
+    __builtin_amdgcn_s_setprio(1);
+    v8f s0 = (v8f)(0.0f), s1 = (v8f)(0.0f);
+    {
+      u32 ck = c;
+      __asm__ volatile("" : "+v"(ck));
+      fa15_h16 bk0 = fa15_lds.kv.k[ck][(4u * w_d) ^ ck];
+      __asm__ volatile("" : "+v"(bk0));
+#pragma unroll
+      for (u32 ds = 0u; ds < 4u; ds++) {
+        fa15_h16 bk1 = fa15_lds.kv.k[16u + ck][(4u * w_d + ds) ^ ck];
+        __asm__ volatile("" : "+v"(bk1));
+        s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[ds], bk0, s0);
+        __asm__ volatile("" : "+v"(s0));
+        if (ds + 1u < 4u) {
+          bk0 = fa15_lds.kv.k[ck][(4u * w_d + ds + 1u) ^ ck];
+          __asm__ volatile("" : "+v"(bk0));
+        }
+        s1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[ds], bk1, s1);
+        __asm__ volatile("" : "+v"(s1));
+      }
+    }
+    __builtin_amdgcn_s_setprio(0);
+
+    /* 3. Reduce S across 4 w_d waves via lane-inner s_red (0 bank conflicts!) */
+    lbarrier();
+#pragma unroll
+    for (u32 v = 0u; v < 8u; v++) {
+      fa15_lds.kv.s_red[w_q][w_d][0][v][l] = s0[v];
+      fa15_lds.kv.s_red[w_q][w_d][1][v][l] = s1[v];
+    }
+    lbarrier();
+
+    /* 4. 4x-parallelized branchless softmax (only 4 Q-rows/wave, pre-scaled by log2e!) */
+    const u32 k0_pos = kb + c, k1_pos = kb + 16u + c;
+#pragma unroll
+    for (u32 iv = 0u; iv < 2u; iv++) {
+      const u32 v = 2u * w_d + iv;
+      const u32 r_loc = 2u * v + h;
+      const u32 q_pos = pos0 + t0_blk + 16u * w_q + r_loc;
+      float sv0 = fa15_lds.kv.s_red[w_q][0][0][v][l] + fa15_lds.kv.s_red[w_q][1][0][v][l] +
+                  fa15_lds.kv.s_red[w_q][2][0][v][l] + fa15_lds.kv.s_red[w_q][3][0][v][l];
+      float sv1 = fa15_lds.kv.s_red[w_q][0][1][v][l] + fa15_lds.kv.s_red[w_q][1][1][v][l] +
+                  fa15_lds.kv.s_red[w_q][2][1][v][l] + fa15_lds.kv.s_red[w_q][3][1][v][l];
+      const int v0 = (k0_pos <= q_pos && k0_pos < k_end);
+      const int v1 = (k1_pos <= q_pos && k1_pos < k_end);
+      if (!v0) sv0 = -1e30f;
+      if (!v1) sv1 = -1e30f;
+      const float rmax = fa15_max16(__builtin_fmaxf(sv0, sv1));
+      const float m_new = __builtin_fmaxf(m_row[iv], rmax);
+      const float alp = fa13_exp2f(m_row[iv] - m_new);
+      const float e0 = fa13_exp2f(sv0 - m_new);
+      const float e1 = fa13_exp2f(sv1 - m_new);
+      const float p0 = v0 ? e0 : 0.0f;
+      const float p1 = v1 ? e1 : 0.0f;
+      l_row[iv] = l_row[iv] * alp + (p0 + p1);
+      m_row[iv] = m_new;
+      fa15_lds.p[w_q][r_loc][c] = (f16)p0;
+      fa15_lds.p[w_q][r_loc][16u + c] = (f16)p1;
+      if (c == 0u) fa15_lds.alpha[w_q][r_loc] = alp;
+    }
+
+    /* 5. Store transposed V(kb) into kv.v via v_perm_b32 (16 perms + 8 ds_store_b64!), then prefetch K! */
+    lbarrier();
+    {
+      const u32 q4 = w >> 1u, sub = w & 1u;
+#pragma unroll
+      for (u32 p = 0u; p < 4u; p++) {
+        const u32 b0 = kv_buf[0][p], b1 = kv_buf[1][p], b2 = kv_buf[2][p], b3 = kv_buf[3][p];
+        const u32 d0 = l * 8u + 2u * p;
+        const u32 d1 = d0 + 1u;
+        const u32 swz0 = (d0 & 3u) ^ ((d0 >> 3u) & 3u);
+        const u32 swz1 = (d1 & 3u) ^ ((d1 >> 3u) & 3u);
+        fa15_lds.kv.v[d0][((q4 ^ swz0) << 1u) | sub] = (fa15_u2){
+            __builtin_amdgcn_perm(b1, b0, 0x05040100u),
+            __builtin_amdgcn_perm(b3, b2, 0x05040100u)};
+        fa15_lds.kv.v[d1][((q4 ^ swz1) << 1u) | sub] = (fa15_u2){
+            __builtin_amdgcn_perm(b1, b0, 0x07060302u),
+            __builtin_amdgcn_perm(b3, b2, 0x07060302u)};
+      }
+    }
+    if (more) FA15_FETCH_K(kb + 32u);
+    lbarrier();
+
+    /* 6. Single-ballot guarded rescale (0 cndmasks!) + ping-pong P * V (8 WMMAs, 0 cold LDS waits!) */
+    __builtin_amdgcn_s_setprio(1);
+    {
+      float alps[8];
+      u32 any_r = 0u;
+#pragma unroll
+      for (u32 v = 0u; v < 8u; v++) {
+        alps[v] = fa15_lds.alpha[w_q][2u * v + h];
+        any_r |= (alps[v] != 1.0f);
+      }
+      if (__builtin_expect(__builtin_amdgcn_ballot_w32(any_r) != 0u, 0)) {
+#pragma unroll
+        for (u32 v = 0u; v < 8u; v++) {
+          const float a = alps[v];
+          o_reg[0][v] *= a; o_reg[1][v] *= a;
+          o_reg[2][v] *= a; o_reg[3][v] *= a;
+        }
+      }
+    }
+    {
+      u32 ck2 = c;
+      __asm__ volatile("" : "+v"(ck2));
+      const u32 d0 = 64u * w_d + ck2, d1 = d0 + 16u, d2 = d0 + 32u, d3 = d0 + 48u;
+      const u32 s0 = (d0 & 3u) ^ ((d0 >> 3u) & 3u);
+      const u32 s1 = (d1 & 3u) ^ ((d1 >> 3u) & 3u);
+      const u32 s2 = (d2 & 3u) ^ ((d2 >> 3u) & 3u);
+      const u32 s3 = (d3 & 3u) ^ ((d3 >> 3u) & 3u);
+#define FA15_LOAD_V(dst_, d_, sw_, lo_, hi_) do { \
+      u32x4 _va[2] = { *(const LDSP u32x4 *)&fa15_lds.kv.v[(d_)][((lo_) ^ (sw_)) << 1u], \
+                       *(const LDSP u32x4 *)&fa15_lds.kv.v[(d_)][((hi_) ^ (sw_)) << 1u] }; \
+      (dst_) = __builtin_bit_cast(fa15_h16, _va); \
+      __asm__ volatile("" : "+v"(dst_)); \
+    } while (0)
+
+      const fa15_h16 pa0 = *(const LDSP fa15_h16 *)&fa15_lds.p[w_q][ck2][0u];
+      fa15_h16 bv0, bv1;
+      FA15_LOAD_V(bv0, d0, s0, 0u, 1u);
+      FA15_LOAD_V(bv1, d1, s1, 0u, 1u);
+      o_reg[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv0, o_reg[0]);
+      __asm__ volatile("" : "+v"(o_reg[0]));
+      FA15_LOAD_V(bv0, d2, s2, 0u, 1u);
+      o_reg[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv1, o_reg[1]);
+      __asm__ volatile("" : "+v"(o_reg[1]));
+      FA15_LOAD_V(bv1, d3, s3, 0u, 1u);
+      o_reg[2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv0, o_reg[2]);
+      __asm__ volatile("" : "+v"(o_reg[2]));
+      const fa15_h16 pa1 = *(const LDSP fa15_h16 *)&fa15_lds.p[w_q][ck2][16u];
+      FA15_LOAD_V(bv0, d0, s0, 2u, 3u);
+      o_reg[3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv1, o_reg[3]);
+      __asm__ volatile("" : "+v"(o_reg[3]));
+
+      FA15_LOAD_V(bv1, d1, s1, 2u, 3u);
+      o_reg[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv0, o_reg[0]);
+      __asm__ volatile("" : "+v"(o_reg[0]));
+      FA15_LOAD_V(bv0, d2, s2, 2u, 3u);
+      o_reg[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv1, o_reg[1]);
+      __asm__ volatile("" : "+v"(o_reg[1]));
+      FA15_LOAD_V(bv1, d3, s3, 2u, 3u);
+      o_reg[2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv0, o_reg[2]);
+      __asm__ volatile("" : "+v"(o_reg[2]));
+      o_reg[3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv1, o_reg[3]);
+      __asm__ volatile("" : "+v"(o_reg[3]));
+#undef FA15_LOAD_V
+    }
+    __builtin_amdgcn_s_setprio(0);
+
+    if (more) {
+      lbarrier();
+      FA15_STORE_K();
+      lbarrier();
+    }
+  }
+#undef FA15_FETCH_K
+#undef FA15_STORE_K
+
+  /* 7. Finalize: reduce l_row ONCE via sum16, write gated out and/or fused Q8_0 qo */
+  const float l0_tot = fa15_sum16(l_row[0]);
+  const float l1_tot = fa15_sum16(l_row[1]);
+  if (c == 0u) {
+    fa15_lds.l_inv[w_q][2u * (2u * w_d + 0u) + h] = l0_tot > 0.0f ? (1.0f / l0_tot) : 0.0f;
+    fa15_lds.l_inv[w_q][2u * (2u * w_d + 1u) + h] = l1_tot > 0.0f ? (1.0f / l1_tot) : 0.0f;
+  }
+  lbarrier();
+
+  const u32 q_nb = (n_head * 256u) >> 5u;
+  const u32 b_base = head * 8u;
+#pragma unroll
+  for (u32 qb = 0u; qb < 2u; qb++) {
+    const u32 r_base = t0_blk + 16u * qb;
+    if (r_base >= T) break;
+    const u32 nr = (T - r_base < 16u) ? (T - r_base) : 16u;
+    if (qb > 0u) lbarrier();
+    if (w_q == qb) {
+#pragma unroll
+      for (u32 v = 0u; v < 8u; v++) {
+        const u32 r_loc = 2u * v + h;
+        const float inv = fa15_lds.l_inv[qb][r_loc];
+#pragma unroll
+        for (u32 di = 0u; di < 4u; di++) {
+          fa15_lds.kv.ep[r_loc][64u * w_d + 16u * di + c] = o_reg[di][v] * inv;
+        }
+      }
+    }
+    lbarrier();
+    for (u32 r_loc = 0u; r_loc < nr; r_loc++) {
+      const u32 tok = r_base + r_loc;
+      const u32 d = w * 32u + l;
+      float val = fa15_lds.kv.ep[r_loc][d];
+      if (gate) {
+        const G float *gp = (const G float *)((const G u8 *)gate + (unsigned long)tok * gs)
+                            + (unsigned long)head * gstride;
+        val *= fa13_fast_sig(gp[d]);
+      }
+      if (out) {
+        G float *op = (G float *)((G u8 *)out + (unsigned long)tok * os) + (unsigned long)head * 256u;
+        op[d] = val;
+      }
+      if (qo) quant_wave(val, b_base + w, qo + (unsigned long)tok * oqs, q_nb);
+    }
+  }
+}
+#endif
+
 /* --- Kernel 2: ie_attn_fa_w8 (nparts=2, 192v/w=8 = 2 WGs/CU!, 32,768 B XOR-swizzled LDS, 2 lbarriers!) --- */
 static LDS f16 faw8_k[32u * 256u];     /* 16,384 B */
 static LDS f16 faw8_vt[128u * 32u];    /*  8,192 B */
