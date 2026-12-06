@@ -1198,22 +1198,27 @@ static uint32_t dd_tree(const float *uv, const uint32_t *ci, uint32_t K, uint32_
  * Falls back to unary dd_tree() when !m->df->has_sel or hp == NULL or IE_DFLASH_SEL=0. */
 static uint32_t dd_tree_sel(const model *m, const float *uv, const uint32_t *ci, const float *hp, uint32_t ss,
                             uint32_t K, uint32_t rows, uint32_t B, float pmin, uint32_t tP,
-                            uint32_t *tok, uint8_t *par, const float *vc, float td) {
+                            uint32_t *tok, uint8_t *par, const float *vc, float td, int greedy, float *ea_out) {
   static int nosel_env = -1, dbg_left = -1;
-  static float temp_env = -1.0f;
+  static float temp_env = -2.0f;
   if (nosel_env < 0) nosel_env = getenv("IE_DFLASH_SEL") && getenv("IE_DFLASH_SEL")[0] == '0';
-  if (temp_env < 0.0f) {
+  if (temp_env < -1.0f) {
     const char *te = getenv("IE_TREE_TEMP");
-    temp_env = te && *te ? (float)atof(te) : 1.0f;
-    if (!(temp_env > 0.0f)) temp_env = 1.0f;
+    temp_env = (te && *te) ? (float)atof(te) : 0.0f;
+    if (temp_env < 0.0f) temp_env = 0.0f;
   }
   if (dbg_left < 0) dbg_left = (getenv("IE_TREE_DEBUG") && getenv("IE_TREE_DEBUG")[0] != '0') ? 8 : 0;
   const dflash *df = m->df;
-  if (nosel_env || !df || !df->has_sel || !hp || !rows || K > 64u || df->rank > 128u)
-    return dd_tree(uv, ci, K, rows, B, pmin, tP, tok, par, vc, td);
+  if (nosel_env || !df || !df->has_sel || !hp || !rows || K > 64u || df->rank > 128u) {
+    const uint32_t no_fb = dd_tree(uv, ci, K, rows, B, pmin, tP, tok, par, vc, td);
+    if (ea_out) *ea_out = 1.0f + 0.55f * (float)(no_fb > 1u ? no_fb - 1u : 0u);
+    return no_fb;
+  }
 
   const uint32_t R = df->rank, M = K < 16u ? K : 16u;
-  const float inv_t = 1.0f / temp_env;
+  /* Parallel-masked DFlash2 softmax underestimates greedy argmax survival at T=1.0; calibrate greedy default to 0.72 */
+  const float eff_temp = temp_env > 0.0f ? temp_env : (greedy ? 0.72f : 1.0f);
+  const float inv_t = 1.0f / eff_temp;
   /* Lazy per-row successor codebook cache: only filled for depths actually expanded (<= rows) */
   static float sc_cache[16][64][128];
   uint8_t row_ready[16] = {0};
@@ -1278,20 +1283,94 @@ static uint32_t dd_tree_sel(const model *m, const float *uv, const uint32_t *ci,
     tok[i] = ntok[x];
     par[i] = (uint8_t)(x ? idx[npar[x]] : 0u);
   }
+  float ea_tot = 1.0f;
+  for (uint32_t i = 1; i < no; i++) ea_tot += np[order[i]];
+  if (ea_out) *ea_out = ea_tot;
   if (dbg_left > 0) {
     dbg_left--;
-    float ea = 1.0f;
     int ch = 1;
-    for (uint32_t i = 1; i < no; i++) {
-      ea += np[order[i]];
+    for (uint32_t i = 1; i < no; i++)
       if (par[i] != i - 1u) ch = 0;
-    }
-    fprintf(stderr, "dd_tree_sel: n=%u chain=%d E[AL]=%.2f nodes:", no, ch, ea);
+    fprintf(stderr, "dd_tree_sel: n=%u chain=%d T=%.2f E[AL]=%.2f nodes:", no, ch, eff_temp, ea_tot);
     for (uint32_t i = 1; i < no; i++)
       fprintf(stderr, " [%u:p%u/d%u/%.2f]", i, par[i], ndep[order[i]], np[order[i]]);
     fprintf(stderr, "\n");
   }
   return no;
+}
+/* Graft a SAM suffix continuation sam_ld[1..sam_nl] (match length sam_ml) into a DDTree (tok[0..*tn-1], par[0..*tn-1])
+ * while preserving par[i] < i, depth <= 15, zero duplicate siblings, and total nodes <= B_eff + 1 (<= 16).
+ * Only appends nodes when either:
+ *   (a) agreed extension (matched >= 2 on an existing tree path, extending past df_n=7 up to depth 15!), or
+ *   (b) strong suffix fallback branch (sam_ml >= 5) within remaining budget.
+ * Returns number of newly grafted nodes. */
+static uint32_t dd_tree_graft_sam(uint32_t *tok, uint8_t *par, uint32_t *tn_io, uint32_t B_eff,
+                                  const uint32_t *sam_ld, uint32_t sam_nl, uint32_t sam_ml,
+                                  const float *vc, float td, float base_ea) {
+  static int graft_env = -1;
+  static uint32_t graft_ml = 3u;
+  if (graft_env < 0) {
+    const char *e = getenv("IE_SAM_TREE_GRAFT");
+    graft_env = !(e && e[0] == '0');
+    if (getenv("IE_SAM_GRAFT_ML")) graft_ml = (uint32_t)atoi(getenv("IE_SAM_GRAFT_ML"));
+  }
+  uint32_t tn = *tn_io;
+  const uint32_t max_n = (B_eff + 1u < 16u) ? (B_eff + 1u) : 16u;
+  if (sam_nl > 15u) sam_nl = 15u;
+  if (!graft_env || sam_nl < 2u || sam_ml < graft_ml || tn < 1u || tn >= max_n) return 0u;
+
+  /* Walk existing tree from root 0 matching sam_ld[1..sam_nl] */
+  uint32_t cur = 0u, matched = 0u;
+  while (matched < sam_nl) {
+    const uint32_t want = sam_ld[matched + 1u];
+    uint32_t hit = 0u;
+    for (uint32_t y = cur + 1u; y < tn; y++) {
+      if (par[y] == cur && tok[y] == want) { hit = y; break; }
+    }
+    if (!hit) break;
+    cur = hit;
+    matched++;
+  }
+  if (matched >= sam_nl) return 0u;
+
+  /* Require either >= 2 agreed prefix tokens (high-confidence extension) or sam_ml >= 5 (strong suffix fallback) */
+  if (matched < 2u && sam_ml < 5u) return 0u;
+
+  /* Estimate path probability of each grafted node and pick best count under (base_ea + dE) / (td + vc[n-1]) */
+  const uint32_t avail = max_n - tn;
+  const uint32_t rem = sam_nl - matched;
+  uint32_t cap = rem < avail ? rem : avail;
+  if (matched < 2u && cap > 4u) cap = 4u; /* keep unconfirmed fallback branch lean */
+
+  const float p_cur = (matched >= 2u)
+                          ? (sam_ml >= 8u ? 0.90f : 0.80f)
+                          : (sam_ml >= 8u ? 0.55f : 0.40f);
+  const float p_step = (matched >= 2u)
+                           ? (sam_ml >= 8u ? 0.92f : 0.85f)
+                           : 0.75f;
+
+  uint32_t take = cap;
+  if (vc) {
+    float best_r = base_ea / (td + vc[tn - 1u]);
+    float ea = base_ea;
+    uint32_t best_k = 0u;
+    float pk = p_cur;
+    for (uint32_t k = 1u; k <= cap; k++) {
+      ea += pk;
+      const float r = ea / (td + vc[tn + k - 1u]);
+      if (r > best_r) { best_r = r; best_k = k; }
+      pk *= p_step;
+    }
+    take = best_k;
+  }
+  for (uint32_t k = 0u; k < take; k++) {
+    tok[tn] = sam_ld[matched + 1u + k];
+    par[tn] = (uint8_t)cur;
+    cur = tn;
+    tn++;
+  }
+  *tn_io = tn;
+  return take;
 }
 
 /* ---- Batched Probability-Guided MTP Tree Speculation + Free Suffix Lookup ----
@@ -2127,9 +2206,9 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
    * a DFlash draft in the same units (default 4.9) */
   static const float tr_vc_ms[16] = {9.8f, 10.9f, 11.4f, 11.6f, 12.0f, 12.2f, 12.7f, 12.9f,
                                      14.1f, 14.5f, 14.5f, 14.7f, 16.2f, 17.1f, 17.3f, 17.6f};
-  /* Qwen4-35B-A3B MoE verify times on gfx1151 (T=1..8 xt8/1xKV fast path, T=9..16 xt16/2xKV + MoE saturation) */
-  static const float tr_vc_q4[16] = {18.5f, 21.2f, 23.8f, 26.3f, 28.7f, 31.0f, 33.2f, 35.3f,
-                                     40.5f, 42.2f, 43.8f, 45.3f, 46.7f, 48.0f, 49.2f, 50.3f};
+  /* Qwen4-35B-A3B MoE DDTree verify times on gfx1151 (7f80900 cliff-free T=1..16 + shared-expert sibling slope) */
+  static const float tr_vc_q4[16] = {18.5f, 24.5f, 27.3f, 29.0f, 30.8f, 32.5f, 34.0f, 35.4f,
+                                     38.6f, 40.4f, 41.7f, 43.0f, 44.3f, 45.5f, 46.6f, 47.7f};
   const float *tr_vc = getenv("IE_TREE_COST") && getenv("IE_TREE_COST")[0] == '0'
                            ? NULL
                            : (m->arch == ARCH_QWEN4 ? tr_vc_q4 : tr_vc_ms);
@@ -2147,7 +2226,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
     if (i == 16u) tr_vc = tr_vc_env;
     else fprintf(stderr, "IE_TREE_VC: 16 comma separated times needed; the built-in ones are used\n");
   }
-  const float tr_td = getenv("IE_TREE_TD") ? (float)atof(getenv("IE_TREE_TD")) : (m->arch == ARCH_QWEN4 ? 1.6f : 4.9f);
+  const float tr_td = getenv("IE_TREE_TD") ? (float)atof(getenv("IE_TREE_TD")) : (m->arch == ARCH_QWEN4 ? 2.4f : 4.9f);
   uint32_t tree_n = 0, tr_steps = 0;
   uint8_t tpar[16], tpath[16];
   mtp_qdist qnode[16];
@@ -2190,7 +2269,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
   double fs_step_tok = 0.0, fs_step_ms = 0.0;
   uint32_t ds_prob_nd = 0u;
   /* R31/R71 O(1) CPU Suffix Automaton pre-check + persistent 2-tier 256K prompt SAM (promoted default 1; =0 opts out) */
-  static int sam_env = -1, sam_pre_env = -1, sam_persist_env = -1;
+  static int sam_env = -1, sam_pre_env = -1, sam_persist_env = -1, sam_max_explicit = 0;
   static uint32_t sam_min_ml = 12u, sam_hi_temp_ml = 14u, sam_prompt_ml = 12u, sam_min_draft = 4u, sam_max_draft = 7u;
   static float sam_max_temp = 0.3f;
   if (sam_env < 0) {
@@ -2204,7 +2283,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
     if (getenv("IE_SAM_HI_TEMP_ML")) sam_hi_temp_ml = (uint32_t)atoi(getenv("IE_SAM_HI_TEMP_ML"));
     if (getenv("IE_SAM_PROMPT_ML")) sam_prompt_ml = (uint32_t)atoi(getenv("IE_SAM_PROMPT_ML"));
     if (getenv("IE_SAM_MIN_DRAFT")) sam_min_draft = (uint32_t)atoi(getenv("IE_SAM_MIN_DRAFT"));
-    if (getenv("IE_SAM_MAX_DRAFT")) sam_max_draft = (uint32_t)atoi(getenv("IE_SAM_MAX_DRAFT"));
+    if (getenv("IE_SAM_MAX_DRAFT")) sam_max_draft = (uint32_t)atoi(getenv("IE_SAM_MAX_DRAFT")), sam_max_explicit = 1;
     if (getenv("IE_SAM_MAX_TEMP")) sam_max_temp = (float)atof(getenv("IE_SAM_MAX_TEMP"));
   }
   const int sam_only = !dsm && !dfm && g->mtp_h < 0;
@@ -2650,26 +2729,32 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
           fclose(fm);
         }
       }
-      if (sam_on && lk_on && sam_pre_env) {
+      uint32_t df_sam_ml = 0u, df_sam_nl = 0u, df_sam_ld[16];
+      if (sam_on && lk_on) {
         const uint32_t room = g->n_ctx > P + 1u ? g->n_ctx - P - 1u : 0u;
         const uint32_t sam_cap = lk_max < room ? lk_max : room;
-        uint32_t sam_ml = 0u, sam_ld[16];
         int sam_from_t1 = 0;
-        const uint32_t sam_nl = sam_cap > 0u
-            ? (sam_p ? psam_query(sam_p, out, n, n_prompt, sam_cap, sam_ld, &sam_ml, &sam_from_t1)
-                     : sam_query(&sam, out, n, sam_cap, sam_ld, &sam_ml))
+        df_sam_nl = sam_cap > 0u
+            ? (sam_p ? psam_query(sam_p, out, n, n_prompt, sam_cap, df_sam_ld, &df_sam_ml, &sam_from_t1)
+                     : sam_query(&sam, out, n, sam_cap, df_sam_ld, &df_sam_ml))
             : 0u;
-        uint32_t min_ml = (sp && sp->temp > sam_max_temp) ? sam_hi_temp_ml : sam_min_ml;
-        if (sam_from_t1 && n_prompt >= 65536u && sam_prompt_ml < min_ml)
-          min_ml = (sp && sp->temp > sam_max_temp) ? (sam_prompt_ml + 2u) : sam_prompt_ml;
-        if (sam_nl >= sam_min_draft && sam_ml >= min_ml) {
-          nd = sam_nl < sam_max_draft ? sam_nl : sam_max_draft;
-          for (uint32_t j = 1u; j <= nd; j++) d[j] = sam_ld[j];
-          tree_n = 0u;
-          memset(qnode, 0, sizeof qnode);
-          lk_n++, sam_skip_n++;
-          if (sam_from_t1) sam_t1_hits++;
-          goto verify;
+        if (sam_pre_env) {
+          uint32_t min_ml = (sp && sp->temp > sam_max_temp) ? sam_hi_temp_ml : sam_min_ml;
+          if (sam_from_t1 && n_prompt >= 65536u && sam_prompt_ml < min_ml)
+            min_ml = (sp && sp->temp > sam_max_temp) ? (sam_prompt_ml + 2u) : sam_prompt_ml;
+          if (df_sam_nl >= sam_min_draft && df_sam_ml >= min_ml) {
+            uint32_t smax = sam_max_draft;
+            if (m->arch == ARCH_QWEN4 && !sam_max_explicit)
+              smax = df_sam_ml >= 16u ? 15u : 12u;
+            if (smax > sam_cap) smax = sam_cap;
+            nd = df_sam_nl < smax ? df_sam_nl : smax;
+            for (uint32_t j = 1u; j <= nd; j++) d[j] = df_sam_ld[j];
+            tree_n = 0u;
+            memset(qnode, 0, sizeof qnode);
+            lk_n++, sam_skip_n++;
+            if (sam_from_t1) sam_t1_hits++;
+            goto verify;
+          }
         }
       }
       nd = df_draft(b, m, g, sp, tP, P, df_n, d, df_pmin);
@@ -2697,8 +2782,9 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
         }
       }
       if (lk_on && nd >= lk_agree) { /* the prompt lookup, as with the MTP chain: (a) replaces, (b) extends the drafts */
-        uint32_t ml = 0, ld[16];
-        const uint32_t nl = lookup_draft(out, n, lk_max, ld, &ml);
+        uint32_t ml = sam_on ? df_sam_ml : 0u, ld[16];
+        const uint32_t nl = sam_on ? (memcpy(ld, df_sam_ld, sizeof ld), df_sam_nl)
+                                   : lookup_draft(out, n, lk_max, ld, &ml);
         if (nl > lk_agree && ml >= lk_min && !memcmp(d + 1, ld + 1, lk_agree * sizeof *d)) {
           if ((ml >= lk_long && nl >= nd) || (nl > nd && !memcmp(d + 1, ld + 1, nd * sizeof *d))) {
             for (uint32_t j = 1; j <= nl; j++) d[j] = ld[j];
@@ -2706,14 +2792,19 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
           }
         }
       }
-      if (tr_on && lk_n == lk0) { /* Selector-aware DDTree (with zero-overhead pure-chain fast path) */
+      if (tr_on && lk_n == lk0) { /* Selector-aware DDTree + SAM hybrid graft (with zero-overhead pure-chain fast path) */
         const uint32_t room = g->n_ctx > P + 1u ? g->n_ctx - P - 1u : 0u;
         const uint32_t B_eff = tr_B < room ? tr_B : room;
         if (B_eff > 0u) {
           uint32_t ttok[16];
           const uint32_t sel_ss = g->df_sel >= 0 ? g->bufs[g->df_sel].stride / 4u : 0u;
-          const uint32_t tn = dd_tree_sel(m, sp->cv, sp->ci, m->df->has_sel ? g_df_hp : NULL, sel_ss,
-                                          m->df->top_k, df_n, B_eff, tr_pmin, tP, ttok, tpar, tr_vc, tr_td);
+          float base_ea = 1.0f;
+          uint32_t tn = dd_tree_sel(m, sp->cv, sp->ci, m->df->has_sel ? g_df_hp : NULL, sel_ss,
+                                    m->df->top_k, df_n, B_eff, tr_pmin, tP, ttok, tpar, tr_vc, tr_td,
+                                    !do_samp, &base_ea);
+          if (df_sam_nl >= 2u && tn >= 1u && tn <= B_eff) {
+            dd_tree_graft_sam(ttok, tpar, &tn, B_eff, df_sam_ld, df_sam_nl, df_sam_ml, tr_vc, tr_td, base_ea);
+          }
           if (tn > 1u) {
             int is_chain = 1;
             for (uint32_t j = 1u; j < tn; j++)
