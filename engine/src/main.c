@@ -11,7 +11,9 @@
 #include "gguf.h"
 #include "gen.h"
 #include "model.h"
-
+#ifdef IE_RUN_VISION
+#include "vision.h"
+#endif
 static void usage(void) {
   fprintf(stderr,
           "usage: ie-run MODEL.gguf [--backend cpu|gpu] [--tokens 1,2,3] [--n 32] [--ctx N]\n"
@@ -29,7 +31,8 @@ static void usage(void) {
           "             Inkling-2, else 512; IE_CHUNK overrides)\n"
           "  --temp T [--top-k K] [--top-p P] [--seed S]: sampling (default: greedy)\n"
           "  --kld-save FILE: with --ppl (GPU), write the log probabilities of every scored position (the reference);\n"
-          "  --kld FILE: with --ppl (GPU), the KL divergence of each scored position from FILE's (same prompt and first)\n");
+          "  --kld FILE: with --ppl (GPU), the KL divergence of each scored position from FILE's (same prompt and first)\n"
+          "  --mmproj FILE --image FILE [--image-pad-id ID]: vision input (expands each image_pad token in --tokens)\n");
   exit(2);
 }
 
@@ -40,6 +43,10 @@ int main(int argc, char **argv) {
   uint64_t seed = 1;
   const char *path = NULL, *be = "cpu", *toks = "1", *dump = NULL, *hsaco = "build/ie_kernels.hsaco", *tfile = NULL;
   const char *kld_save = NULL, *kld_base = NULL;
+  const char *mmproj_path = NULL;
+  const char *img_paths[16];
+  uint32_t n_img_args = 0;
+  int64_t img_pad_override = -1;
   int n_gen = 32, info = 0, ppl = 0, stop = 0;
   uint32_t ppl_first = 0;
   uint32_t n_ctx = 0;
@@ -67,6 +74,11 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--ppl-first") && i + 1 < argc) ppl_first = (uint32_t)atoi(argv[++i]);
     else if (!strcmp(argv[i], "--kld-save") && i + 1 < argc) kld_save = argv[++i];
     else if (!strcmp(argv[i], "--kld") && i + 1 < argc) kld_base = argv[++i];
+    else if (!strcmp(argv[i], "--mmproj") && i + 1 < argc) mmproj_path = argv[++i];
+    else if (!strcmp(argv[i], "--image") && i + 1 < argc) {
+      if (n_img_args >= 16u) ie_die("--image: at most 16 images");
+      img_paths[n_img_args++] = argv[++i];
+    } else if (!strcmp(argv[i], "--image-pad-id") && i + 1 < argc) img_pad_override = atoll(argv[++i]);
     else if (argv[i][0] != '-' && !path) path = argv[i];
     else usage();
   }
@@ -163,6 +175,73 @@ int main(int argc, char **argv) {
       synth_pos = (uint32_t)strtoul(spe, NULL, 10);
     }
   }
+  if ((mmproj_path != NULL) != (n_img_args > 0u)) {
+    if (n_img_args > 0u) ie_die("--image requires --mmproj FILE");
+  }
+#ifndef IE_RUN_VISION
+  if (mmproj_path || n_img_args) ie_die("--mmproj/--image requires building ie-run with -DIE_RUN_VISION (make build/ie-run)");
+#endif
+  /* Defer n_ctx finalize until after vision image token expansion (below) when images are present. */
+  uint32_t n_imgs = 0;
+  gen_img *gimgs = NULL;
+#ifdef IE_RUN_VISION
+  vision_ctx *vc = NULL;
+  vision_emb *vembs = NULL;
+  if (mmproj_path && n_img_args > 0u) {
+    /* Encode on GPU when backend is gpu (gpu_stream_init already initialized HIP), else CPU. */
+    vc = vision_open(mmproj_path, !strcmp(be, "gpu") ? hsaco : NULL, m.dim);
+    vembs = calloc(n_img_args, sizeof *vembs);
+    gimgs = calloc(n_img_args, sizeof *gimgs);
+    if (!vembs || !gimgs) ie_die("ie-run: out of memory");
+    for (uint32_t k = 0; k < n_img_args; k++) {
+      char url_buf[1200], verr[256] = "";
+      const char *url = img_paths[k];
+      if (strncmp(url, "data:", 5) != 0 && strncmp(url, "file://", 7) != 0) {
+        snprintf(url_buf, sizeof url_buf, "file://%s", img_paths[k]);
+        url = url_buf;
+      }
+      if (!vision_encode_url(vc, url, strlen(url), &vembs[k], verr, sizeof verr))
+        ie_die("--image %s: %s", img_paths[k], verr);
+    }
+    uint32_t pad_id = img_pad_override >= 0 ? (uint32_t)img_pad_override
+                    : (m.arch == ARCH_QWEN4 && m.ple_img ? m.ple_img
+                    : (m.arch == ARCH_INKLING2 ? 200054u : 248056u));
+    if (img_pad_override < 0 && m.arch != ARCH_QWEN4 && m.arch != ARCH_INKLING2) {
+      /* Auto-detect <|image_pad|> id from GGUF vocab when available. */
+      const char *want = "<|image_pad|>";
+      for (uint32_t tid = 0; tid < m.vocab; tid++) {
+        uint32_t sl = 0;
+        char *s = model_detok(&m, tid, &sl);
+        const int match = (sl == strlen(want) && !memcmp(s, want, sl));
+        free(s);
+        if (match) { pad_id = tid; break; }
+      }
+    }
+    uint32_t n_slots = 0;
+    for (uint32_t p = 0; p < n_prompt; p++)
+      if (prompt[p] == pad_id) n_slots++;
+    if (n_slots != n_img_args)
+      ie_die("--image count (%u) != occurrences of image_pad token %u in --tokens (%u)", n_img_args, pad_id, n_slots);
+    uint32_t new_n = n_prompt;
+    for (uint32_t k = 0; k < n_img_args; k++) new_n += vembs[k].n_tok - 1u;
+    uint32_t *exp = malloc((size_t)new_n * 4u);
+    if (!exp) ie_die("ie-run: out of memory");
+    uint32_t w = 0, ik = 0;
+    for (uint32_t p = 0; p < n_prompt; p++) {
+      if (prompt[p] == pad_id && ik < n_img_args) {
+        gimgs[ik] = (gen_img){synth_pos + w, vembs[ik].n_tok, vembs[ik].nx, vembs[ik].ny, vembs[ik].hash, vembs[ik].embd};
+        for (uint32_t z = 0; z < vembs[ik].n_tok; z++) exp[w++] = pad_id;
+        ik++;
+      } else {
+        exp[w++] = prompt[p];
+      }
+    }
+    free(prompt);
+    prompt = exp;
+    n_prompt = w;
+    n_imgs = n_img_args;
+  }
+#endif
   uint32_t need = synth_pos + n_prompt + (uint32_t)n_gen + spec_room(draft);
   if (n_ctx == 0) n_ctx = need;
   if (n_ctx < need) ie_die("--ctx %u is smaller than synth_pos + prompt + n = %u", n_ctx, need);
@@ -196,6 +275,7 @@ int main(int argc, char **argv) {
   else if (!strcmp(be, "gpu")) b = gpu_open(&m, &gr, hsaco);
   else usage();
   if (synth_pos && b->synth_kv_seed) b->synth_kv_seed(b, synth_pos);
+  if (n_imgs) gen_apply_mrope(b, &m, &gr, gimgs, n_imgs, synth_pos + n_prompt, n_ctx);
 
   FILE *df = dump ? fopen(dump, "w") : NULL;
   if (dump && !df) ie_die("cannot write %s", dump);
@@ -231,7 +311,7 @@ int main(int argc, char **argv) {
       if (memcmp(h, khd, sizeof h)) ie_die("--kld: %s is of another prompt, vocab or --ppl-first", kld_base);
     }
     const double t0 = now_ms();
-    uint32_t first = prefill_at(b, &gr, m.vocab, prompt, n_prompt, synth_pos, chunk, draft > 0, &pa, &hrow);
+    uint32_t first = prefill_at_vis(b, &gr, m.vocab, prompt, n_prompt, synth_pos, chunk, draft > 0, &pa, &hrow, gimgs, n_imgs, m.dim);
     if (pa.ksave) fclose(pa.ksave);
     if (pa.kbase) {
       fclose(pa.kbase);
@@ -290,7 +370,17 @@ int main(int argc, char **argv) {
     out[pos] = tok;
     if (pos + 1 == total) break; /* the last token needs no step */
     const int gk = temp > 0.0f && !df && !ppl && b->topk && sample_k(&sp, m.vocab) <= 64u && !getenv("IE_HOST_TOPK");
+    const float *er_cpu = NULL;
+    if (n_imgs && pos < n_prompt_eff) {
+      for (uint32_t k = 0; k < n_imgs; k++)
+        if (pos >= gimgs[k].pos && pos < gimgs[k].pos + gimgs[k].n_tok) {
+          er_cpu = gimgs[k].embd + (size_t)(pos - gimgs[k].pos) * m.dim;
+          break;
+        }
+    }
+    b->ext_rows = er_cpu ? &er_cpu : NULL;
     uint32_t next = b->step(b, tok, pos, (df || ppl || (temp > 0.0f && !gk)) ? logits : NULL, &ms);
+    b->ext_rows = NULL;
     if (temp > 0.0f && pos + 1 >= n_prompt_eff) {
       if (gk && gpu_cands(&sp, b, &gr, 0, 1, m.vocab, sp.cv, sp.ci)) next = sample_cands(&sp, sp.cv, sp.ci, sample_k(&sp, m.vocab));
       else {
@@ -342,6 +432,16 @@ int main(int argc, char **argv) {
     printf("ppl: %u tokens scored, mean nll %.6f, perplexity %.4f\n", n_nll, nll / n_nll, exp(nll / n_nll));
   (void)ms_sum;
   free(tbuf);
+#ifdef IE_RUN_VISION
+  if (vembs) {
+    for (uint32_t k = 0; k < n_imgs; k++) vision_emb_free(&vembs[k]);
+    free(vembs);
+  }
+  free(gimgs);
+  vision_close(vc);
+#else
+  (void)n_imgs, (void)gimgs, (void)img_pad_override;
+#endif
   b->close(b);
   free(logits), free(out), free(prompt), free(sp.idx), free(sp.pr), free(sp.cv), free(sp.ci);
   graph_free(&gr);

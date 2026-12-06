@@ -1731,6 +1731,11 @@ static void prompt_tokens(const chat_prompt *p, tok_ids *out, gen_params *gp, in
           if (agent == AGENT_OPENCODE) prefix[2] = start;
         }
         tok_encode_seg(TK, text, s->n, 1, out);
+      } else if (s->kind == SEG_IMG) {
+        tok_ids_push(out, (uint32_t)VISION_START_ID);
+        if (img_slots) img_slots[s->off] = out->n;
+        tok_ids_push(out, (uint32_t)IMAGE_PAD_ID);
+        tok_ids_push(out, (uint32_t)VISION_END_ID);
       } else {
         tok_encode_seg(TK, text, s->n, 0, out);
         if (prefix && in_sys) sys_text_pins(p, s, out, start, gp, prefix, agent);
@@ -1889,7 +1894,7 @@ static void handle_chat(int fd, const request *r) {
   if (FLINT      ? !chat_render_flint(json_get(root, "messages"), tools, &cp, err, sizeof err)
       : MIMO     ? !chat_render_mimo(json_get(root, "messages"), tools, think, &cp, err, sizeof err)
       : INKLING2 ? !chat_render_inkling2(json_get(root, "messages"), tools, ef, ink_eff_str, VIS != NULL, &cp, err, sizeof err)
-      : QWEN4    ? !chat_render_qwen4(json_get(root, "messages"), tools, q4_effort, &cp, err, sizeof err)
+      : QWEN4    ? !chat_render_qwen4_vis(json_get(root, "messages"), tools, q4_effort, VIS != NULL, &cp, err, sizeof err)
                  : !chat_render_vis(json_get(root, "messages"), tools, think, effort, VIS != NULL, &cp, err, sizeof err)) {
     http_error(fd, 400, "invalid_request_error", "%s", err);
     goto bad;

@@ -678,7 +678,8 @@ static uint32_t cpu_step(backend *bk, uint32_t tok, uint32_t pos, float *logits,
   if (tok >= m->vocab) ie_die("token %u >= vocab %u", tok, m->vocab);
   if (pos >= g->n_ctx) ie_die("position %u >= context %u", pos, g->n_ctx);
   if (m->n_ple && g->ple_emb >= 0) {
-    B->ple_toks[pos] = tok;
+    const uint32_t ple_img = m->ple_img ? m->ple_img : m->ple_eos;
+    B->ple_toks[pos] = (B->base.ext_rows && B->base.ext_rows[0]) ? ple_img : tok;
     model_ple_gather(m, B->ple_toks, pos, 1, (float *)BUF(B, g->ple_emb), m->ple_dim);
   }
   for (u32 i = 0; i < g->n_ops; i++) {

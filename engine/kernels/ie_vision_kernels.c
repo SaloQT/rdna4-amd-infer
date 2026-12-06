@@ -1,8 +1,26 @@
 /* ie_vision_kernels.c -- gfx1201 (RDNA4, wave32) GPU kernels for Qwen3.5/3.8 ViT mmproj.
  * Standalone code object (build/ie_vision_kernels.hsaco), leaving base LLM/Saluki hsacos untouched.
  * All kernels launch with 256 threads per workgroup (8 waves of 32). */
+#if defined(__AMDGCN__)
+typedef unsigned long long uint64_t;
+typedef long long int64_t;
+typedef unsigned int uint32_t;
+typedef int int32_t;
+typedef unsigned short uint16_t;
+typedef short int16_t;
+typedef unsigned char uint8_t;
+typedef signed char int8_t;
+#ifndef __cplusplus
+#define bool _Bool
+#define true 1
+#define false 0
+#endif
+#else
 #include <stdbool.h>
 #include <stdint.h>
+#endif
+#include "ie_wmma_compat.h"
+
 
 #define G __attribute__((address_space(1)))
 #define LDS __attribute__((address_space(3), loader_uninitialized))
@@ -21,7 +39,7 @@ static inline u32 wgid_y(void) { return __builtin_amdgcn_workgroup_id_y(); }
 static inline u32 lane(void) { return tid() & 31u; }
 
 static inline void lbarrier(void) {
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_ASM_WAIT_DS ::: "memory");
   __builtin_amdgcn_s_barrier();
   __asm__ volatile("" ::: "memory");
 }
@@ -231,11 +249,11 @@ KERNEL ie_vis_gemm_f16(const G float *A, const G f16 *W, const G float *bias, co
   }
 }
 
-/* 3b. Tiled F32 x F32 GEMM: C[N, M] = A[N, K] @ W_f32[M, K]^T + bias[M] + res[N, M]
- * K must be a multiple of 16 (used for v.patch_embd: K=768, M=1152).
+/* 3b. Tiled F32 x F32 GEMM: C[N, M] = act(A[N, K] @ W_f32[M, K]^T + bias[M]) + res[N, M]
+ * K must be a multiple of 16 (used for v.patch_embd and F32 mmproj weights).
  * Grid: ((M + 63) / 64, (N + 63) / 64, 1), Block: (256, 1, 1). */
 KERNEL ie_vis_gemm_f32(const G float *A, const G float *W, const G float *bias, const G float *res, G float *C,
-                       u32 N, u32 M, u32 K) {
+                       u32 N, u32 M, u32 K, u32 act) {
   const u32 m0 = wgid_x() * 64u, n0 = wgid_y() * 64u;
   const u32 t = tid(), tx = t & 15u, ty = t >> 4;
   float acc[4][4];
@@ -280,6 +298,64 @@ KERNEL ie_vis_gemm_f32(const G float *A, const G float *W, const G float *bias, 
       if (gm >= M) continue;
       float v = acc[a][b];
       if (bias) v += bias[gm];
+      if (act == 1u) v = vis_gelu(v);
+      const unsigned long off = (unsigned long)gn * M + gm;
+      if (res) v += res[off];
+      C[off] = v;
+    }
+  }
+}
+
+/* 3c. Tiled F32 x BF16 GEMM: C[N, M] = act(A[N, K] @ W_bf16[M, K]^T + bias[M]) + res[N, M]
+ * K must be a multiple of 16 (supports BF16 mmproj GGUFs natively).
+ * Grid: ((M + 63) / 64, (N + 63) / 64, 1), Block: (256, 1, 1). */
+KERNEL ie_vis_gemm_bf16(const G float *A, const G u16 *W, const G float *bias, const G float *res, G float *C,
+                        u32 N, u32 M, u32 K, u32 act) {
+  const u32 m0 = wgid_x() * 64u, n0 = wgid_y() * 64u;
+  const u32 t = tid(), tx = t & 15u, ty = t >> 4;
+  float acc[4][4];
+#pragma unroll
+  for (u32 a = 0; a < 4u; a++)
+#pragma unroll
+    for (u32 b = 0; b < 4u; b++) acc[a][b] = 0.0f;
+
+  for (u32 k0 = 0; k0 < K; k0 += 16u) {
+#pragma unroll
+    for (u32 s = 0; s < 4u; s++) {
+      const u32 idx = t + s * 256u;
+      const u32 r = idx >> 4, c = idx & 15u;
+      const u32 gn = n0 + r;
+      gemm16_A[r][c] = gn < N ? A[(unsigned long)gn * K + k0 + c] : 0.0f;
+      const u32 gm = m0 + r;
+      gemm16_B[r][c] = gm < M ? __builtin_bit_cast(float, (u32)W[(unsigned long)gm * K + k0 + c] << 16u) : 0.0f;
+    }
+    lbarrier();
+#pragma unroll
+    for (u32 k = 0; k < 16u; k++) {
+      float va[4], vb[4];
+#pragma unroll
+      for (u32 a = 0; a < 4u; a++) va[a] = gemm16_A[ty + a * 16u][k];
+#pragma unroll
+      for (u32 b = 0; b < 4u; b++) vb[b] = gemm16_B[tx + b * 16u][k];
+#pragma unroll
+      for (u32 a = 0; a < 4u; a++)
+#pragma unroll
+        for (u32 b = 0; b < 4u; b++) acc[a][b] = __builtin_fmaf(va[a], vb[b], acc[a][b]);
+    }
+    lbarrier();
+  }
+
+#pragma unroll
+  for (u32 a = 0; a < 4u; a++) {
+    const u32 gn = n0 + ty + a * 16u;
+    if (gn >= N) continue;
+#pragma unroll
+    for (u32 b = 0; b < 4u; b++) {
+      const u32 gm = m0 + tx + b * 16u;
+      if (gm >= M) continue;
+      float v = acc[a][b];
+      if (bias) v += bias[gm];
+      if (act == 1u) v = vis_gelu(v);
       const unsigned long off = (unsigned long)gn * M + gm;
       if (res) v += res[off];
       C[off] = v;
@@ -384,3 +460,4 @@ KERNEL ie_vis_attn(const G float *qkv, G float *out, u32 N, u32 n_head, u32 hd, 
 }
 
 #include "ie_vision_wmma_r14.inc"
+#include "ie_vision_q4_g11.inc"

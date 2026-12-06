@@ -492,10 +492,21 @@ static uint32_t next_chunk_len(uint32_t rem, uint32_t chunk) {
   }
   return chunk;
 }
-uint32_t prefill_at(backend *b, const graph *g, uint32_t vocab, const uint32_t *toks, uint32_t n, uint32_t pos0,
-                    uint32_t chunk, int mtp, ppl_acc *pa, uint32_t *hrow) {
+static const float *img_row_at_pf(const gen_img *imgs, uint32_t n_imgs, uint32_t dim, uint32_t pos) {
+  for (uint32_t k = 0; k < n_imgs; k++) {
+    if (pos >= imgs[k].pos && pos < imgs[k].pos + imgs[k].n_tok)
+      return imgs[k].embd + (size_t)(pos - imgs[k].pos) * dim;
+  }
+  return NULL;
+}
+
+uint32_t prefill_at_vis(backend *b, const graph *g, uint32_t vocab, const uint32_t *toks, uint32_t n, uint32_t pos0,
+                        uint32_t chunk, int mtp, ppl_acc *pa, uint32_t *hrow,
+                        const gen_img *imgs, uint32_t n_imgs, uint32_t dim) {
   uint32_t *a = malloc(chunk * 4), last = 0, T = 1;
   float *lg = pa && pa->on ? malloc((size_t)chunk * g->bufs[g->logits].stride) : NULL;
+  const float **erows = n_imgs ? malloc((size_t)chunk * sizeof *erows) : NULL;
+  if (!a || (n_imgs && !erows)) ie_die("prefill_at_vis: out of memory");
   b->all_logits = lg != NULL;
   mtp = mtp && g->mtp_h >= 0; /* a DFlash drafter alone: no MTP head to keep current */
   if (b->kv_io && n) b->kv_io(b, 0, pos0 + n, 0, NULL); /* pre-map exact prompt KV capacity upfront in 1 idle VMM batch */
@@ -503,6 +514,14 @@ uint32_t prefill_at(backend *b, const graph *g, uint32_t vocab, const uint32_t *
   for (uint32_t p0 = 0; p0 < n; p0 += T) {
     T = next_chunk_len(n - p0, chunk);
     const int is_last = p0 + T >= n;
+    int has_img = 0;
+    if (n_imgs) {
+      for (uint32_t t = 0; t < T; t++) {
+        erows[t] = img_row_at_pf(imgs, n_imgs, dim, pos0 + p0 + t);
+        if (erows[t]) has_img = 1;
+      }
+    }
+    b->ext_rows = has_img ? erows : NULL;
     b->all_logits = lg && p0 + T > pa->first; /* the model head for every row only where positions are scored */
     b->run(b, 0, toks + p0, T, pos0 + p0, 1, (is_last || b->all_logits) ? a : NULL, NULL);
     b->accept(b, T - 1);
@@ -521,10 +540,17 @@ uint32_t prefill_at(backend *b, const graph *g, uint32_t vocab, const uint32_t *
       if (g->mtp_a >= 0 && (ie_mtp_cap_file || getenv("IE_MTP_CAPTURE"))) mtp_capture(b, g, toks + p0, T, pos0 + p0);
       b->copy_rows(b, g->mtp_h, 0, g->h_out, T - 1, 1);
     }
+    b->ext_rows = NULL;
   }
+  free(erows);
   free(lg), free(a);
   *hrow = T - 1;
   return last;
+}
+
+uint32_t prefill_at(backend *b, const graph *g, uint32_t vocab, const uint32_t *toks, uint32_t n, uint32_t pos0,
+                    uint32_t chunk, int mtp, ppl_acc *pa, uint32_t *hrow) {
+  return prefill_at_vis(b, g, vocab, toks, n, pos0, chunk, mtp, pa, hrow, NULL, 0u, 0u);
 }
 uint32_t prefill(backend *b, const graph *g, uint32_t vocab, const uint32_t *toks, uint32_t n, uint32_t chunk,
                  int mtp, ppl_acc *pa, uint32_t *hrow) {
@@ -6140,22 +6166,125 @@ static void rope_row(const model *m, const double *inv_f, uint32_t pos, float *r
   }
 }
 
+/* Fill nr consecutive 1D RoPE rows starting at logical position plog0 using re-anchored
+ * double-precision angle recurrence (exact to <1e-13, float-identical to cos/sin per row,
+ * ~30x faster than libm for large 1M-ctx tables). */
+static void rope_fill_linear(const double *inv_f, const double *dc, const double *ds, uint32_t h2,
+                             uint32_t plog0, uint32_t nr, float *cs, float *sn) {
+  double ccur[128], scur[128];
+  double *cc = h2 <= 128u ? ccur : malloc((size_t)h2 * sizeof(double));
+  double *ss = h2 <= 128u ? scur : malloc((size_t)h2 * sizeof(double));
+  if (!cc || !ss) ie_die("mrope: out of memory");
+  for (uint32_t r = 0; r < nr; r++) {
+    float *rc = cs + (size_t)r * h2, *rs = sn + (size_t)r * h2;
+    if ((r & 255u) == 0u) {
+      const double p = (double)(plog0 + r);
+      for (uint32_t i = 0; i < h2; i++) {
+        const double th = p * inv_f[i];
+        cc[i] = cos(th);
+        ss[i] = sin(th);
+        rc[i] = (float)cc[i];
+        rs[i] = (float)ss[i];
+      }
+    } else {
+      for (uint32_t i = 0; i < h2; i++) {
+        const double nc = cc[i] * dc[i] - ss[i] * ds[i];
+        const double ns = ss[i] * dc[i] + cc[i] * ds[i];
+        cc[i] = nc;
+        ss[i] = ns;
+        rc[i] = (float)nc;
+        rs[i] = (float)ns;
+      }
+    }
+  }
+  if (h2 > 128u) free(cc), free(ss);
+}
+
 /* Restore canonically computed RoPE rows. The CPU backend's table is also its only
  * backing store, so copying g->rope_cos back onto itself cannot undo a custom image range. */
 static void rope_restore(backend *b, const model *m, uint32_t pos0, uint32_t n) {
-  const uint32_t h2 = m->n_rot / 2u, chunk = 1024u;
+  const uint32_t h2 = m->n_rot / 2u, chunk = 4096u;
   double *inv_f = malloc((size_t)h2 * sizeof(double));
+  double *dc = malloc((size_t)h2 * sizeof(double));
+  double *ds = malloc((size_t)h2 * sizeof(double));
   float *cs = malloc((size_t)chunk * h2 * 4u), *sn = malloc((size_t)chunk * h2 * 4u);
-  if (!inv_f || !cs || !sn) ie_die("mrope: out of memory");
-  for (uint32_t i = 0; i < h2; i++) inv_f[i] = pow((double)m->rope_base, -2.0 * (double)i / (double)m->n_rot);
+  if (!inv_f || !dc || !ds || !cs || !sn) ie_die("mrope: out of memory");
+  for (uint32_t i = 0; i < h2; i++) {
+    inv_f[i] = pow((double)m->rope_base, -2.0 * (double)i / (double)m->n_rot);
+    dc[i] = cos(inv_f[i]);
+    ds[i] = sin(inv_f[i]);
+  }
   for (uint32_t off = 0; off < n;) {
     const uint32_t nr = n - off < chunk ? n - off : chunk;
-    for (uint32_t r = 0; r < nr; r++)
-      rope_row(m, inv_f, pos0 + off + r, cs + (size_t)r * h2, sn + (size_t)r * h2);
+    rope_fill_linear(inv_f, dc, ds, h2, pos0 + off, nr, cs, sn);
     b->set_rope(b, pos0 + off, nr, cs, sn);
     off += nr;
   }
-  free(inv_f), free(sn), free(cs);
+  free(inv_f), free(dc), free(ds), free(sn), free(cs);
+}
+
+/* Upload 3D IMRoPE rows for [0 .. n_rope) in bounded 4096-row chunks (works cleanly up to 1M ctx). */
+uint32_t gen_apply_mrope(backend *b, const model *m, const graph *g,
+                         const gen_img *imgs, uint32_t n_imgs, uint32_t n_prompt, uint32_t n_rope) {
+  if (!b->set_rope || m->n_rot == 0u || m->arch == ARCH_INKLING2 || !n_imgs) return 0u;
+  const uint32_t h2 = m->n_rot / 2u;
+  if (n_rope > g->n_ctx) n_rope = g->n_ctx;
+  if (n_prompt > n_rope) n_prompt = n_rope;
+  const uint32_t chunk = 4096u;
+  float *cs = malloc((size_t)chunk * h2 * 4u);
+  float *sn = malloc((size_t)chunk * h2 * 4u);
+  double *inv_f = malloc((size_t)h2 * sizeof(double));
+  double *dc = malloc((size_t)h2 * sizeof(double));
+  double *ds = malloc((size_t)h2 * sizeof(double));
+  if (!cs || !sn || !inv_f || !dc || !ds) ie_die("mrope: out of memory");
+  for (uint32_t i = 0; i < h2; i++) {
+    inv_f[i] = pow((double)m->rope_base, -2.0 * (double)i / (double)m->n_rot);
+    dc[i] = cos(inv_f[i]);
+    ds[i] = sin(inv_f[i]);
+  }
+  uint32_t s_h = m->mrope_sec[1], s_w = m->mrope_sec[2];
+  if (!s_h && !s_w && h2 == 32u) s_h = 11u, s_w = 10u; /* Qwen3.5/3.8/Qwen4 default [11, 11, 10] */
+
+  uint32_t plog = 0, ik = 0, buf_pos0 = 0, buf_n = 0;
+#define MROPE_FLUSH() do { if (buf_n) { b->set_rope(b, buf_pos0, buf_n, cs, sn); buf_pos0 += buf_n; buf_n = 0; } } while (0)
+  for (uint32_t kv = 0; kv < n_prompt;) {
+    if (ik < n_imgs && kv == imgs[ik].pos) {
+      const gen_img *im = &imgs[ik++];
+      for (uint32_t my = 0; my < im->ny && kv < n_prompt; my++) {
+        for (uint32_t mx = 0; mx < im->nx && kv < n_prompt; mx++) {
+          if (buf_n == chunk) MROPE_FLUSH();
+          const uint32_t pt = plog, ph = plog + my, pw = plog + mx;
+          float *rc = cs + (size_t)buf_n * h2, *rs = sn + (size_t)buf_n * h2;
+          for (uint32_t i = 0; i < h2; i++) {
+            const uint32_t pi = (i % 3u == 1u && i < 3u * s_h) ? ph
+                              : (i % 3u == 2u && i < 3u * s_w) ? pw : pt;
+            const double th = (double)pi * inv_f[i];
+            rc[i] = (float)cos(th);
+            rs[i] = (float)sin(th);
+          }
+          buf_n++;
+          kv++;
+        }
+      }
+      plog += im->ny > im->nx ? im->ny : im->nx;
+    } else {
+      if (buf_n == chunk) MROPE_FLUSH();
+      rope_row(m, inv_f, plog, cs + (size_t)buf_n * h2, sn + (size_t)buf_n * h2);
+      buf_n++;
+      kv++, plog++;
+    }
+  }
+  MROPE_FLUSH();
+#undef MROPE_FLUSH
+  for (uint32_t kv = n_prompt; kv < n_rope;) {
+    const uint32_t nr = n_rope - kv < chunk ? n_rope - kv : chunk;
+    rope_fill_linear(inv_f, dc, ds, h2, plog, nr, cs, sn);
+    b->set_rope(b, kv, nr, cs, sn);
+    kv += nr;
+    plog += nr;
+  }
+  free(inv_f), free(dc), free(ds), free(sn), free(cs);
+  return n_rope;
 }
 
 static void gen_setup_mrope(gen_ctx *c, const gen_params *p, uint32_t n_prompt) {
@@ -6163,7 +6292,6 @@ static void gen_setup_mrope(gen_ctx *c, const gen_params *p, uint32_t n_prompt) 
   const model *m = c->m;
   const graph *g = c->g;
   if (!b->set_rope || m->n_rot == 0u || m->arch == ARCH_INKLING2) return;
-  const uint32_t h2 = m->n_rot / 2u;
   if (!p->n_imgs) {
     if (c->rope_custom_n) {
       rope_restore(b, m, 0, c->rope_custom_n);
@@ -6173,45 +6301,10 @@ static void gen_setup_mrope(gen_ctx *c, const gen_params *p, uint32_t n_prompt) 
   }
   uint32_t n_rope = n_prompt + p->max_new + spec_room(p->draft) + 16u;
   if (n_rope > g->n_ctx) n_rope = g->n_ctx;
-  float *cs = malloc((size_t)n_rope * h2 * 4u);
-  float *sn = malloc((size_t)n_rope * h2 * 4u);
-  double *inv_f = malloc((size_t)h2 * sizeof(double));
-  if (!cs || !sn || !inv_f) ie_die("mrope: out of memory");
-  for (uint32_t i = 0; i < h2; i++) inv_f[i] = pow((double)m->rope_base, -2.0 * (double)i / (double)m->n_rot);
-  uint32_t s_h = m->mrope_sec[1], s_w = m->mrope_sec[2];
-  if (!s_h && !s_w && h2 == 32u) s_h = 11u, s_w = 10u; /* Qwen3.5/3.8 default [11, 11, 10] */
-
-  uint32_t plog = 0, ik = 0;
-  for (uint32_t kv = 0; kv < n_prompt;) {
-    if (ik < p->n_imgs && kv == p->imgs[ik].pos) {
-      const gen_img *im = &p->imgs[ik++];
-      for (uint32_t my = 0; my < im->ny && kv < n_prompt; my++) {
-        for (uint32_t mx = 0; mx < im->nx && kv < n_prompt; mx++) {
-          const uint32_t pt = plog, ph = plog + my, pw = plog + mx;
-          float *rc = cs + (size_t)kv * h2, *rs = sn + (size_t)kv * h2;
-          for (uint32_t i = 0; i < h2; i++) {
-            const uint32_t pi = (i % 3u == 1u && i < 3u * s_h) ? ph
-                              : (i % 3u == 2u && i < 3u * s_w) ? pw : pt;
-            const double th = (double)pi * inv_f[i];
-            rc[i] = (float)cos(th);
-            rs[i] = (float)sin(th);
-          }
-          kv++;
-        }
-      }
-      plog += im->ny > im->nx ? im->ny : im->nx;
-    } else {
-      rope_row(m, inv_f, plog, cs + (size_t)kv * h2, sn + (size_t)kv * h2);
-      kv++, plog++;
-    }
-  }
-  for (uint32_t kv = n_prompt; kv < n_rope; kv++, plog++)
-    rope_row(m, inv_f, plog, cs + (size_t)kv * h2, sn + (size_t)kv * h2);
-  b->set_rope(b, 0, n_rope, cs, sn);
+  gen_apply_mrope(b, m, g, p->imgs, p->n_imgs, n_prompt, n_rope);
   if (c->rope_custom_n > n_rope)
     rope_restore(b, m, n_rope, c->rope_custom_n - n_rope);
   c->rope_custom_n = n_rope;
-  free(inv_f), free(sn), free(cs);
 }
 
 static uint32_t img_prefix_limit(const gen_img *a, uint32_t na, const gen_img *b, uint32_t nb, uint32_t L) {

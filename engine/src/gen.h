@@ -117,6 +117,12 @@ typedef struct {
   const float *embd; /* [n_tok * m->dim] f32 embeddings */
 } gen_img;
 
+uint32_t prefill_at_vis(backend *b, const graph *g, uint32_t vocab, const uint32_t *toks, uint32_t n, uint32_t pos0,
+                        uint32_t chunk, int mtp, ppl_acc *pa, uint32_t *hrow,
+                        const gen_img *imgs, uint32_t n_imgs, uint32_t dim);
+uint32_t gen_apply_mrope(backend *b, const model *m, const graph *g,
+                         const gen_img *imgs, uint32_t n_imgs, uint32_t n_prompt, uint32_t n_rope);
+
 typedef struct {
   float temp, top_p; /* temp <= 0: greedy */
   uint32_t top_k;

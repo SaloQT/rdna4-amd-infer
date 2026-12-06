@@ -235,6 +235,12 @@ static int extract_image_url(const jval *p, const char **url, size_t *len) {
   }
   const jval *im = json_get(p, "image");
   if (im && im->t == J_STR) { *url = im->str, *len = im->slen; return 1; }
+  const jval *ty = json_get(p, "type");
+  if (ty && ty->t == J_STR && (!strcmp(ty->str, "image") || !strcmp(ty->str, "image_url"))) {
+    const jval *u = json_get(p, "url");
+    if (u && u->t == J_STR) { *url = u->str, *len = u->slen; return 1; }
+    return -1;
+  }
   return 0;
 }
 
@@ -1194,8 +1200,8 @@ static unsigned q4_call_pos(const jval *calls, const jval *m) {
   return found;
 }
 
-/* _render_content: a string, or text parts, each one data part; any other value as JSON */
-static int q4_content(chat_prompt *p, const jval *c, char *err, size_t errn) {
+/* _render_content: a string, or text/image parts (encoding_qwen4.py); any other value as JSON */
+static int q4_content(chat_prompt *p, const jval *c, int allow_images, char *err, size_t errn) {
   if (!c || c->t == J_NULL) return 1;
   if (c->t == J_STR) {
     Q4D(p, c->str, c->slen);
@@ -1207,9 +1213,29 @@ static int q4_content(chat_prompt *p, const jval *c, char *err, size_t errn) {
         Q4D(p, x->str, x->slen);
         continue;
       }
-      const jval *ty = x->t == J_OBJ ? json_get(x, "type") : NULL;
+      if (x->t != J_OBJ) {
+        snprintf(err, errn, "unsupported content part");
+        return 0;
+      }
+      const char *url = NULL;
+      size_t ulen = 0;
+      const int is_img = extract_image_url(x, &url, &ulen);
+      if (is_img < 0) {
+        snprintf(err, errn, "malformed image content part");
+        return 0;
+      }
+      if (is_img > 0) {
+        if (!allow_images) {
+          snprintf(err, errn, "only text content is supported (pass --mmproj to enable images; images allowed in user/tool turns only)");
+          return 0;
+        }
+        IMG(p, url, ulen);
+        continue;
+      }
+      const jval *ty = json_get(x, "type");
       if (!ty || ty->t != J_STR || strcmp(ty->str, "text")) {
-        snprintf(err, errn, "only text content is supported");
+        snprintf(err, errn, "%s", allow_images ? "unsupported multimodal content part (expected text or image_url)"
+                                               : "only text content is supported (pass --mmproj to enable images)");
         return 0;
       }
       const jval *tx = json_get(x, "text");
@@ -1385,7 +1411,7 @@ static int q4_assistant(chat_prompt *p, const jval *m, char *err, size_t errn) {
   return 1;
 }
 
-int chat_render_qwen4(const jval *msgs, const jval *tools, const char *effort, chat_prompt *p, char *err, size_t errn) {
+int chat_render_qwen4_vis(const jval *msgs, const jval *tools, const char *effort, int allow_images, chat_prompt *p, char *err, size_t errn) {
   memset(p, 0, sizeof *p);
   p->exact = 1;
   if (!msgs || msgs->t != J_ARR || !msgs->kid) {
@@ -1445,11 +1471,12 @@ int chat_render_qwen4(const jval *msgs, const jval *tools, const char *effort, c
       if (!q4_assistant(p, ms[i], err, errn)) goto done;
     } else if (!strcmp(r, "tool")) {
       Q4C(p, "<|im_start|>tool\n");
-      if (!q4_content(p, c, err, errn)) goto done;
+      if (!q4_content(p, c, allow_images, err, errn)) goto done;
       Q4C(p, "\n<|im_end|>\n");
     } else {
-      Q4C(p, !strcmp(r, "system") ? "<|im_start|>system\n" : "<|im_start|>user\n");
-      if (!q4_content(p, c, err, errn)) goto done;
+      const int is_sys = !strcmp(r, "system");
+      Q4C(p, is_sys ? "<|im_start|>system\n" : "<|im_start|>user\n");
+      if (!q4_content(p, c, is_sys ? 0 : allow_images, err, errn)) goto done;
       Q4C(p, "<|im_end|>\n");
     }
   }
@@ -1460,4 +1487,8 @@ done:
   free(ms), free(pos);
   if (!ok) chat_prompt_free(p);
   return ok;
+}
+
+int chat_render_qwen4(const jval *msgs, const jval *tools, const char *effort, chat_prompt *p, char *err, size_t errn) {
+  return chat_render_qwen4_vis(msgs, tools, effort, 0, p, err, errn);
 }

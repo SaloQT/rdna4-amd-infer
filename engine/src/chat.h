@@ -40,6 +40,7 @@ typedef struct {
  * of the previous assistant's tool calls when every tool_call_id matches one.
  * effort: xhigh, high, low or off (chat_qwen4_effort). Text content only. */
 int chat_render_qwen4(const jval *messages, const jval *tools, const char *effort, chat_prompt *p, char *err, size_t errn);
+int chat_render_qwen4_vis(const jval *messages, const jval *tools, const char *effort, int allow_images, chat_prompt *p, char *err, size_t errn);
 /* think: enable_thinking; e: the requested reasoning effort, or NULL. The
  * encoder's own efforts pass through; medium -> high, minimal -> low, max ->
  * xhigh, none -> off; NULL -> high; no thinking -> off. */

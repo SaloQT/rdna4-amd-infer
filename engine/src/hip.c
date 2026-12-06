@@ -14324,7 +14324,9 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
       memcpy(b->tr_toks, toks, (size_t)T * 4u);
       model_ple_gather_tree(b->m, b->ple_toks, toks, b->tr_tab, pos, T, b->ple_host, st_b / 4u);
     } else {
-      for (u32 t = 0; t < T; t++) b->ple_toks[pos + t] = toks[t];
+      const u32 ple_img = b->m->ple_img ? b->m->ple_img : b->m->ple_eos;
+      for (u32 t = 0; t < T; t++)
+        b->ple_toks[pos + t] = (b->base.ext_rows && b->base.ext_rows[t]) ? ple_img : toks[t];
       model_ple_gather(b->m, b->ple_toks, pos, T, b->ple_host, st_b / 4u);
     }
     HIP(H.MemcpyAsync(b->arena + g->bufs[g->ple_emb].off, b->ple_host, (size_t)T * st_b, hipMemcpyHostToDevice, cur_stream));
@@ -14419,7 +14421,8 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
       }
     }
     const int emb_ink = b->k[K_INK_EMBED_Q8_BATCH_R2] && mk_ok_k(K_INK_EMBED_Q8_BATCH_R2);
-    if (k == OP_EMBED && T > 1u && (!b->base.ext_rows || b->m->arch == ARCH_INKLING2) &&
+    if (k == OP_EMBED && T > 1u &&
+        (!b->base.ext_rows || b->m->arch == ARCH_INKLING2 || b->m->arch == ARCH_QWEN4 || b->m->arch == ARCH_QWEN35) &&
         (emb_ink || (b->k[K_EMBED_Q8_T] && b->ink_toks_dev && !mk.rec)) && !gdump_on()) {
       const op *oe = &g->ops[i];
       const mat *tm = oe->w ? oe->w : &b->m->tok;
@@ -14450,6 +14453,20 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
           float sc = oe->escale > 0.0f ? oe->escale : 1.0f;
           void *ea[] = {&out, &t0, &t1, &nb, &b->ink_toks_dev, &os, &sc};
           launch_t(b, K_EMBED_Q8_T, (nb * 32u + 255u) / 256u, T, ea);
+        }
+        if (b->base.ext_rows && b->m->arch != ARCH_INKLING2) {
+          const size_t stride = g->bufs[oe->a].stride;
+          const size_t rowb = (size_t)b->m->dim * 4u;
+          for (u32 t = 0; t < T;) {
+            if (!b->base.ext_rows[t]) { t++; continue; }
+            u32 t1 = t + 1u;
+            while (t1 < T && b->base.ext_rows[t1] &&
+                   b->base.ext_rows[t1] == b->base.ext_rows[t] + (size_t)(t1 - t) * b->m->dim && stride == rowb)
+              t1++;
+            void *dst = (char *)out + (size_t)buf_row(&g->bufs[oe->a], t) * stride;
+            hip_h2d_staged_async(b, dst, b->base.ext_rows[t], (size_t)(t1 - t) * rowb);
+            t = t1;
+          }
         }
         if (b->prof && (i < g->n_main || b->prof == 3)) HIP(H.EventRecord(b->pev[i], NULL));
         continue;
