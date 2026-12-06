@@ -303,6 +303,10 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_QSA_QK_PROJ_BF16, K_QSA_Q_NORM_ROPE, K_QSA_KPOOL_NORM_ROPE,
        K_QSA_SCORE_T1, K_QSA_SCORE_MT,
        K_QSA_TOPK_P1, K_QSA_TOPK_CUT1, K_QSA_TOPK_GATHER, K_QSA_TOPK_FIN, K_ATTN_DSA_TOK,
+       K_QSA_Q_NORM_ROPE_I8, K_QSA_KPOOL_NORM_ROPE_I8,
+       K_QSA_SCORE_T1_I8, K_QSA_SCORE_MT_I8,
+       K_QSA_TOPK_P1_CUT1_U16, K_QSA_TOPK_GFIN_U16, K_QSA_UNION_U16,
+       K_ATTN_VER_F16_DSA, K_ATTN_DSA_TOK_V2,
        K_HC_NORM, K_HC_POST, /* Qwen4 HC blocks fused at decode (qwen4_hc_fuse) */
        K_HC_NORM_T,          /* ie_hc_norm for prompt chunks */
        K_EMBED_Q8_T,         /* the Q8 token embedding of a prompt chunk in one launch */
@@ -515,6 +519,10 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
               "ie_qsa_qk_proj_bf16", "ie_qsa_q_norm_rope", "ie_qsa_kpool_norm_rope",
               "ie_qsa_score_t1", "ie_qsa_score_mt",
               "ie_qsa_topk_p1", "ie_qsa_topk_cut1", "ie_qsa_topk_gather", "ie_qsa_topk_fin", "ie_attn_dsa_tok",
+              "ie_qsa_q_norm_rope_i8", "ie_qsa_kpool_norm_rope_i8",
+              "ie_qsa_score_t1_i8", "ie_qsa_score_mt_i8",
+              "ie_qsa_topk_p1_cut1_u16", "ie_qsa_topk_gfin_u16", "ie_qsa_union_u16",
+              "ie_attn_ver_f16_dsa", "ie_attn_dsa_tok_v2",
                "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t", "ie_embed_q8_t", "ie_hc_upmix_t", "ie_hc_norm_rn_t", "ie_hc_upmix_rn_t",
                "ie_gemv_q8q8_x", "ie_gemv_q8q8_x64r2", "ie_gemv_q8q8_x128", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_gemm_x8_gul", "ie_gexp_vt", "ie_gexp_vt_gul", "ie_gexp_vt_gul_t", "ie_gexp_vt_gul_c", "ie_gexp_vt_gul_c_nt", "ie_gexp_vt_gul_v2_nt", "ie_gexp_vt_gul_v2_t", "ie_gexp_vt_gul_act8", "ie_gexp_vt_gul_act16", "ie_gexp_vt_dn", "ie_gexp_vt_dn_t", "ie_gexp_vt_dn_sum", "ie_gexp_vt_dn_sum_nt", "ie_gexp_vt_dn_sum_t", "ie_gemv_q8q8_xt8", "ie_gemv_q8q8_xt8_64", "ie_gemv_q8q8_xt8_64r2", "ie_gemv_q8q8_xt8_64r2_v2", "ie_gemv_q8q8_xt8_128", "ie_gemv_q8q8_xt8_128sk2", "ie_gemv_q8q8_xt8_k", "ie_gemv_q8q8_xt8_k2", "ie_gemv_q8q8_xt8_sk4", "ie_hc_norm_down_xt8", "ie_hc_norm_down_xt16", "ie_gemv_q8q8_xt16", "ie_gemv_q8q8_xt16_64r2", "ie_gemv_q8q8_xt16_k64", "ie_gemv_q8q8_xt16_128sk2", "ie_gemv_q8q8_xt16_sk4", "ie_q4_router_route_xt8", "ie_q4_router_route_xt8_v2", "ie_q4_router_route_xt16_v2", "ie_q4_router_route_xt8_v3", "ie_q4_router_route_xt16_v3", "ie_gdn_prep_ring_s", "ie_attn_fa_fast", "ie_gemm_f32_t64", "ie_gemm_q8w64_k4", "ie_gexp_dnl_r4t", "ie_attn_dec_f16", "ie_attn_ver_f16", "ie_gdn1p_nt", "ie_gdn1p_f16", "ie_gdn_replay_f16", "ie_df_attn_g2", "ie_df_attn_wmma", "ie_df_conv_q8", "ie_df_conv_rn_q8", "ie_gexp_gul", "ie_gexp_gul_r4t", "ie_gexp_dnl",
                "ie_gdn1_t1",
@@ -1014,8 +1022,24 @@ typedef struct {
   u32 *dsa_sel;             /* [64, 512] u32 */
   u32 *dsa_cand_u;          /* [64, 4096] u32 */
   u32 *dsa_cand_b;          /* [64, 4096] u32 */
-  float *dsa_part;          /* 2 MiB dedicated split-K merge area for ie_attn_dsa_tok */
-  u32 *dsa_count;           /* [64 * 8] u32 atomic barrier counters */
+  float *dsa_part;          /* dedicated split-K merge area for ie_attn_dsa_tok / ie_attn_ver_f16_dsa */
+  u32 *dsa_count;           /* [128 * 8] u32 atomic barrier counters */
+  /* Patch 3 (QSA v2): INT8 k_pool, u16 scores, shared-union WMMA verify, snap tail safety */
+  int dsa_i8, dsa_ver_wmma, dsa_tok_v2;
+  u32 dsa_score_wg, dsa_ver_wg, dsa_tc_max;
+  size_t dsa_part_bytes;
+  int8_t **dsa_kpool_q;     /* [n_kvl] lazy-grown device i8 [dsa_cap / 4, 128] (128 B/blk) */
+  float **dsa_kpool_s;      /* [n_kvl] lazy-grown device f32 [dsa_cap / 4] */
+  int8_t *dsa_qrot_q;       /* [dsa_tcap, 4, 128] i8 */
+  float *dsa_qrot_s;        /* [dsa_tcap, 4] f32 (pre-multiplied by 1/sqrt(128)) */
+  uint16_t *dsa_scores_u16; /* [128, dsa_scap] u16 (BF16-top16 scores) */
+  uint16_t *dsa_cand_u16;   /* [128, 4096] u16 */
+  u32 *dsa_topk_cnt;        /* [128] u32 atomic barrier counters for fused u16 Top-K */
+  u32 *dsa_ublk;            /* [6144] u32 union block indices */
+  uint16_t *dsa_umask;      /* [6144] u16 per-token visibility bitmasks */
+  u32 *dsa_ucnt;            /* [1] u32 union count (or 0xFFFFFFFFu on overflow) */
+  uint16_t *snap_dsa_kraw[IE_SNAP_MAX]; /* [nk * 3 * 128] BF16 partial-block tail per snapshot */
+  u32 snap_dsa_pos[IE_SNAP_MAX];
   u32 *ple_toks;    /* qwen4 host token history [n_ctx] for PLE n-gram hashing */
   u32 tr_toks[16];  /* qwen4 tree node tokens for gpu_accept_tree ple_toks commit */
   float *ple_host;  /* qwen4 host staging buffer [T * ple_emb.stride] */
@@ -3438,7 +3462,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
-    if (i >= K_QSA_QK_PROJ_BF16 && i <= K_ATTN_DSA_TOK) {
+    if (i >= K_QSA_QK_PROJ_BF16 && i <= K_ATTN_DSA_TOK_V2) {
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -5187,6 +5211,22 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       if (b->dsa_top_b > 512u) b->dsa_top_b = 512u;
       const char *we = getenv("IE_DSA_WG");
       b->dsa_wg = (we && *we && atoi(we) > 0) ? (u32)atoi(we) : 80u;
+      const char *sw_e = getenv("IE_DSA_SCORE_WG");
+      b->dsa_score_wg = (sw_e && *sw_e && atoi(sw_e) > 0) ? (u32)atoi(sw_e) : 40u;
+      const char *vw_e = getenv("IE_DSA_VER_WG");
+      b->dsa_ver_wg = (vw_e && *vw_e && atoi(vw_e) > 0) ? (u32)atoi(vw_e) : 40u;
+      const char *i8_e = getenv("IE_DSA_I8");
+      const int want_i8 = !(i8_e && i8_e[0] == '0');
+      b->dsa_i8 = want_i8 && b->k[K_QSA_Q_NORM_ROPE_I8] && b->k[K_QSA_KPOOL_NORM_ROPE_I8] &&
+                  b->k[K_QSA_SCORE_T1_I8] && b->k[K_QSA_SCORE_MT_I8] &&
+                  b->k[K_QSA_TOPK_P1_CUT1_U16] && b->k[K_QSA_TOPK_GFIN_U16];
+      const char *vm_e = getenv("IE_DSA_VER_WMMA");
+      const int want_vm = !(vm_e && vm_e[0] == '0');
+      b->dsa_ver_wmma = want_vm && b->k[K_QSA_UNION_U16] && b->k[K_ATTN_VER_F16_DSA] && b->k[K_ATTN_DSA_TOK_V2];
+      const char *tv2_e = getenv("IE_DSA_TOK_V2");
+      const int want_tv2 = !(tv2_e && tv2_e[0] == '0');
+      b->dsa_tok_v2 = want_tv2 && b->k[K_ATTN_DSA_TOK_V2];
+      b->dsa_tc_max = b->dsa_i8 ? 128u : 64u;
       double inv_h[32];
       for (u32 j = 0; j < 32u; j++) inv_h[j] = pow((double)m->rope_base, -2.0 * (double)j / 64.0);
       b->dsa_inv_freq = upload(b, inv_h, sizeof(inv_h));
@@ -5196,7 +5236,10 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->dsa_knorm = calloc(nk, sizeof(float *));
       b->dsa_kraw = calloc(nk, sizeof(uint16_t *));
       b->dsa_kpool = calloc(nk, sizeof(uint16_t *));
-      if (!b->dsa_wqk || !b->dsa_qnorm || !b->dsa_knorm || !b->dsa_kraw || !b->dsa_kpool) ie_die("dsa: oom");
+      b->dsa_kpool_q = calloc(nk, sizeof(int8_t *));
+      b->dsa_kpool_s = calloc(nk, sizeof(float *));
+      if (!b->dsa_wqk || !b->dsa_qnorm || !b->dsa_knorm || !b->dsa_kraw || !b->dsa_kpool ||
+          !b->dsa_kpool_q || !b->dsa_kpool_s) ie_die("dsa: oom");
       const u32 nl_all = m->n_layer + (m->has_mtp ? 1u : 0u);
       size_t wbytes = 0;
       for (u32 il = 0; il < nl_all; il++) {
@@ -5208,18 +5251,32 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
         b->dsa_knorm[L->kvi] = upload(b, L->idx_k_norm.f, 128u * sizeof(float));
         wbytes += wb_l + 256u * sizeof(float);
       }
-      HIP(H.Malloc((void **)&b->dsa_hist1, 64u * 2048u * sizeof(u32)));
-      HIP(H.Memset(b->dsa_hist1, 0, 64u * 2048u * sizeof(u32)));
-      HIP(H.Malloc((void **)&b->dsa_meta, 64u * 4u * sizeof(u32)));
-      HIP(H.Memset(b->dsa_meta, 0, 64u * 4u * sizeof(u32)));
-      HIP(H.Malloc((void **)&b->dsa_sel, 64u * 512u * sizeof(u32)));
-      HIP(H.Malloc((void **)&b->dsa_cand_u, 64u * 4096u * sizeof(u32)));
-      HIP(H.Malloc((void **)&b->dsa_cand_b, 64u * 4096u * sizeof(u32)));
-      HIP(H.Malloc((void **)&b->dsa_part, 2u * 1024u * 1024u));
-      HIP(H.Malloc((void **)&b->dsa_count, 64u * 8u * sizeof(u32)));
-      HIP(H.Memset(b->dsa_count, 0, 64u * 8u * sizeof(u32)));
-      fprintf(stderr, "qsa: GPU sparse indexer active (layers=%u, top_k=%u [%u blocks], wg=%u, weights=%.1f MiB BF16)\n",
-              m->n_idx_layers, b->dsa_top_b * 4u, b->dsa_top_b, b->dsa_wg, wbytes / 1048576.0);
+      const u32 tcm = b->dsa_tc_max;
+      HIP(H.Malloc((void **)&b->dsa_hist1, (size_t)tcm * 2048u * sizeof(u32)));
+      HIP(H.Memset(b->dsa_hist1, 0, (size_t)tcm * 2048u * sizeof(u32)));
+      HIP(H.Malloc((void **)&b->dsa_meta, (size_t)tcm * 4u * sizeof(u32)));
+      HIP(H.Memset(b->dsa_meta, 0, (size_t)tcm * 4u * sizeof(u32)));
+      HIP(H.Malloc((void **)&b->dsa_sel, (size_t)tcm * 512u * sizeof(u32)));
+      if (b->dsa_i8) {
+        HIP(H.Malloc((void **)&b->dsa_cand_u16, (size_t)tcm * 4096u * sizeof(uint16_t)));
+        HIP(H.Malloc((void **)&b->dsa_topk_cnt, (size_t)tcm * sizeof(u32)));
+        HIP(H.Memset(b->dsa_topk_cnt, 0, (size_t)tcm * sizeof(u32)));
+      } else {
+        HIP(H.Malloc((void **)&b->dsa_cand_u, (size_t)tcm * 4096u * sizeof(u32)));
+      }
+      HIP(H.Malloc((void **)&b->dsa_cand_b, (size_t)tcm * 4096u * sizeof(u32)));
+      b->dsa_part_bytes = b->dsa_ver_wmma ? (6u * 1024u * 1024u) : (2u * 1024u * 1024u);
+      HIP(H.Malloc((void **)&b->dsa_part, b->dsa_part_bytes));
+      HIP(H.Malloc((void **)&b->dsa_count, (size_t)tcm * 8u * sizeof(u32)));
+      HIP(H.Memset(b->dsa_count, 0, (size_t)tcm * 8u * sizeof(u32)));
+      if (b->dsa_ver_wmma) {
+        HIP(H.Malloc((void **)&b->dsa_ublk, 6144u * sizeof(u32)));
+        HIP(H.Malloc((void **)&b->dsa_umask, 6144u * sizeof(uint16_t)));
+        HIP(H.Malloc((void **)&b->dsa_ucnt, sizeof(u32)));
+        HIP(H.Memset(b->dsa_ucnt, 0, sizeof(u32)));
+      }
+      fprintf(stderr, "qsa: GPU sparse indexer active (layers=%u, top_k=%u [%u blocks], i8=%d, ver_wmma=%d, tok_v2=%d, score_wg=%u, wg=%u, weights=%.1f MiB BF16)\n",
+              m->n_idx_layers, b->dsa_top_b * 4u, b->dsa_top_b, b->dsa_i8, b->dsa_ver_wmma, b->dsa_tok_v2, b->dsa_score_wg, b->dsa_wg, wbytes / 1048576.0);
     }
   }
   b->hc_rn_buf = -1;
@@ -6363,20 +6420,42 @@ static void dsa_ensure_pos(gpu_backend *b, u32 need) {
   const u32 nk = m->n_kvl ? m->n_kvl : 1u;
   for (u32 kvi = 0; kvi < nk; kvi++) {
     if (!b->dsa_wqk[kvi]) continue;
-    uint16_t *nr = NULL, *np = NULL;
+    uint16_t *nr = NULL;
     HIP(H.Malloc((void **)&nr, (size_t)ncap * 128u * sizeof(uint16_t)));
-    HIP(H.Malloc((void **)&np, (size_t)(ncap / 4u + 1u) * 128u * sizeof(uint16_t)));
-    if (old_cap > 0u) {
-      HIP(H.MemcpyAsync(nr, b->dsa_kraw[kvi], (size_t)old_cap * 128u * sizeof(uint16_t), hipMemcpyDeviceToDevice, cur_stream));
-      HIP(H.MemcpyAsync(np, b->dsa_kpool[kvi], (size_t)(old_cap / 4u) * 128u * sizeof(uint16_t), hipMemcpyDeviceToDevice, cur_stream));
+    if (b->dsa_i8) {
+      int8_t *nq = NULL;
+      float *ns = NULL;
+      HIP(H.Malloc((void **)&nq, (size_t)(ncap / 4u + 1u) * 128u * sizeof(int8_t)));
+      HIP(H.Malloc((void **)&ns, (size_t)(ncap / 4u + 1u) * sizeof(float)));
+      if (old_cap > 0u) {
+        HIP(H.MemcpyAsync(nr, b->dsa_kraw[kvi], (size_t)old_cap * 128u * sizeof(uint16_t), hipMemcpyDeviceToDevice, cur_stream));
+        HIP(H.MemcpyAsync(nq, b->dsa_kpool_q[kvi], (size_t)(old_cap / 4u) * 128u * sizeof(int8_t), hipMemcpyDeviceToDevice, cur_stream));
+        HIP(H.MemcpyAsync(ns, b->dsa_kpool_s[kvi], (size_t)(old_cap / 4u) * sizeof(float), hipMemcpyDeviceToDevice, cur_stream));
+      }
+      if (b->dsa_kraw[kvi]) {
+        HIP(H.StreamSynchronize(cur_stream));
+        H.Free(b->dsa_kraw[kvi]);
+        H.Free(b->dsa_kpool_q[kvi]);
+        H.Free(b->dsa_kpool_s[kvi]);
+      }
+      b->dsa_kraw[kvi] = nr;
+      b->dsa_kpool_q[kvi] = nq;
+      b->dsa_kpool_s[kvi] = ns;
+    } else {
+      uint16_t *np = NULL;
+      HIP(H.Malloc((void **)&np, (size_t)(ncap / 4u + 1u) * 128u * sizeof(uint16_t)));
+      if (old_cap > 0u) {
+        HIP(H.MemcpyAsync(nr, b->dsa_kraw[kvi], (size_t)old_cap * 128u * sizeof(uint16_t), hipMemcpyDeviceToDevice, cur_stream));
+        HIP(H.MemcpyAsync(np, b->dsa_kpool[kvi], (size_t)(old_cap / 4u) * 128u * sizeof(uint16_t), hipMemcpyDeviceToDevice, cur_stream));
+      }
+      if (b->dsa_kraw[kvi]) {
+        HIP(H.StreamSynchronize(cur_stream));
+        H.Free(b->dsa_kraw[kvi]);
+        H.Free(b->dsa_kpool[kvi]);
+      }
+      b->dsa_kraw[kvi] = nr;
+      b->dsa_kpool[kvi] = np;
     }
-    if (b->dsa_kraw[kvi]) {
-      HIP(H.StreamSynchronize(cur_stream));
-      H.Free(b->dsa_kraw[kvi]);
-      H.Free(b->dsa_kpool[kvi]);
-    }
-    b->dsa_kraw[kvi] = nr;
-    b->dsa_kpool[kvi] = np;
   }
   b->dsa_cap = ncap;
 }
@@ -6388,10 +6467,17 @@ static void dsa_ensure_t(gpu_backend *b, u32 T) {
   if (b->dsa_qraw) {
     HIP(H.StreamSynchronize(cur_stream));
     H.Free(b->dsa_qraw);
-    H.Free(b->dsa_qrot);
+    if (b->dsa_qrot) H.Free(b->dsa_qrot), b->dsa_qrot = NULL;
+    if (b->dsa_qrot_q) H.Free(b->dsa_qrot_q), b->dsa_qrot_q = NULL;
+    if (b->dsa_qrot_s) H.Free(b->dsa_qrot_s), b->dsa_qrot_s = NULL;
   }
   HIP(H.Malloc((void **)&b->dsa_qraw, (size_t)ncap * 512u * sizeof(float)));
-  HIP(H.Malloc((void **)&b->dsa_qrot, (size_t)ncap * 4u * 128u * sizeof(uint16_t)));
+  if (b->dsa_i8) {
+    HIP(H.Malloc((void **)&b->dsa_qrot_q, (size_t)ncap * 4u * 128u * sizeof(int8_t)));
+    HIP(H.Malloc((void **)&b->dsa_qrot_s, (size_t)ncap * 4u * sizeof(float)));
+  } else {
+    HIP(H.Malloc((void **)&b->dsa_qrot, (size_t)ncap * 4u * 128u * sizeof(uint16_t)));
+  }
   b->dsa_tcap = ncap;
 }
 
@@ -6403,8 +6489,18 @@ static void dsa_ensure_scores(gpu_backend *b, u32 n_pool) {
   if (b->dsa_scores) {
     HIP(H.StreamSynchronize(cur_stream));
     H.Free(b->dsa_scores);
+    b->dsa_scores = NULL;
   }
-  HIP(H.Malloc((void **)&b->dsa_scores, (size_t)64u * ncap * sizeof(float)));
+  if (b->dsa_scores_u16) {
+    HIP(H.StreamSynchronize(cur_stream));
+    H.Free(b->dsa_scores_u16);
+    b->dsa_scores_u16 = NULL;
+  }
+  if (b->dsa_i8) {
+    HIP(H.Malloc((void **)&b->dsa_scores_u16, (size_t)b->dsa_tc_max * ncap * sizeof(uint16_t)));
+  } else {
+    HIP(H.Malloc((void **)&b->dsa_scores, (size_t)b->dsa_tc_max * ncap * sizeof(float)));
+  }
   b->dsa_scap = ncap;
 }
 
@@ -8893,9 +8989,10 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         void *Q = b->kvrot ? NULL : Qr;
         void *GT = ogt ? b->arena + g->bufs[o->gt].off + o->gtoff + (size_t)t * g->bufs[o->gt].stride : NULL;
         u32 gs = o->gstride;
-        /* Qwen4 QSA/DSA Sparse Attention (opt-in IE_DSA=1): active once n_pool > top_b (pos > 2050).
-         * 100% dense fallback below 2051 tokens; 512x KV bandwidth collapse at 1M context! */
-        if (b->dsa_on && o->layer >= 0 && m->l[o->layer].idx_kpool == 4u && b->dsa_kpool[kvi] &&
+        /* Qwen4 QSA/DSA Sparse Attention v2 (opt-in IE_DSA=1): active once n_pool > top_b (pos > 2050).
+         * 100% dense below 2051 tokens; INT8 k_pool + u16 fused Top-512 + shared-union WMMA verify! */
+        if (b->dsa_on && o->layer >= 0 && m->l[o->layer].idx_kpool == 4u &&
+            (b->dsa_i8 ? (b->dsa_kpool_q[kvi] != NULL) : (b->dsa_kpool[kvi] != NULL)) &&
             !(b->tr_on && o->layer == (int)m->n_layer) &&
             !b->kvq8 && !b->kvq4 && !b->kvrot && !mk.rec && hd == 256u && nhd == nkv * 8u) {
           const u32 n_pool_max = b->tr_on ? (pos >> 2) : ((pos + T) >> 2);
@@ -8909,60 +9006,149 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             u32 s_str = b->dsa_scap;
             u32 is_tr = b->tr_on ? 1u : 0u;
             void *trp = b->tr_on ? (void *)b->tr_dev : NULL;
-            void *kpool_p = (void *)b->dsa_kpool[kvi];
-            for (u32 c0 = 0; c0 < T; c0 += 64u) {
-              u32 Tc = T - c0 < 64u ? T - c0 : 64u;
+            const u32 aligned_kv = ((qst & 15u) == 0u && (((uintptr_t)A) & 15u) == 0u &&
+                                    (((uintptr_t)kc) & 15u) == 0u && (((uintptr_t)vc) & 15u) == 0u);
+            u32 c0_start = 0u;
+            /* Cold prefill dense-prefix fast-path: skip scoring/Top-K for tokens < 4*top_b (100% dense!) */
+            if (!b->tr_on && T > 16u && pos < 4u * top_b && aligned_kv &&
+                (b->k[K_ATTN_FA_HD256_V3] || b->k[K_ATTN_FA_HD256_V2])) {
+              u32 dense_T = 4u * top_b - pos;
+              if (dense_T > T) dense_T = T;
+              if (dense_T >= 32u) {
+                u32 pos_d = pos, hd_d = hd, nh_d = nhd, nkv_d = nkv, gs_d = gs;
+                u32 qst_d = qst, ost_d = ost, gst_d = gst, oqst_d = oqst;
+                void *a_d[] = {&A, &kc, &vc, &Bout, &pos_d, &hd_d, &nh_d, &nkv_d, &GT0, &gs_d,
+                               &qst_d, &ost_d, &gst_d, &dense_T, &Q, &oqst_d};
+                if (b->k[K_ATTN_FA_HD256_V3])
+                  launch(b, K_ATTN_FA_HD256_V3, nkv * ((dense_T + 31u) / 32u) * (nhd / nkv), a_d);
+                else
+                  launch(b, K_ATTN_FA_HD256_V2, nkv * ((dense_T + 15u) / 16u) * ((nhd / nkv + 7u) / 8u), a_d);
+                c0_start = dense_T;
+              }
+            }
+            const u32 c_step = b->dsa_tc_max;
+            for (u32 c0 = c0_start; c0 < T; c0 += c_step) {
+              u32 Tc = T - c0 < c_step ? T - c0 : c_step;
               u32 pos_c = b->tr_on ? pos : (pos + c0);
               u32 np_c = b->tr_on ? (pos >> 2) : ((pos_c + Tc) >> 2);
-              void *qrot_c = (void *)(b->dsa_qrot + (size_t)c0 * 4u * 128u);
-              if (Tc == 1u) {
-                u32 nwg_s = (np_c + 63u) / 64u;
-                if (nwg_s > 80u) nwg_s = 80u;
-                if (nwg_s < 1u) nwg_s = 1u;
-                void *sa[] = {&qrot_c, &kpool_p, &b->dsa_scores, &b->dsa_hist1, &np_c, &nwg_s};
-                launch(b, K_QSA_SCORE_T1, nwg_s, sa);
-              } else {
-                u32 ntile_q = (Tc + 15u) / 16u;
-                u32 nsplit_s = 80u / ntile_q;
-                if (nsplit_s < 1u) nsplit_s = 1u;
-                u32 max_sp = (np_c + 127u) / 128u;
-                if (nsplit_s > max_sp) nsplit_s = max_sp;
-                if (nsplit_s < 1u) nsplit_s = 1u;
-                void *sa[] = {&qrot_c, &kpool_p, &b->dsa_scores, &Tc, &pos_c, &s_str, &np_c, &nsplit_s, &is_tr};
-                launch(b, K_QSA_SCORE_MT, ntile_q * nsplit_s, sa);
-                u32 nw_p1 = 80u / Tc;
-                if (nw_p1 < 1u) nw_p1 = 1u;
-                if (nw_p1 > 40u) nw_p1 = 40u;
-                void *p1a[] = {&b->dsa_scores, &b->dsa_hist1, &Tc, &pos_c, &s_str, &nw_p1, &is_tr};
-                launch(b, K_QSA_TOPK_P1, Tc * nw_p1, p1a);
-              }
               u32 tb_a = top_b;
-              void *c1a[] = {&b->dsa_hist1, &b->dsa_meta, &Tc, &pos_c, &tb_a, &is_tr};
-              launch(b, K_QSA_TOPK_CUT1, Tc, c1a);
-              u32 nw_g = 80u / Tc;
-              if (nw_g < 1u) nw_g = 1u;
-              if (nw_g > 40u) nw_g = 40u;
-              void *ga[] = {&b->dsa_scores, &b->dsa_meta, &b->dsa_sel, &b->dsa_cand_u, &b->dsa_cand_b,
-                            &Tc, &pos_c, &s_str, &tb_a, &nw_g, &is_tr};
-              launch(b, K_QSA_TOPK_GATHER, Tc * nw_g, ga);
-              void *fa[] = {&b->dsa_scores, &b->dsa_meta, &b->dsa_sel, &b->dsa_cand_u, &b->dsa_cand_b,
-                            &Tc, &pos_c, &s_str, &tb_a, &is_tr};
-              launch(b, K_QSA_TOPK_FIN, Tc, fa);
-              /* Unified Sparse Gather Attention over <=512 selected blocks + 0..3 tail [+ DDTree anc] */
-              u32 nsplit_a = b->dsa_wg / (nkv * Tc);
-              if (nsplit_a < 1u) nsplit_a = 1u;
-              if (nsplit_a > 40u) nsplit_a = 40u;
-              u32 max_sa = top_b / 16u;
-              if (max_sa < 1u) max_sa = 1u;
-              if (nsplit_a > max_sa) nsplit_a = max_sa;
+              if (b->dsa_i8) {
+                void *qq_c = (void *)(b->dsa_qrot_q + (size_t)c0 * 4u * 128u);
+                void *qs_c = (void *)(b->dsa_qrot_s + (size_t)c0 * 4u);
+                void *kpq_p = (void *)b->dsa_kpool_q[kvi];
+                void *kps_p = (void *)b->dsa_kpool_s[kvi];
+                if (Tc == 1u) {
+                  u32 nwg_s = (np_c + 127u) / 128u;
+                  if (nwg_s > b->dsa_score_wg) nwg_s = b->dsa_score_wg;
+                  if (nwg_s < 1u) nwg_s = 1u;
+                  void *sa[] = {&qq_c, &qs_c, &kpq_p, &kps_p, &b->dsa_scores_u16, &b->dsa_hist1,
+                                &b->dsa_meta, &b->dsa_topk_cnt, &np_c, &tb_a, &nwg_s};
+                  launch(b, K_QSA_SCORE_T1_I8, nwg_s, sa);
+                } else {
+                  u32 ntile_q = (Tc + 31u) / 32u;
+                  u32 nsplit_s = b->dsa_score_wg / ntile_q;
+                  if (nsplit_s < 1u) nsplit_s = 1u;
+                  u32 max_sp = (np_c + 127u) / 128u;
+                  if (nsplit_s > max_sp) nsplit_s = max_sp;
+                  if (nsplit_s < 1u) nsplit_s = 1u;
+                  void *sa[] = {&qq_c, &qs_c, &kpq_p, &kps_p, &b->dsa_scores_u16,
+                                &Tc, &pos_c, &s_str, &np_c, &nsplit_s, &is_tr};
+                  launch(b, K_QSA_SCORE_MT_I8, ntile_q * nsplit_s, sa);
+                  u32 nw_p1 = b->dsa_score_wg / Tc;
+                  if (nw_p1 < 1u) nw_p1 = 1u;
+                  if (nw_p1 > 40u) nw_p1 = 40u;
+                  void *p1a[] = {&b->dsa_scores_u16, &b->dsa_hist1, &b->dsa_meta, &b->dsa_topk_cnt,
+                                 &Tc, &pos_c, &s_str, &tb_a, &nw_p1, &is_tr};
+                  launch(b, K_QSA_TOPK_P1_CUT1_U16, Tc * nw_p1, p1a);
+                }
+                u32 nw_g = b->dsa_score_wg / Tc;
+                if (nw_g < 1u) nw_g = 1u;
+                if (nw_g > 40u) nw_g = 40u;
+                void *gfa[] = {&b->dsa_scores_u16, &b->dsa_meta, &b->dsa_sel, &b->dsa_cand_u16, &b->dsa_cand_b,
+                               &b->dsa_topk_cnt, &Tc, &pos_c, &s_str, &tb_a, &nw_g, &is_tr};
+                launch(b, K_QSA_TOPK_GFIN_U16, Tc * nw_g, gfa);
+              } else {
+                void *kpool_p = (void *)b->dsa_kpool[kvi];
+                void *qrot_c = (void *)(b->dsa_qrot + (size_t)c0 * 4u * 128u);
+                if (Tc == 1u) {
+                  u32 nwg_s = (np_c + 63u) / 64u;
+                  if (nwg_s > b->dsa_score_wg) nwg_s = b->dsa_score_wg;
+                  if (nwg_s < 1u) nwg_s = 1u;
+                  void *sa[] = {&qrot_c, &kpool_p, &b->dsa_scores, &b->dsa_hist1, &np_c, &nwg_s};
+                  launch(b, K_QSA_SCORE_T1, nwg_s, sa);
+                } else {
+                  u32 ntile_q = (Tc + 15u) / 16u;
+                  u32 nsplit_s = b->dsa_score_wg / ntile_q;
+                  if (nsplit_s < 1u) nsplit_s = 1u;
+                  u32 max_sp = (np_c + 127u) / 128u;
+                  if (nsplit_s > max_sp) nsplit_s = max_sp;
+                  if (nsplit_s < 1u) nsplit_s = 1u;
+                  void *sa[] = {&qrot_c, &kpool_p, &b->dsa_scores, &Tc, &pos_c, &s_str, &np_c, &nsplit_s, &is_tr};
+                  launch(b, K_QSA_SCORE_MT, ntile_q * nsplit_s, sa);
+                  u32 nw_p1 = 80u / Tc;
+                  if (nw_p1 < 1u) nw_p1 = 1u;
+                  if (nw_p1 > 40u) nw_p1 = 40u;
+                  void *p1a[] = {&b->dsa_scores, &b->dsa_hist1, &Tc, &pos_c, &s_str, &nw_p1, &is_tr};
+                  launch(b, K_QSA_TOPK_P1, Tc * nw_p1, p1a);
+                }
+                void *c1a[] = {&b->dsa_hist1, &b->dsa_meta, &Tc, &pos_c, &tb_a, &is_tr};
+                launch(b, K_QSA_TOPK_CUT1, Tc, c1a);
+                u32 nw_g = 80u / Tc;
+                if (nw_g < 1u) nw_g = 1u;
+                if (nw_g > 40u) nw_g = 40u;
+                void *ga[] = {&b->dsa_scores, &b->dsa_meta, &b->dsa_sel, &b->dsa_cand_u, &b->dsa_cand_b,
+                              &Tc, &pos_c, &s_str, &tb_a, &nw_g, &is_tr};
+                launch(b, K_QSA_TOPK_GATHER, Tc * nw_g, ga);
+                void *fa[] = {&b->dsa_scores, &b->dsa_meta, &b->dsa_sel, &b->dsa_cand_u, &b->dsa_cand_b,
+                              &Tc, &pos_c, &s_str, &tb_a, &is_tr};
+                launch(b, K_QSA_TOPK_FIN, Tc, fa);
+              }
               void *Aq = (char *)A + (size_t)c0 * qst;
               void *Bq = Bout ? (char *)Bout + (size_t)c0 * ost : NULL;
               void *Qq = Q ? (char *)Q + (size_t)c0 * oqst : NULL;
               void *Gq = GT0 ? (char *)GT0 + (size_t)c0 * gst : NULL;
               u32 nhv = nhd, nkvv = nkv, gsv = gs, qsv = qst, osv = ost, oqsv = oqst, gstv = gst;
-              void *da[] = {&Aq, &kc, &vc, &b->dsa_sel, &b->dsa_part, &Bq, &pos_c, &nhv, &nkvv, &Tc,
-                            &tb_a, &nsplit_a, &b->dsa_count, &Qq, &Gq, &gsv, &qsv, &osv, &oqsv, &gstv, &trp};
-              launch(b, K_ATTN_DSA_TOK, Tc * nkv * nsplit_a, da);
+              void *ucnt_fb = NULL;
+              /* Shared-Union FP16 WMMA Verify for T=2..16 (linear & DDTree) with zero-sync fallback */
+              if (b->dsa_ver_wmma && Tc >= 2u && Tc <= 16u && aligned_kv) {
+                void *ua[] = {&b->dsa_sel, &b->dsa_ublk, &b->dsa_umask, &b->dsa_ucnt, &Tc, &pos_c, &tb_a, &is_tr};
+                launch(b, K_QSA_UNION_U16, 1u, ua);
+                u32 ns_ver = b->dsa_ver_wg / nkv;
+                if (ns_ver < 1u) ns_ver = 1u;
+                u32 max_v_tb = top_b / 16u;
+                if (max_v_tb < 1u) max_v_tb = 1u;
+                if (ns_ver > max_v_tb) ns_ver = max_v_tb;
+                u32 max_v_mem = (u32)(b->dsa_part_bytes / ((size_t)Tc * nhd * IE_ATL_PSZ));
+                if (max_v_mem < 1u) max_v_mem = 1u;
+                if (ns_ver > max_v_mem) ns_ver = max_v_mem;
+                u32 pstr_v = nhd * ns_ver * (IE_ATL_PSZ / 4u);
+                void *va[] = {&Aq, &kc, &vc, &b->dsa_ublk, &b->dsa_umask, &b->dsa_ucnt,
+                              &b->dsa_part, &Bq, &pos_c, &nhv, &nkvv, &Tc, &ns_ver,
+                              &b->dsa_count, &Qq, &Gq, &gsv, &qsv, &osv, &oqsv, &gstv, &pstr_v, &trp};
+                launch(b, K_ATTN_VER_F16_DSA, nkv * ns_ver, va);
+                ucnt_fb = (void *)b->dsa_ucnt;
+              }
+              /* Unified Sparse Gather Attention (T=1, T>=17 prefill, or zero-sync overflow fallback) */
+              if (!ucnt_fb || b->k[K_ATTN_DSA_TOK_V2]) {
+                u32 nsplit_a = b->dsa_wg / (nkv * Tc);
+                if (nsplit_a < 1u) nsplit_a = 1u;
+                if (nsplit_a > 40u) nsplit_a = 40u;
+                u32 max_sa = top_b / 16u;
+                if (max_sa < 1u) max_sa = 1u;
+                if (nsplit_a > max_sa) nsplit_a = max_sa;
+                u32 max_sa_mem = (u32)(b->dsa_part_bytes / ((size_t)Tc * nhd * IE_ATL_PSZ));
+                if (max_sa_mem < 1u) max_sa_mem = 1u;
+                if (nsplit_a > max_sa_mem) nsplit_a = max_sa_mem;
+                if (b->dsa_tok_v2 || ucnt_fb) {
+                  void *da[] = {&Aq, &kc, &vc, &b->dsa_sel, &b->dsa_part, &Bq, &pos_c, &nhv, &nkvv, &Tc,
+                                &tb_a, &nsplit_a, &b->dsa_count, &Qq, &Gq, &gsv, &qsv, &osv, &oqsv, &gstv, &trp, &ucnt_fb};
+                  launch(b, K_ATTN_DSA_TOK_V2, Tc * nkv * nsplit_a, da);
+                } else {
+                  void *da[] = {&Aq, &kc, &vc, &b->dsa_sel, &b->dsa_part, &Bq, &pos_c, &nhv, &nkvv, &Tc,
+                                &tb_a, &nsplit_a, &b->dsa_count, &Qq, &Gq, &gsv, &qsv, &osv, &oqsv, &gstv, &trp};
+                  launch(b, K_ATTN_DSA_TOK, Tc * nkv * nsplit_a, da);
+                }
+              }
             }
             break;
           }
@@ -9981,17 +10167,34 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         void *qn_p = (void *)b->dsa_qnorm[kvi];
         void *trp = b->tr_on ? (void *)b->tr_dev : NULL;
         float eps_v = m->eps;
-        void *qa[] = {&b->dsa_qraw, &qn_p, &b->dsa_inv_freq, &b->dsa_qrot, &T_v, &pos_v, &eps_v, &trp};
-        launch(b, K_QSA_Q_NORM_ROPE, (T * 4u + 7u) / 8u, qa);
-        if (!b->tr_on) {
-          u32 b_first = pos >> 2;
-          u32 b_end = (pos + T) >> 2;
-          if (b_end > b_first) {
-            u32 nb = b_end - b_first;
-            void *kn_p = (void *)b->dsa_knorm[kvi];
-            void *kp_p = (void *)b->dsa_kpool[kvi];
-            void *ka[] = {&kraw_p, &kn_p, &b->dsa_inv_freq, &kp_p, &b_first, &nb, &eps_v};
-            launch(b, K_QSA_KPOOL_NORM_ROPE, (nb + 7u) / 8u, ka);
+        if (b->dsa_i8) {
+          void *qa[] = {&b->dsa_qraw, &qn_p, &b->dsa_inv_freq, &b->dsa_qrot_q, &b->dsa_qrot_s, &T_v, &pos_v, &eps_v, &trp};
+          launch(b, K_QSA_Q_NORM_ROPE_I8, (T * 4u + 7u) / 8u, qa);
+          if (!b->tr_on) {
+            u32 b_first = pos >> 2;
+            u32 b_end = (pos + T) >> 2;
+            if (b_end > b_first) {
+              u32 nb = b_end - b_first;
+              void *kn_p = (void *)b->dsa_knorm[kvi];
+              void *kpq_p = (void *)b->dsa_kpool_q[kvi];
+              void *kps_p = (void *)b->dsa_kpool_s[kvi];
+              void *ka[] = {&kraw_p, &kn_p, &b->dsa_inv_freq, &kpq_p, &kps_p, &b_first, &nb, &eps_v};
+              launch(b, K_QSA_KPOOL_NORM_ROPE_I8, (nb + 7u) / 8u, ka);
+            }
+          }
+        } else {
+          void *qa[] = {&b->dsa_qraw, &qn_p, &b->dsa_inv_freq, &b->dsa_qrot, &T_v, &pos_v, &eps_v, &trp};
+          launch(b, K_QSA_Q_NORM_ROPE, (T * 4u + 7u) / 8u, qa);
+          if (!b->tr_on) {
+            u32 b_first = pos >> 2;
+            u32 b_end = (pos + T) >> 2;
+            if (b_end > b_first) {
+              u32 nb = b_end - b_first;
+              void *kn_p = (void *)b->dsa_knorm[kvi];
+              void *kp_p = (void *)b->dsa_kpool[kvi];
+              void *ka[] = {&kraw_p, &kn_p, &b->dsa_inv_freq, &kp_p, &b_first, &nb, &eps_v};
+              launch(b, K_QSA_KPOOL_NORM_ROPE, (nb + 7u) / 8u, ka);
+            }
           }
         }
         break;
@@ -16876,6 +17079,41 @@ static void gpu_snap(backend *bk, int save, int k, int hbuf, uint32_t pos) {
   if (rbytes) snap_copy_pipe(b, save ? (void *)snap_ring : (void *)b->ring, save ? (void *)b->ring : (void *)snap_ring, rbytes, save, &pp);
   if (b->sc_ring_bytes) snap_copy_pipe(b, save ? (void *)b->snap_sc[k] : (void *)b->sc_ring, save ? (void *)b->sc_ring : (void *)b->snap_sc[k], b->sc_ring_bytes, save, &pp);
   if (b->ple_ring_bytes) snap_copy_pipe(b, save ? (void *)b->snap_ple[k] : (void *)b->ple_ring, save ? (void *)b->ple_ring : (void *)b->snap_ple[k], b->ple_ring_bytes, save, &pp);
+  /* Qwen4 QSA/DSA snapshot safety: save/restore the (pos & 3) incomplete tail rows of dsa_kraw (<=7.5 KiB) */
+  if (b->dsa_on) {
+    const u32 nk_d = m->n_kvl ? m->n_kvl : 1u;
+    const u32 ntail = pos & 3u;
+    if (save) {
+      b->snap_dsa_pos[k] = pos;
+      if (ntail && !b->snap_dsa_kraw[k]) {
+        const size_t sb = (size_t)nk_d * 3u * 128u * sizeof(uint16_t);
+        if (snap_host()) {
+          b->snap_dsa_kraw[k] = malloc(sb);
+          if (!b->snap_dsa_kraw[k]) ie_die("out of memory (dsa snapshot)");
+        } else {
+          HIP(H.Malloc((void **)&b->snap_dsa_kraw[k], sb));
+        }
+      }
+      if (ntail && b->snap_dsa_kraw[k]) {
+        const u32 base_row = pos - ntail;
+        const size_t tb = (size_t)ntail * 128u * sizeof(uint16_t);
+        for (u32 i = 0; i < nk_d; i++) {
+          if (!b->dsa_wqk[i] || !b->dsa_kraw[i] || base_row + ntail > b->dsa_cap) continue;
+          snap_copy_pipe(b, (void *)(b->snap_dsa_kraw[k] + (size_t)i * 3u * 128u),
+                         (void *)(b->dsa_kraw[i] + (size_t)base_row * 128u), tb, 1, &pp);
+        }
+      }
+    } else if (ntail && b->snap_dsa_pos[k] == pos && b->snap_dsa_kraw[k]) {
+      const u32 base_row = pos - ntail;
+      const size_t tb = (size_t)ntail * 128u * sizeof(uint16_t);
+      dsa_ensure_pos(b, pos);
+      for (u32 i = 0; i < nk_d; i++) {
+        if (!b->dsa_wqk[i] || !b->dsa_kraw[i]) continue;
+        snap_copy_pipe(b, (void *)(b->dsa_kraw[i] + (size_t)base_row * 128u),
+                       (void *)(b->snap_dsa_kraw[k] + (size_t)i * 3u * 128u), tb, 0, &pp);
+      }
+    }
+  }
   if (hb) {
     char *row = b->arena + g->bufs[hbuf].off;
     snap_copy_pipe(b, save ? snap_h : row, save ? row : snap_h, hb, save, &pp);
@@ -17014,7 +17252,7 @@ static size_t gpu_snap_io(backend *bk, int k, int out, void *buf, uint32_t pos) 
   ds_ctx_drain(b);
   snap_async_join(b);
   const model *m = b->m;
-  if (m->n_ple) return SIZE_MAX; /* qwen4 PLE dilated conv ring is not serialized to disk cache yet */
+  if (m->n_ple || b->dsa_on) return SIZE_MAX; /* qwen4 PLE / DSA indexer state is in-memory snap only */
   const graph *g = b->g;
   size_t nr = 0; /* ring rows (sliding window layers), as gpu_snap counts them */
   for (uint32_t i = 0; i < m->n_kvl; i++)
@@ -17098,6 +17336,7 @@ static void gpu_kv_io(backend *bk, int out, uint32_t p0, uint32_t n, void *buf) 
     if (!out && !buf && p0) {
       kv_ensure(b, p0);
       if (b->ds.ready) ds_kv_ensure(b, p0);
+      if (b->dsa_on) dsa_ensure_pos(b, p0);
     }
     return;
   }
@@ -17575,7 +17814,9 @@ static void gpu_synth_kv_seed(backend *bk, uint32_t synth_pos) {
     dsa_ensure_pos(b, need);
     const u32 nk = m->n_kvl ? m->n_kvl : 1u;
     const size_t raw_b = (size_t)synth_pos * 128u * sizeof(uint16_t);
-    const size_t pool_b = (size_t)(synth_pos >> 2) * 128u * sizeof(uint16_t);
+    const size_t n_pb = (size_t)(synth_pos >> 2);
+    const size_t pool_b = n_pb * 128u * (b->dsa_i8 ? sizeof(int8_t) : sizeof(uint16_t));
+    const size_t pool_sb = n_pb * sizeof(float);
     for (u32 i = 0; i < nk; i++) {
       if (!b->dsa_wqk[i]) continue;
       if (raw_b) {
@@ -17590,14 +17831,28 @@ static void gpu_synth_kv_seed(backend *bk, uint32_t synth_pos) {
         }
       }
       if (pool_b) {
-        if (use_synth_k) {
-          uint64_t nb = (uint64_t)pool_b;
-          u32 mode = 1u, wg = (u32)((nb + 8191ull) / 8192ull), sd = 400u + i;
-          void *dp = b->dsa_kpool[i];
-          void *ak[] = {&dp, &nb, &mode, &sd};
-          launch(b, K_INK_KV_SYNTH_FILL_R15, wg, ak);
+        if (b->dsa_i8) {
+          if (use_synth_k) {
+            uint64_t nb = (uint64_t)pool_b;
+            u32 mode = 1u, wg = (u32)((nb + 8191ull) / 8192ull), sd = 400u + i;
+            void *dp = b->dsa_kpool_q[i];
+            void *ak[] = {&dp, &nb, &mode, &sd};
+            launch(b, K_INK_KV_SYNTH_FILL_R15, wg, ak);
+          } else {
+            HIP(H.MemsetAsync(b->dsa_kpool_q[i], fill_byte, pool_b, cur_stream));
+          }
+          /* 0x3D3D3D3D = +0.046201f: guaranteed positive finite normal FP32 scale */
+          HIP(H.MemsetAsync(b->dsa_kpool_s[i], 0x3D, pool_sb, cur_stream));
         } else {
-          HIP(H.MemsetAsync(b->dsa_kpool[i], fill_byte, pool_b, cur_stream));
+          if (use_synth_k) {
+            uint64_t nb = (uint64_t)pool_b;
+            u32 mode = 1u, wg = (u32)((nb + 8191ull) / 8192ull), sd = 400u + i;
+            void *dp = b->dsa_kpool[i];
+            void *ak[] = {&dp, &nb, &mode, &sd};
+            launch(b, K_INK_KV_SYNTH_FILL_R15, wg, ak);
+          } else {
+            HIP(H.MemsetAsync(b->dsa_kpool[i], fill_byte, pool_b, cur_stream));
+          }
         }
       }
     }
@@ -17972,9 +18227,16 @@ static void gpu_accept_tree(backend *bk, const uint8_t *path, uint32_t k) {
         if (L->rec || L->idx_kpool != 4u || !b->dsa_kraw[L->kvi]) continue;
         void *kr_p = (void *)b->dsa_kraw[L->kvi];
         void *kn_p = (void *)b->dsa_knorm[L->kvi];
-        void *kp_p = (void *)b->dsa_kpool[L->kvi];
-        void *ka[] = {&kr_p, &kn_p, &b->dsa_inv_freq, &kp_p, &b_first, &nb, &eps_v};
-        launch(b, K_QSA_KPOOL_NORM_ROPE, (nb + 7u) / 8u, ka);
+        if (b->dsa_i8) {
+          void *kpq_p = (void *)b->dsa_kpool_q[L->kvi];
+          void *kps_p = (void *)b->dsa_kpool_s[L->kvi];
+          void *ka[] = {&kr_p, &kn_p, &b->dsa_inv_freq, &kpq_p, &kps_p, &b_first, &nb, &eps_v};
+          launch(b, K_QSA_KPOOL_NORM_ROPE_I8, (nb + 7u) / 8u, ka);
+        } else {
+          void *kp_p = (void *)b->dsa_kpool[L->kvi];
+          void *ka[] = {&kr_p, &kn_p, &b->dsa_inv_freq, &kp_p, &b_first, &nb, &eps_v};
+          launch(b, K_QSA_KPOOL_NORM_ROPE, (nb + 7u) / 8u, ka);
+        }
       }
     }
   }
@@ -18603,11 +18865,17 @@ static void gpu_close(backend *bk) {
       if (b->dsa_knorm && b->dsa_knorm[i]) H.Free(b->dsa_knorm[i]);
       if (b->dsa_kraw && b->dsa_kraw[i]) H.Free(b->dsa_kraw[i]);
       if (b->dsa_kpool && b->dsa_kpool[i]) H.Free(b->dsa_kpool[i]);
+      if (b->dsa_kpool_q && b->dsa_kpool_q[i]) H.Free(b->dsa_kpool_q[i]);
+      if (b->dsa_kpool_s && b->dsa_kpool_s[i]) H.Free(b->dsa_kpool_s[i]);
     }
     free(b->dsa_wqk), free(b->dsa_qnorm), free(b->dsa_knorm), free(b->dsa_kraw), free(b->dsa_kpool);
+    free(b->dsa_kpool_q), free(b->dsa_kpool_s);
     H.Free(b->dsa_inv_freq), H.Free(b->dsa_qraw), H.Free(b->dsa_qrot), H.Free(b->dsa_scores);
+    H.Free(b->dsa_qrot_q), H.Free(b->dsa_qrot_s), H.Free(b->dsa_scores_u16);
     H.Free(b->dsa_hist1), H.Free(b->dsa_meta), H.Free(b->dsa_sel);
-    H.Free(b->dsa_cand_u), H.Free(b->dsa_cand_b), H.Free(b->dsa_part), H.Free(b->dsa_count);
+    H.Free(b->dsa_cand_u), H.Free(b->dsa_cand_u16), H.Free(b->dsa_cand_b), H.Free(b->dsa_topk_cnt);
+    H.Free(b->dsa_part), H.Free(b->dsa_count);
+    H.Free(b->dsa_ublk), H.Free(b->dsa_umask), H.Free(b->dsa_ucnt);
   }
   H.Free(b->arena), H.Free(b->kc), H.Free(b->vc), H.Free(b->ring), H.Free(b->sc_ring), H.Free(b->sc_hist), H.Free(b->ple_ring), H.Free(b->st), H.Free(b->rec_buf[0]), H.Free(b->rec_buf[1]);
   free(b->ple_toks), free(b->ple_host);
@@ -18664,7 +18932,7 @@ static void gpu_close(backend *bk) {
   for (int k = 0; k < IE_SNAP_MAX; k++) {
     if (snap_host()) {
       if (b->snap_ring[k]) free(b->snap_ring[k]), free(b->snap_st[k]), free(b->snap_h[k]), free(b->snap_sc[k]), free(b->snap_ple[k]);
-      free(b->snap_kv[k]), free(b->snap_dskv[k]), free(b->snap_dfkv[k]);
+      free(b->snap_kv[k]), free(b->snap_dskv[k]), free(b->snap_dfkv[k]), free(b->snap_dsa_kraw[k]);
     } else {
       if (b->snap_ring[k]) {
         H.Free(b->snap_ring[k]), H.Free(b->snap_st[k]), H.Free(b->snap_h[k]), H.Free(b->snap_sc[k]);
@@ -18673,6 +18941,7 @@ static void gpu_close(backend *bk) {
       if (b->snap_kv[k]) H.Free(b->snap_kv[k]);
       if (b->snap_dskv[k]) H.Free(b->snap_dskv[k]);
       if (b->snap_dfkv[k]) H.Free(b->snap_dfkv[k]);
+      if (b->snap_dsa_kraw[k]) H.Free(b->snap_dsa_kraw[k]);
     }
   }
   H.Free(b->am_part), H.Free(b->am_count), H.Free(b->at_count), H.Free(b->at_gcount), H.Free(b->at_part), H.Free(b->tk_buf), H.Free(b->gm_count), H.Free(b->ink_moe_rcount), H.Free(b->ink_qhead_cnt), H.Free(b->ink_sconv_rcnt), H.Free(b->ms_packs1), H.Free(b->ms_npacks1), H.Free(b->ms_packsM), H.Free(b->ms_npacksM);
