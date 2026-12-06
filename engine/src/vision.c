@@ -11,7 +11,9 @@
 #include <wincodec.h>
 #elif defined(IE_NO_IMAGE)
 /* make NO_IMAGE=1: image input answers with an error */
-#elif defined(IE_SYSTEM_IMAGE)
+#else
+#include <dlfcn.h>
+#if defined(IE_SYSTEM_IMAGE)
 #include <jpeglib.h>
 #include <png.h>
 #include <setjmp.h>
@@ -35,6 +37,7 @@
 #include "stb_image.h"
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
+#endif
 #endif
 #endif
 
@@ -1098,18 +1101,81 @@ static uint8_t *decode_image_rgb(vision_ctx *vc, const uint8_t *data, size_t nby
   snprintf(err, errn, "image input is not built in (make NO_IMAGE=1)");
   return NULL;
 }
-#elif !defined(IE_SYSTEM_IMAGE)
-/* Linux default: bundled stb_image.h (PNG, JPEG, BMP, GIF, PNM) with zero external library deps. */
+#else
+/* Runtime WebP decoding on Linux via dlopen(libwebp) with zero build-time link deps. */
+typedef int (*webp_get_info_fn)(const uint8_t *, size_t, int *, int *);
+typedef uint8_t *(*webp_decode_rgb_into_fn)(const uint8_t *, size_t, uint8_t *, size_t, int);
+
+static pthread_once_t webp_once = PTHREAD_ONCE_INIT;
+static webp_get_info_fn webp_get_info_p = NULL;
+static webp_decode_rgb_into_fn webp_decode_rgb_into_p = NULL;
+
+static void webp_load_once(void) {
+  static const char *const libs[] = {
+      "libwebp.so.7", "libwebp.so.6", "libwebp.so", "libwebpdecoder.so.3", "libwebpdecoder.so",
+  };
+  for (size_t i = 0; i < sizeof(libs) / sizeof(libs[0]); i++) {
+    void *h = dlopen(libs[i], RTLD_LAZY | RTLD_LOCAL);
+    if (!h) continue;
+    void *s_info = dlsym(h, "WebPGetInfo");
+    void *s_dec = dlsym(h, "WebPDecodeRGBInto");
+    if (s_info && s_dec) {
+      memcpy(&webp_get_info_p, &s_info, sizeof webp_get_info_p);
+      memcpy(&webp_decode_rgb_into_p, &s_dec, sizeof webp_decode_rgb_into_p);
+      return;
+    }
+    dlclose(h);
+  }
+}
+
+static int is_webp_bytes(const uint8_t *data, size_t nbytes) {
+  return data && nbytes >= 12u && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4);
+}
+
+static uint8_t *decode_webp_rgb(const uint8_t *data, size_t nbytes, uint32_t *ow, uint32_t *oh, char *err, size_t errn) {
+  pthread_once(&webp_once, webp_load_once);
+  if (!webp_get_info_p || !webp_decode_rgb_into_p) {
+    snprintf(err, errn, "WebP image requires libwebp (libwebp.so.7 / libwebpdecoder.so.3 not found)");
+    return NULL;
+  }
+  int iw = 0, ih = 0;
+  if (!webp_get_info_p(data, nbytes, &iw, &ih)) {
+    snprintf(err, errn, "corrupt WebP image header");
+    return NULL;
+  }
+  if (iw <= 0 || ih <= 0 || iw > 16384 || ih > 16384) {
+    snprintf(err, errn, "invalid image dimensions %dx%d", iw, ih);
+    return NULL;
+  }
+  const size_t stride = (size_t)iw * 3u;
+  const size_t total = stride * (size_t)ih;
+  uint8_t *rgb = malloc(total);
+  if (!rgb) {
+    snprintf(err, errn, "out of memory for RGB image");
+    return NULL;
+  }
+  if (!webp_decode_rgb_into_p(data, nbytes, rgb, total, (int)stride)) {
+    free(rgb);
+    snprintf(err, errn, "WebP decode failed (unsupported or corrupt WebP stream)");
+    return NULL;
+  }
+  *ow = (uint32_t)iw, *oh = (uint32_t)ih;
+  return rgb;
+}
+
+#if !defined(IE_SYSTEM_IMAGE)
+/* Linux default: bundled stb_image.h (PNG, JPEG, BMP, GIF, PNM) + runtime libwebp with zero external build deps. */
 static uint8_t *decode_image_rgb(vision_ctx *vc, const uint8_t *data, size_t nbytes, uint32_t *ow, uint32_t *oh, char *err, size_t errn) {
   (void)vc;
   if (!data || !nbytes || nbytes > (size_t)INT_MAX) {
     snprintf(err, errn, "empty or oversized image payload (%zu bytes)", nbytes);
     return NULL;
   }
+  if (is_webp_bytes(data, nbytes)) return decode_webp_rgb(data, nbytes, ow, oh, err, errn);
   int iw = 0, ih = 0, comp = 0;
   if (!stbi_info_from_memory(data, (int)nbytes, &iw, &ih, &comp)) {
     const char *why = stbi_failure_reason();
-    snprintf(err, errn, "unsupported or corrupt image (%s)", why ? why : "PNG/JPEG/BMP/GIF/PNM expected");
+    snprintf(err, errn, "unsupported or corrupt image (%s)", why ? why : "PNG/JPEG/WebP/BMP/GIF/PNM expected");
     return NULL;
   }
   if (iw <= 0 || ih <= 0 || iw > 16384 || ih > 16384) {
@@ -1232,11 +1298,13 @@ static uint8_t *decode_jpeg_rgb(const uint8_t *data, size_t nbytes, uint32_t *ow
 
 static uint8_t *decode_image_rgb(vision_ctx *vc, const uint8_t *data, size_t nbytes, uint32_t *ow, uint32_t *oh, char *err, size_t errn) {
   (void)vc;
+  if (is_webp_bytes(data, nbytes)) return decode_webp_rgb(data, nbytes, ow, oh, err, errn);
   if (nbytes >= 8 && !memcmp(data, "\x89PNG\r\n\x1a\n", 8)) return decode_png_rgb(data, nbytes, ow, oh, err, errn);
   if (nbytes >= 2 && data[0] == 0xFF && data[1] == 0xD8) return decode_jpeg_rgb(data, nbytes, ow, oh, err, errn);
-  snprintf(err, errn, "unsupported image format (PNG or JPEG expected)");
+  snprintf(err, errn, "unsupported image format (PNG, JPEG, or WebP expected)");
   return NULL;
 }
+#endif
 #endif
 
 /* Qwen3.5 smart_resize: snap (w, h) to multiples of factor = patch_size * merge_size (32)
