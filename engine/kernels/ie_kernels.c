@@ -25852,3 +25852,699 @@ KERNEL ie_attn_pf4x8_f16_dsa(const G float *q, const G kvt *kc, const G kvt *vc,
   }
 }
 #endif
+#if defined(__GFX11__) && !defined(IE_KV_Q4) && !defined(IE_KV_Q8) && !defined(IE_KV_F32)
+/* === PATCH 20A: BQ=64 2-WAY SPLIT-D FLASHATTENTION V4 === */
+#if defined(IE_CPU_SIM)
+#define fa20_rfl(x) (x)
+#else
+#define fa20_rfl(x) __builtin_amdgcn_readfirstlane((int)(x))
+#endif
+
+static LDS struct {
+  union {
+    fa15_u2 v[256u][8u];             /* 16,384 B: transposed V[d=0..255][t=0..31] */
+    float ep[16u][256u];             /* 16,384 B: epilogue staging (4 phases x 16 rows) */
+  } kv;                              /* 16,384 B */
+  float s_red[4u][2u][2u][4u][32u];  /*  8,192 B: [w_q][dst_wd][khalf][ri=0..3][l] */
+  f16 p[4u][16u][40u];               /*  5,120 B: 0-conflict padded P */
+  union {
+    float m_row[4u][16u];            /*    256 B: online row max */
+    float l_inv[4u][16u];            /*    256 B: final 1/l_row */
+  } ml;                              /*    256 B */
+  float alpha[4u][16u];              /*    256 B */
+  u8 need_r[4u][4u];                 /*     16 B */
+} fa20_dk_lds __attribute__((aligned(16))); /* 30,224 B <= 32,768 B -> 2 WGs/CU */
+
+KERNEL ie_attn_fa_hd256_v4_dk(const G float *q, const G kvt *kc, const G kvt *vc, G float *out, u32 pos0, u32 hd,
+                              u32 n_head, u32 n_kv, const G float *gate, u32 gstride, u32 qs, u32 os, u32 gs, u32 T,
+                              G u8 *qo, u32 oqs) {
+  (void)hd;
+  const u32 ga = n_head / n_kv;
+  const u32 n_tiles = (T + 63u) >> 6u;
+  const u32 wid = wgid();
+  const u32 gh = wid % ga;
+  const u32 tmp = wid / ga;
+  const u32 raw_tile = tmp % n_tiles;
+  const u32 kv_h = tmp / n_tiles;
+  if (kv_h >= n_kv) return;
+  const u32 tile_id = n_tiles - 1u - raw_tile;
+  const u32 t0_blk = tile_id << 6u;
+  const u32 head = kv_h * ga + gh;
+
+  const u32 kv_stride = n_kv * 256u;
+  const unsigned long kv_row_b = (unsigned long)kv_stride * sizeof(kvt);
+  const u32 t0_init = tid();
+  const u32 w = (u32)fa20_rfl(t0_init >> 5u);
+  const u32 w_q = w >> 1u, w_d = w & 1u;
+
+  const float qscale = 0.0625f * 1.4426950408889634f;
+  fa15_h16 q_reg[8];
+  {
+    const u32 c0 = lane() & 15u;
+    const u32 q_row = t0_blk + 16u * w_q + c0;
+    const u32 qt = q_row < T ? q_row : T - 1u;
+    const G f32x4 *p4 = (const G f32x4 *)((const G float *)((const G u8 *)q + (unsigned long)qt * qs)
+                                          + (unsigned long)head * 256u + 128u * w_d);
+#pragma unroll
+    for (u32 ds = 0u; ds < 8u; ds++) {
+      const f32x4 a0 = p4[4u * ds + 0u] * qscale;
+      const f32x4 a1 = p4[4u * ds + 1u] * qscale;
+      const f32x4 a2 = p4[4u * ds + 2u] * qscale;
+      const f32x4 a3 = p4[4u * ds + 3u] * qscale;
+      q_reg[ds] = (fa15_h16){
+          (f16)a0.x, (f16)a0.y, (f16)a0.z, (f16)a0.w,
+          (f16)a1.x, (f16)a1.y, (f16)a1.z, (f16)a1.w,
+          (f16)a2.x, (f16)a2.y, (f16)a2.z, (f16)a2.w,
+          (f16)a3.x, (f16)a3.y, (f16)a3.z, (f16)a3.w};
+    }
+  }
+
+  v8f o_reg[8];
+#pragma unroll
+  for (u32 di = 0u; di < 8u; di++) o_reg[di] = (v8f)(0.0f);
+
+  if (t0_init < 64u) fa20_dk_lds.ml.m_row[t0_init >> 4u][t0_init & 15u] = -1e30f;
+  if (t0_init < 4u) *(LDSP u32 *)&fa20_dk_lds.need_r[t0_init][0u] = 0u;
+  float l_row0 = 0.0f, l_row1 = 0.0f, l_row2 = 0.0f, l_row3 = 0.0f;
+  lbarrier();
+
+  const u32 min_q_pos = pos0 + t0_blk;
+  const u32 max_pos = pos0 + (t0_blk + 63u < T ? (t0_blk + 63u) : (T - 1u));
+  const u32 k_end = max_pos + 1u;
+  const u32 k_tiles = (k_end + 31u) >> 5u;
+  const u32 k_full = (min_q_pos + 1u) >> 5u;
+
+  const G u8 *kc_h_wd = (const G u8 *)(kc + (unsigned long)kv_h * 256u + 128u * w_d);
+  const G kvt *vc_base_h = vc + (unsigned long)kv_h * 256u;
+
+  for (u32 kt = 0u; kt < k_tiles; kt++) {
+    const u32 kb = kt << 5u;
+    const int is_full = (kt < k_full);
+    u32 l = lane();
+    __asm__ volatile("" : "+v"(l));
+    const u32 c = l & 15u;
+
+    /* Step 1: DIRECT-K Q*K^T (double-buffered bk0/bk1, 16 WMMAs/wave, 0 K LDS, 0 barriers before!) */
+    float z_s = 0.0f; __asm__ volatile("" : "+v"(z_s));
+    v8f s0 = (v8f){z_s, z_s, z_s, z_s, z_s, z_s, z_s, z_s}; __asm__ volatile("" : "+v"(s0));
+    v8f s1 = (v8f){z_s, z_s, z_s, z_s, z_s, z_s, z_s, z_s}; __asm__ volatile("" : "+v"(s1));
+    {
+      const G u8 *kp0, *kp1;
+      if (__builtin_expect(is_full, 1)) {
+        kp0 = kc_h_wd + (unsigned long)(kb + c) * kv_row_b;
+        kp1 = kp0 + 16ul * kv_row_b;
+      } else {
+        const u32 r0 = (kb + c < k_end) ? (kb + c) : 0u;
+        const u32 r1 = (kb + 16u + c < k_end) ? (kb + 16u + c) : 0u;
+        kp0 = kc_h_wd + (unsigned long)r0 * kv_row_b;
+        kp1 = kc_h_wd + (unsigned long)r1 * kv_row_b;
+      }
+      const G u32x4 *kp0v = (const G u32x4 *)kp0;
+      const G u32x4 *kp1v = (const G u32x4 *)kp1;
+      fa15_h16 bk0;
+      { u32x4 _k[2] = { kp0v[0], kp0v[1] }; bk0 = __builtin_bit_cast(fa15_h16, _k); __asm__ volatile("" : "+v"(bk0)); }
+#pragma unroll
+      for (u32 ds = 0u; ds < 8u; ds++) {
+        fa15_h16 bk1;
+        { u32x4 _k[2] = { kp1v[2u * ds], kp1v[2u * ds + 1u] }; bk1 = __builtin_bit_cast(fa15_h16, _k); __asm__ volatile("" : "+v"(bk1)); }
+        s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[ds], bk0, s0); __asm__ volatile("" : "+v"(s0));
+        if (ds + 1u < 8u) {
+          u32x4 _k[2] = { kp0v[2u * ds + 2u], kp0v[2u * ds + 3u] };
+          bk0 = __builtin_bit_cast(fa15_h16, _k); __asm__ volatile("" : "+v"(bk0));
+        }
+        s1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[ds], bk1, s1); __asm__ volatile("" : "+v"(s1));
+      }
+    }
+
+    u32 l_sr = lane(); __asm__ volatile("" : "+v"(l_sr));
+    LDSP float *sr_wr = &fa20_dk_lds.s_red[w_q][w_d ^ 1u][0u][0u][l_sr];
+    float my00, my01, my02, my03, my10, my11, my12, my13;
+    if (w_d == 0u) {
+      my00 = s0[0]; my01 = s0[1]; my02 = s0[2]; my03 = s0[3];
+      my10 = s1[0]; my11 = s1[1]; my12 = s1[2]; my13 = s1[3];
+      sr_wr[0u] = s0[4]; sr_wr[32u] = s0[5]; sr_wr[64u] = s0[6]; sr_wr[96u] = s0[7];
+      sr_wr[128u] = s1[4]; sr_wr[160u] = s1[5]; sr_wr[192u] = s1[6]; sr_wr[224u] = s1[7];
+    } else {
+      my00 = s0[4]; my01 = s0[5]; my02 = s0[6]; my03 = s0[7];
+      my10 = s1[4]; my11 = s1[5]; my12 = s1[6]; my13 = s1[7];
+      sr_wr[0u] = s0[0]; sr_wr[32u] = s0[1]; sr_wr[64u] = s0[2]; sr_wr[96u] = s0[3];
+      sr_wr[128u] = s1[0]; sr_wr[160u] = s1[1]; sr_wr[192u] = s1[2]; sr_wr[224u] = s1[3];
+    }
+    __asm__ volatile("" : "+v"(my00), "+v"(my01), "+v"(my02), "+v"(my03),
+                          "+v"(my10), "+v"(my11), "+v"(my12), "+v"(my13) :: "memory");
+
+    /* Issue V global loads NOW (bk0/bk1 + half of s0/s1 dead; overlaps B1 + s_red + all 4 softmaxes!) */
+    u32x4 kv_buf[4];
+    {
+      const G kvt *vc_h = vc_base_h + l_sr * 8u;
+      const u32 v_tk0 = w << 2u;
+      if (__builtin_expect(is_full, 1)) {
+        const G u8 *vp0 = (const G u8 *)(vc_h + (unsigned long)(kb + v_tk0) * kv_stride);
+        kv_buf[0] = *(const G u32x4 *)(vp0);
+        kv_buf[1] = *(const G u32x4 *)(vp0 + kv_row_b);
+        kv_buf[2] = *(const G u32x4 *)(vp0 + 2ul * kv_row_b);
+        kv_buf[3] = *(const G u32x4 *)(vp0 + 3ul * kv_row_b);
+      } else {
+#pragma unroll
+        for (u32 vi = 0u; vi < 4u; vi++) {
+          const u32 vp = kb + v_tk0 + vi;
+          const u32 vr = (vp < k_end) ? vp : 0u;
+          kv_buf[vi] = *(const G u32x4 *)(vc_h + (unsigned long)vr * kv_stride);
+        }
+      }
+    }
+    lbarrier(); /* BARRIER 1: s_red ready AND prev P*V done reading kv.v/p/alpha */
+
+    /* Step 2: 2-way reduce + online softmax (4 rows/wave-half) + store V */
+    u32 l_sm = lane(); __asm__ volatile("" : "+v"(l_sm));
+    const u32 h_sm = l_sm >> 4u, c_sm = l_sm & 15u, r_sm0 = 8u * w_d + h_sm;
+    u32 any_chg_b = 0u;
+    const LDSP float *sr_rd = &fa20_dk_lds.s_red[w_q][w_d][0u][0u][l_sm];
+    const u32 q_pos0 = pos0 + t0_blk + 16u * w_q + r_sm0;
+#define FA20_DK_SM(MY0_, MY1_, RI_, ROFF_, LR_) do { \
+      const u32 _rl = r_sm0 + (ROFF_); \
+      float _s0 = (MY0_) + sr_rd[(RI_) * 32u]; \
+      float _s1 = (MY1_) + sr_rd[128u + (RI_) * 32u]; \
+      const float _mo = fa20_dk_lds.ml.m_row[w_q][_rl]; \
+      float _p0, _p1, _alp; \
+      if (__builtin_expect(is_full, 1)) { \
+        float _rm = fa18_max_dpp(__builtin_fmaxf(_s0, _s1)); \
+        _rm = __builtin_fmaxf(_rm, fa13_swz_f(_rm, 0x101F)); \
+        _rm = __builtin_fmaxf(_rm, fa13_swz_f(_rm, 0x201F)); \
+        const float _mn = __builtin_fmaxf(_mo, _rm); \
+        _alp = fa13_exp2f(_mo - _mn); \
+        _p0 = fa13_exp2f(_s0 - _mn); _p1 = fa13_exp2f(_s1 - _mn); \
+        (LR_) = (LR_) * _alp + (_p0 + _p1); \
+        if (c_sm == 0u) fa20_dk_lds.ml.m_row[w_q][_rl] = _mn; \
+      } else { \
+        const u32 _qp = q_pos0 + (ROFF_); \
+        const u32 _k0 = kb + c_sm, _k1 = kb + 16u + c_sm; \
+        const int _v0 = (_k0 <= _qp && _k0 < k_end), _v1 = (_k1 <= _qp && _k1 < k_end); \
+        if (!_v0) _s0 = -1e30f; if (!_v1) _s1 = -1e30f; \
+        float _rm = fa18_max_dpp(__builtin_fmaxf(_s0, _s1)); \
+        _rm = __builtin_fmaxf(_rm, fa13_swz_f(_rm, 0x101F)); \
+        _rm = __builtin_fmaxf(_rm, fa13_swz_f(_rm, 0x201F)); \
+        const float _mn = __builtin_fmaxf(_mo, _rm); \
+        _alp = fa13_exp2f(_mo - _mn); \
+        _p0 = _v0 ? fa13_exp2f(_s0 - _mn) : 0.0f; _p1 = _v1 ? fa13_exp2f(_s1 - _mn) : 0.0f; \
+        (LR_) = (LR_) * _alp + (_p0 + _p1); \
+        if (c_sm == 0u) fa20_dk_lds.ml.m_row[w_q][_rl] = _mn; \
+      } \
+      fa20_dk_lds.p[w_q][_rl][c_sm] = (f16)_p0; fa20_dk_lds.p[w_q][_rl][16u + c_sm] = (f16)_p1; \
+      any_chg_b |= (u32)(_alp != 1.0f); \
+      __asm__ volatile("" : "+v"(any_chg_b)); \
+      if (c_sm == 0u) fa20_dk_lds.alpha[w_q][_rl] = _alp; \
+    } while (0)
+    FA20_DK_SM(my00, my10, 0u, 0u, l_row0);
+    FA20_DK_SM(my01, my11, 1u, 2u, l_row1);
+    FA20_DK_SM(my02, my12, 2u, 4u, l_row2);
+    FA20_DK_SM(my03, my13, 3u, 6u, l_row3);
+#undef FA20_DK_SM
+    {
+      const u32 any_chg = __builtin_amdgcn_ballot_w32(any_chg_b != 0u);
+      if (c_sm == 0u && h_sm == 0u) fa20_dk_lds.need_r[w_q][w_d] = (u8)(any_chg != 0u);
+    }
+    {
+      const u32 q4 = w >> 1u, sub = w & 1u;
+#pragma unroll
+      for (u32 p = 0u; p < 4u; p++) {
+        const u32 b0 = kv_buf[0][p], b1 = kv_buf[1][p], b2 = kv_buf[2][p], b3 = kv_buf[3][p];
+        const u32 d0 = l_sm * 8u + 2u * p, d1 = d0 + 1u;
+        const u32 sw0 = (d0 & 3u) ^ ((d0 >> 3u) & 3u), sw1 = (d1 & 3u) ^ ((d1 >> 3u) & 3u);
+        fa20_dk_lds.kv.v[d0][((q4 ^ sw0) << 1u) | sub] = (fa15_u2){
+            __builtin_amdgcn_perm(b1, b0, 0x05040100u), __builtin_amdgcn_perm(b3, b2, 0x05040100u)};
+        fa20_dk_lds.kv.v[d1][((q4 ^ sw1) << 1u) | sub] = (fa15_u2){
+            __builtin_amdgcn_perm(b1, b0, 0x07060302u), __builtin_amdgcn_perm(b3, b2, 0x07060302u)};
+      }
+    }
+    lbarrier(); /* BARRIER 2: kv.v + p + alpha + need_r ready AND s_red dead! */
+
+    /* Step 3: Rescale o_reg[0..7] + double-buffered P*V WMMA (16 WMMAs/wave, 0 s_setprio!) */
+    u32 l_pv = lane(); __asm__ volatile("" : "+v"(l_pv));
+    const u32 h_pv = l_pv >> 4u, c_pv = l_pv & 15u;
+    const u32 nr_u = (u32)fa20_rfl(*(const LDSP u32 *)&fa20_dk_lds.need_r[w_q][0u]);
+    if (__builtin_expect(nr_u != 0u, 0)) {
+#pragma clang loop unroll(disable)
+      for (u32 v = 0u; v < 8u; v++) {
+        const float a = fa20_dk_lds.alpha[w_q][2u * v + h_pv];
+        o_reg[0][v] *= a; o_reg[1][v] *= a; o_reg[2][v] *= a; o_reg[3][v] *= a;
+        o_reg[4][v] *= a; o_reg[5][v] *= a; o_reg[6][v] *= a; o_reg[7][v] *= a;
+      }
+    }
+    {
+      const u32 d0_pv = 128u * w_d + c_pv;
+      const u32 sw_pv = (d0_pv & 3u) ^ ((d0_pv >> 3u) & 3u);
+      const LDSP u32x4 *v_rd_0 = (const LDSP u32x4 *)&fa20_dk_lds.kv.v[d0_pv][(0u ^ sw_pv) << 1u];
+      const LDSP u32x4 *v_rd_1 = (const LDSP u32x4 *)&fa20_dk_lds.kv.v[d0_pv][(1u ^ sw_pv) << 1u];
+      const LDSP u32x4 *v_rd_2 = (const LDSP u32x4 *)&fa20_dk_lds.kv.v[d0_pv][(2u ^ sw_pv) << 1u];
+      const LDSP u32x4 *v_rd_3 = (const LDSP u32x4 *)&fa20_dk_lds.kv.v[d0_pv][(3u ^ sw_pv) << 1u];
+      const LDSP fa15_h16 *p_rd0 = (const LDSP fa15_h16 *)&fa20_dk_lds.p[w_q][c_pv][0u];
+      const fa15_h16 pa0 = p_rd0[0];
+      fa15_h16 bv0, bv1;
+#define FA20_LDV(DST_, R0_, R1_, OFF_) do { \
+        u32x4 _va[2] = { (R0_)[OFF_], (R1_)[OFF_] }; \
+        (DST_) = __builtin_bit_cast(fa15_h16, _va); __asm__ volatile("" : "+v"(DST_)); \
+      } while (0)
+      FA20_LDV(bv0, v_rd_0, v_rd_1, 0u);   FA20_LDV(bv1, v_rd_2, v_rd_3, 64u);
+      o_reg[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv0, o_reg[0]); __asm__ volatile("" : "+v"(o_reg[0]));
+      FA20_LDV(bv0, v_rd_0, v_rd_1, 128u);
+      o_reg[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv1, o_reg[1]); __asm__ volatile("" : "+v"(o_reg[1]));
+      FA20_LDV(bv1, v_rd_2, v_rd_3, 192u);
+      o_reg[2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv0, o_reg[2]); __asm__ volatile("" : "+v"(o_reg[2]));
+      FA20_LDV(bv0, v_rd_0, v_rd_1, 256u);
+      o_reg[3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv1, o_reg[3]); __asm__ volatile("" : "+v"(o_reg[3]));
+      FA20_LDV(bv1, v_rd_2, v_rd_3, 320u);
+      o_reg[4] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv0, o_reg[4]); __asm__ volatile("" : "+v"(o_reg[4]));
+      FA20_LDV(bv0, v_rd_0, v_rd_1, 384u);
+      o_reg[5] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv1, o_reg[5]); __asm__ volatile("" : "+v"(o_reg[5]));
+      FA20_LDV(bv1, v_rd_2, v_rd_3, 448u);
+      o_reg[6] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv0, o_reg[6]); __asm__ volatile("" : "+v"(o_reg[6]));
+      FA20_LDV(bv0, v_rd_2, v_rd_3, 0u);
+      o_reg[7] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv1, o_reg[7]); __asm__ volatile("" : "+v"(o_reg[7]));
+      const fa15_h16 pa1 = p_rd0[1];
+      FA20_LDV(bv1, v_rd_0, v_rd_1, 64u);
+      o_reg[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv0, o_reg[0]); __asm__ volatile("" : "+v"(o_reg[0]));
+      FA20_LDV(bv0, v_rd_2, v_rd_3, 128u);
+      o_reg[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv1, o_reg[1]); __asm__ volatile("" : "+v"(o_reg[1]));
+      FA20_LDV(bv1, v_rd_0, v_rd_1, 192u);
+      o_reg[2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv0, o_reg[2]); __asm__ volatile("" : "+v"(o_reg[2]));
+      FA20_LDV(bv0, v_rd_2, v_rd_3, 256u);
+      o_reg[3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv1, o_reg[3]); __asm__ volatile("" : "+v"(o_reg[3]));
+      FA20_LDV(bv1, v_rd_0, v_rd_1, 320u);
+      o_reg[4] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv0, o_reg[4]); __asm__ volatile("" : "+v"(o_reg[4]));
+      FA20_LDV(bv0, v_rd_2, v_rd_3, 384u);
+      o_reg[5] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv1, o_reg[5]); __asm__ volatile("" : "+v"(o_reg[5]));
+      FA20_LDV(bv1, v_rd_0, v_rd_1, 448u);
+      o_reg[6] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv0, o_reg[6]); __asm__ volatile("" : "+v"(o_reg[6]));
+      o_reg[7] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv1, o_reg[7]); __asm__ volatile("" : "+v"(o_reg[7]));
+#undef FA20_LDV
+    }
+  }
+
+  lbarrier();
+  {
+    const u32 l = lane(), h = l >> 4u, c = l & 15u, r_loc0 = 8u * w_d + h;
+    const float lt0 = fa15_sum16(l_row0), lt1 = fa15_sum16(l_row1);
+    const float lt2 = fa15_sum16(l_row2), lt3 = fa15_sum16(l_row3);
+    if (c == 0u) {
+      fa20_dk_lds.ml.l_inv[w_q][r_loc0 + 0u] = lt0 > 0.0f ? (1.0f / lt0) : 0.0f;
+      fa20_dk_lds.ml.l_inv[w_q][r_loc0 + 2u] = lt1 > 0.0f ? (1.0f / lt1) : 0.0f;
+      fa20_dk_lds.ml.l_inv[w_q][r_loc0 + 4u] = lt2 > 0.0f ? (1.0f / lt2) : 0.0f;
+      fa20_dk_lds.ml.l_inv[w_q][r_loc0 + 6u] = lt3 > 0.0f ? (1.0f / lt3) : 0.0f;
+    }
+  }
+  lbarrier();
+
+  const u32 q_nb = (n_head * 256u) >> 5u;
+  const u32 b_base = head * 8u;
+  const u32 l_ep = lane(), h_ep = l_ep >> 4u, c_ep = l_ep & 15u;
+#pragma clang loop unroll(disable)
+  for (u32 qb = 0u; qb < 4u; qb++) {
+    const u32 r_base = t0_blk + 16u * qb;
+    if (r_base >= T) break;
+    const u32 nr = (T - r_base < 16u) ? (T - r_base) : 16u;
+    if (qb > 0u) lbarrier();
+    if (w_q == qb) {
+#pragma unroll
+      for (u32 v = 0u; v < 8u; v++) {
+        const u32 r_loc = 2u * v + h_ep;
+        const float inv = fa20_dk_lds.ml.l_inv[qb][r_loc];
+#pragma unroll
+        for (u32 di = 0u; di < 8u; di++)
+          fa20_dk_lds.kv.ep[r_loc][128u * w_d + 16u * di + c_ep] = o_reg[di][v] * inv;
+      }
+    }
+    lbarrier();
+    for (u32 r_loc = 0u; r_loc < nr; r_loc++) {
+      const u32 tok = r_base + r_loc;
+      const u32 d = w * 32u + l_ep;
+      float val = fa20_dk_lds.kv.ep[r_loc][d];
+      if (gate) {
+        const G float *gp = (const G float *)((const G u8 *)gate + (unsigned long)tok * gs)
+                            + (unsigned long)head * gstride;
+        val *= fa13_fast_sig(gp[d]);
+      }
+      if (out) {
+        G float *op = (G float *)((G u8 *)out + (unsigned long)tok * os) + (unsigned long)head * 256u;
+        op[d] = val;
+      }
+      if (qo) quant_wave(val, b_base + w, qo + (unsigned long)tok * oqs, q_nb);
+    }
+  }
+}
+
+/* === PATCH 20A-2: ie_attn_fa_hd256_v4_klds (BQ=64, 2-way split-D, LDS-K union V, 0 s_setprio, w=8) === */
+static LDS struct {
+  union {
+    fa15_h16 k[32u][16u];            /* 16,384 B */
+    fa15_u2 v[256u][8u];             /* 16,384 B */
+    float ep[16u][256u];             /* 16,384 B */
+  } kv;                              /* 16,384 B */
+  float s_red[4u][2u][2u][4u][32u];  /*  8,192 B */
+  f16 p[4u][16u][40u];               /*  5,120 B */
+  union {
+    float m_row[4u][16u];
+    float l_inv[4u][16u];
+  } ml;                              /*    256 B */
+  float alpha[4u][16u];              /*    256 B */
+  u8 need_r[4u][4u];                 /*     16 B */
+} fa20_kl_lds __attribute__((aligned(16))); /* 30,224 B <= 32,768 B -> 2 WGs/CU */
+
+KERNEL ie_attn_fa_hd256_v4_klds(const G float *q, const G kvt *kc, const G kvt *vc, G float *out, u32 pos0, u32 hd,
+                                u32 n_head, u32 n_kv, const G float *gate, u32 gstride, u32 qs, u32 os, u32 gs, u32 T,
+                                G u8 *qo, u32 oqs) {
+  (void)hd;
+  const u32 ga = n_head / n_kv;
+  const u32 n_tiles = (T + 63u) >> 6u;
+  const u32 wid = wgid();
+  const u32 gh = wid % ga;
+  const u32 tmp = wid / ga;
+  const u32 raw_tile = tmp % n_tiles;
+  const u32 kv_h = tmp / n_tiles;
+  if (kv_h >= n_kv) return;
+  const u32 tile_id = n_tiles - 1u - raw_tile;
+  const u32 t0_blk = tile_id << 6u;
+  const u32 head = kv_h * ga + gh;
+
+  const u32 kv_stride = n_kv * 256u;
+  const unsigned long kv_row_b = (unsigned long)kv_stride * sizeof(kvt);
+  const u32 t0_init = tid();
+  const u32 w = (u32)fa20_rfl(t0_init >> 5u);
+  const u32 w_q = w >> 1u, w_d = w & 1u;
+
+  const float qscale = 0.0625f * 1.4426950408889634f;
+  fa15_h16 q_reg[8];
+  {
+    const u32 c0 = lane() & 15u;
+    const u32 q_row = t0_blk + 16u * w_q + c0;
+    const u32 qt = q_row < T ? q_row : T - 1u;
+    const G f32x4 *p4 = (const G f32x4 *)((const G float *)((const G u8 *)q + (unsigned long)qt * qs)
+                                          + (unsigned long)head * 256u + 128u * w_d);
+#pragma unroll
+    for (u32 ds = 0u; ds < 8u; ds++) {
+      const f32x4 a0 = p4[4u * ds + 0u] * qscale;
+      const f32x4 a1 = p4[4u * ds + 1u] * qscale;
+      const f32x4 a2 = p4[4u * ds + 2u] * qscale;
+      const f32x4 a3 = p4[4u * ds + 3u] * qscale;
+      q_reg[ds] = (fa15_h16){
+          (f16)a0.x, (f16)a0.y, (f16)a0.z, (f16)a0.w,
+          (f16)a1.x, (f16)a1.y, (f16)a1.z, (f16)a1.w,
+          (f16)a2.x, (f16)a2.y, (f16)a2.z, (f16)a2.w,
+          (f16)a3.x, (f16)a3.y, (f16)a3.z, (f16)a3.w};
+    }
+  }
+
+  v8f o_reg[8];
+#pragma unroll
+  for (u32 di = 0u; di < 8u; di++) o_reg[di] = (v8f)(0.0f);
+
+  if (t0_init < 64u) fa20_kl_lds.ml.m_row[t0_init >> 4u][t0_init & 15u] = -1e30f;
+  if (t0_init < 4u) *(LDSP u32 *)&fa20_kl_lds.need_r[t0_init][0u] = 0u;
+  float l_row0 = 0.0f, l_row1 = 0.0f, l_row2 = 0.0f, l_row3 = 0.0f;
+
+  const u32 min_q_pos = pos0 + t0_blk;
+  const u32 max_pos = pos0 + (t0_blk + 63u < T ? (t0_blk + 63u) : (T - 1u));
+  const u32 k_end = max_pos + 1u;
+  const u32 k_tiles = (k_end + 31u) >> 5u;
+  const u32 k_full = (min_q_pos + 1u) >> 5u;
+
+  const G kvt *kc_base_h = kc + (unsigned long)kv_h * 256u;
+  const G kvt *vc_base_h = vc + (unsigned long)kv_h * 256u;
+
+  u32x4 kv_buf[4];
+#define FA20KL_FETCH_K(kb_, is_full_, th_) do { \
+    const u32 _ktk = (th_) >> 4u, _kch = (th_) & 15u; \
+    const G kvt *_kh = kc_base_h + _kch * 16u; \
+    if (__builtin_expect((is_full_), 1)) { \
+      const G u8 *_pb = (const G u8 *)(_kh + (unsigned long)((kb_) + _ktk) * kv_stride); \
+      const G u32x4 *_p0 = (const G u32x4 *)_pb; \
+      const G u32x4 *_p1 = (const G u32x4 *)(_pb + 16ul * kv_row_b); \
+      kv_buf[0] = _p0[0]; kv_buf[1] = _p0[1]; kv_buf[2] = _p1[0]; kv_buf[3] = _p1[1]; \
+    } else { \
+      const u32 _r0 = ((kb_) + _ktk < k_end) ? ((kb_) + _ktk) : 0u; \
+      const u32 _r1 = ((kb_) + _ktk + 16u < k_end) ? ((kb_) + _ktk + 16u) : 0u; \
+      const G u32x4 *_p0 = (const G u32x4 *)(_kh + (unsigned long)_r0 * kv_stride); \
+      const G u32x4 *_p1 = (const G u32x4 *)(_kh + (unsigned long)_r1 * kv_stride); \
+      kv_buf[0] = _p0[0]; kv_buf[1] = _p0[1]; kv_buf[2] = _p1[0]; kv_buf[3] = _p1[1]; \
+    } \
+  } while (0)
+#define FA20KL_STORE_K(th_) do { \
+    const u32 _ktk = (th_) >> 4u, _kch = (th_) & 15u; \
+    LDSP u32x4 *_d0 = (LDSP u32x4 *)&fa20_kl_lds.kv.k[_ktk][_kch ^ _ktk]; \
+    LDSP u32x4 *_d1 = (LDSP u32x4 *)&fa20_kl_lds.kv.k[_ktk + 16u][_kch ^ _ktk]; \
+    _d0[0] = kv_buf[0]; _d0[1] = kv_buf[1]; _d1[0] = kv_buf[2]; _d1[1] = kv_buf[3]; \
+  } while (0)
+
+  FA20KL_FETCH_K(0u, k_full > 0u, t0_init);
+  FA20KL_STORE_K(t0_init);
+  lbarrier();
+
+  for (u32 kt = 0u; kt < k_tiles; kt++) {
+    const u32 kb = kt << 5u;
+    const int more = (kt + 1u < k_tiles);
+    const int is_full = (kt < k_full);
+
+    float z_s = 0.0f; __asm__ volatile("" : "+v"(z_s));
+    v8f s0 = (v8f){z_s, z_s, z_s, z_s, z_s, z_s, z_s, z_s}; __asm__ volatile("" : "+v"(s0));
+    v8f s1 = (v8f){z_s, z_s, z_s, z_s, z_s, z_s, z_s, z_s}; __asm__ volatile("" : "+v"(s1));
+    {
+      u32 ck = lane() & 15u;
+      __asm__ volatile("" : "+v"(ck));
+      fa15_h16 bk0 = fa20_kl_lds.kv.k[ck][(8u * w_d) ^ ck];
+      __asm__ volatile("" : "+v"(bk0));
+#pragma unroll
+      for (u32 ds = 0u; ds < 8u; ds++) {
+        fa15_h16 bk1 = fa20_kl_lds.kv.k[16u + ck][(8u * w_d + ds) ^ ck];
+        __asm__ volatile("" : "+v"(bk1));
+        s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[ds], bk0, s0); __asm__ volatile("" : "+v"(s0));
+        if (ds + 1u < 8u) {
+          bk0 = fa20_kl_lds.kv.k[ck][(8u * w_d + ds + 1u) ^ ck];
+          __asm__ volatile("" : "+v"(bk0));
+        }
+        s1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[ds], bk1, s1); __asm__ volatile("" : "+v"(s1));
+      }
+    }
+
+    u32 l_sr = lane(); __asm__ volatile("" : "+v"(l_sr));
+    LDSP float *sr_wr = &fa20_kl_lds.s_red[w_q][w_d ^ 1u][0u][0u][l_sr];
+    float my00, my01, my02, my03, my10, my11, my12, my13;
+    if (w_d == 0u) {
+      my00 = s0[0]; my01 = s0[1]; my02 = s0[2]; my03 = s0[3];
+      my10 = s1[0]; my11 = s1[1]; my12 = s1[2]; my13 = s1[3];
+      sr_wr[0u] = s0[4]; sr_wr[32u] = s0[5]; sr_wr[64u] = s0[6]; sr_wr[96u] = s0[7];
+      sr_wr[128u] = s1[4]; sr_wr[160u] = s1[5]; sr_wr[192u] = s1[6]; sr_wr[224u] = s1[7];
+    } else {
+      my00 = s0[4]; my01 = s0[5]; my02 = s0[6]; my03 = s0[7];
+      my10 = s1[4]; my11 = s1[5]; my12 = s1[6]; my13 = s1[7];
+      sr_wr[0u] = s0[0]; sr_wr[32u] = s0[1]; sr_wr[64u] = s0[2]; sr_wr[96u] = s0[3];
+      sr_wr[128u] = s1[0]; sr_wr[160u] = s1[1]; sr_wr[192u] = s1[2]; sr_wr[224u] = s1[3];
+    }
+    __asm__ volatile("" : "+v"(my00), "+v"(my01), "+v"(my02), "+v"(my03),
+                          "+v"(my10), "+v"(my11), "+v"(my12), "+v"(my13) :: "memory");
+
+    {
+      const G kvt *vc_h = vc_base_h + l_sr * 8u;
+      const u32 v_tk0 = w << 2u;
+      if (__builtin_expect(is_full, 1)) {
+        const G u8 *vp0 = (const G u8 *)(vc_h + (unsigned long)(kb + v_tk0) * kv_stride);
+        kv_buf[0] = *(const G u32x4 *)(vp0);
+        kv_buf[1] = *(const G u32x4 *)(vp0 + kv_row_b);
+        kv_buf[2] = *(const G u32x4 *)(vp0 + 2ul * kv_row_b);
+        kv_buf[3] = *(const G u32x4 *)(vp0 + 3ul * kv_row_b);
+      } else {
+#pragma unroll
+        for (u32 vi = 0u; vi < 4u; vi++) {
+          const u32 vp = kb + v_tk0 + vi;
+          const u32 vr = (vp < k_end) ? vp : 0u;
+          kv_buf[vi] = *(const G u32x4 *)(vc_h + (unsigned long)vr * kv_stride);
+        }
+      }
+    }
+    lbarrier();
+
+    u32 l_sm = lane(); __asm__ volatile("" : "+v"(l_sm));
+    const u32 h_sm = l_sm >> 4u, c_sm = l_sm & 15u, r_sm0 = 8u * w_d + h_sm;
+    u32 any_chg_b = 0u;
+    const LDSP float *sr_rd = &fa20_kl_lds.s_red[w_q][w_d][0u][0u][l_sm];
+    const u32 q_pos0 = pos0 + t0_blk + 16u * w_q + r_sm0;
+#define FA20_KL_SM(MY0_, MY1_, RI_, ROFF_, LR_) do { \
+      const u32 _rl = r_sm0 + (ROFF_); \
+      float _s0 = (MY0_) + sr_rd[(RI_) * 32u]; \
+      float _s1 = (MY1_) + sr_rd[128u + (RI_) * 32u]; \
+      const float _mo = fa20_kl_lds.ml.m_row[w_q][_rl]; \
+      float _p0, _p1, _alp; \
+      if (__builtin_expect(is_full, 1)) { \
+        float _rm = fa18_max_dpp(__builtin_fmaxf(_s0, _s1)); \
+        _rm = __builtin_fmaxf(_rm, fa13_swz_f(_rm, 0x101F)); \
+        _rm = __builtin_fmaxf(_rm, fa13_swz_f(_rm, 0x201F)); \
+        const float _mn = __builtin_fmaxf(_mo, _rm); \
+        _alp = fa13_exp2f(_mo - _mn); \
+        _p0 = fa13_exp2f(_s0 - _mn); _p1 = fa13_exp2f(_s1 - _mn); \
+        (LR_) = (LR_) * _alp + (_p0 + _p1); \
+        if (c_sm == 0u) fa20_kl_lds.ml.m_row[w_q][_rl] = _mn; \
+      } else { \
+        const u32 _qp = q_pos0 + (ROFF_); \
+        const u32 _k0 = kb + c_sm, _k1 = kb + 16u + c_sm; \
+        const int _v0 = (_k0 <= _qp && _k0 < k_end), _v1 = (_k1 <= _qp && _k1 < k_end); \
+        if (!_v0) _s0 = -1e30f; if (!_v1) _s1 = -1e30f; \
+        float _rm = fa18_max_dpp(__builtin_fmaxf(_s0, _s1)); \
+        _rm = __builtin_fmaxf(_rm, fa13_swz_f(_rm, 0x101F)); \
+        _rm = __builtin_fmaxf(_rm, fa13_swz_f(_rm, 0x201F)); \
+        const float _mn = __builtin_fmaxf(_mo, _rm); \
+        _alp = fa13_exp2f(_mo - _mn); \
+        _p0 = _v0 ? fa13_exp2f(_s0 - _mn) : 0.0f; _p1 = _v1 ? fa13_exp2f(_s1 - _mn) : 0.0f; \
+        (LR_) = (LR_) * _alp + (_p0 + _p1); \
+        if (c_sm == 0u) fa20_kl_lds.ml.m_row[w_q][_rl] = _mn; \
+      } \
+      fa20_kl_lds.p[w_q][_rl][c_sm] = (f16)_p0; fa20_kl_lds.p[w_q][_rl][16u + c_sm] = (f16)_p1; \
+      any_chg_b |= (u32)(_alp != 1.0f); \
+      __asm__ volatile("" : "+v"(any_chg_b)); \
+      if (c_sm == 0u) fa20_kl_lds.alpha[w_q][_rl] = _alp; \
+    } while (0)
+    FA20_KL_SM(my00, my10, 0u, 0u, l_row0);
+    FA20_KL_SM(my01, my11, 1u, 2u, l_row1);
+    FA20_KL_SM(my02, my12, 2u, 4u, l_row2);
+    FA20_KL_SM(my03, my13, 3u, 6u, l_row3);
+#undef FA20_KL_SM
+    {
+      const u32 any_chg = __builtin_amdgcn_ballot_w32(any_chg_b != 0u);
+      if (c_sm == 0u && h_sm == 0u) fa20_kl_lds.need_r[w_q][w_d] = (u8)(any_chg != 0u);
+    }
+    {
+      const u32 q4 = w >> 1u, sub = w & 1u;
+#pragma unroll
+      for (u32 p = 0u; p < 4u; p++) {
+        const u32 b0 = kv_buf[0][p], b1 = kv_buf[1][p], b2 = kv_buf[2][p], b3 = kv_buf[3][p];
+        const u32 d0 = l_sm * 8u + 2u * p, d1 = d0 + 1u;
+        const u32 sw0 = (d0 & 3u) ^ ((d0 >> 3u) & 3u), sw1 = (d1 & 3u) ^ ((d1 >> 3u) & 3u);
+        fa20_kl_lds.kv.v[d0][((q4 ^ sw0) << 1u) | sub] = (fa15_u2){
+            __builtin_amdgcn_perm(b1, b0, 0x05040100u), __builtin_amdgcn_perm(b3, b2, 0x05040100u)};
+        fa20_kl_lds.kv.v[d1][((q4 ^ sw1) << 1u) | sub] = (fa15_u2){
+            __builtin_amdgcn_perm(b1, b0, 0x07060302u), __builtin_amdgcn_perm(b3, b2, 0x07060302u)};
+      }
+    }
+    lbarrier();
+
+    u32 l_pv = lane(); __asm__ volatile("" : "+v"(l_pv));
+    const u32 h_pv = l_pv >> 4u, c_pv = l_pv & 15u;
+    const u32 nr_u = (u32)fa20_rfl(*(const LDSP u32 *)&fa20_kl_lds.need_r[w_q][0u]);
+    if (__builtin_expect(nr_u != 0u, 0)) {
+#pragma clang loop unroll(disable)
+      for (u32 v = 0u; v < 8u; v++) {
+        const float a = fa20_kl_lds.alpha[w_q][2u * v + h_pv];
+        o_reg[0][v] *= a; o_reg[1][v] *= a; o_reg[2][v] *= a; o_reg[3][v] *= a;
+        o_reg[4][v] *= a; o_reg[5][v] *= a; o_reg[6][v] *= a; o_reg[7][v] *= a;
+      }
+    }
+    {
+      const u32 d0_pv = 128u * w_d + c_pv;
+      const u32 sw_pv = (d0_pv & 3u) ^ ((d0_pv >> 3u) & 3u);
+      const LDSP u32x4 *v_rd_0 = (const LDSP u32x4 *)&fa20_kl_lds.kv.v[d0_pv][(0u ^ sw_pv) << 1u];
+      const LDSP u32x4 *v_rd_1 = (const LDSP u32x4 *)&fa20_kl_lds.kv.v[d0_pv][(1u ^ sw_pv) << 1u];
+      const LDSP u32x4 *v_rd_2 = (const LDSP u32x4 *)&fa20_kl_lds.kv.v[d0_pv][(2u ^ sw_pv) << 1u];
+      const LDSP u32x4 *v_rd_3 = (const LDSP u32x4 *)&fa20_kl_lds.kv.v[d0_pv][(3u ^ sw_pv) << 1u];
+      const LDSP fa15_h16 *p_rd0 = (const LDSP fa15_h16 *)&fa20_kl_lds.p[w_q][c_pv][0u];
+      const fa15_h16 pa0 = p_rd0[0];
+      fa15_h16 bv0, bv1;
+#define FA20KL_LDV(DST_, R0_, R1_, OFF_) do { \
+        u32x4 _va[2] = { (R0_)[OFF_], (R1_)[OFF_] }; \
+        (DST_) = __builtin_bit_cast(fa15_h16, _va); __asm__ volatile("" : "+v"(DST_)); \
+      } while (0)
+      FA20KL_LDV(bv0, v_rd_0, v_rd_1, 0u);   FA20KL_LDV(bv1, v_rd_2, v_rd_3, 64u);
+      o_reg[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv0, o_reg[0]); __asm__ volatile("" : "+v"(o_reg[0]));
+      FA20KL_LDV(bv0, v_rd_0, v_rd_1, 128u);
+      o_reg[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv1, o_reg[1]); __asm__ volatile("" : "+v"(o_reg[1]));
+      FA20KL_LDV(bv1, v_rd_2, v_rd_3, 192u);
+      o_reg[2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv0, o_reg[2]); __asm__ volatile("" : "+v"(o_reg[2]));
+      FA20KL_LDV(bv0, v_rd_0, v_rd_1, 256u);
+      o_reg[3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv1, o_reg[3]); __asm__ volatile("" : "+v"(o_reg[3]));
+      FA20KL_LDV(bv1, v_rd_2, v_rd_3, 320u);
+      o_reg[4] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv0, o_reg[4]); __asm__ volatile("" : "+v"(o_reg[4]));
+      FA20KL_LDV(bv0, v_rd_0, v_rd_1, 384u);
+      o_reg[5] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv1, o_reg[5]); __asm__ volatile("" : "+v"(o_reg[5]));
+      FA20KL_LDV(bv1, v_rd_2, v_rd_3, 448u);
+      o_reg[6] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv0, o_reg[6]); __asm__ volatile("" : "+v"(o_reg[6]));
+      FA20KL_LDV(bv0, v_rd_2, v_rd_3, 0u);
+      o_reg[7] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv1, o_reg[7]); __asm__ volatile("" : "+v"(o_reg[7]));
+      const fa15_h16 pa1 = p_rd0[1];
+      FA20KL_LDV(bv1, v_rd_0, v_rd_1, 64u);
+      o_reg[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv0, o_reg[0]); __asm__ volatile("" : "+v"(o_reg[0]));
+      FA20KL_LDV(bv0, v_rd_2, v_rd_3, 128u);
+      o_reg[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv1, o_reg[1]); __asm__ volatile("" : "+v"(o_reg[1]));
+      FA20KL_LDV(bv1, v_rd_0, v_rd_1, 192u);
+      o_reg[2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv0, o_reg[2]); __asm__ volatile("" : "+v"(o_reg[2]));
+      FA20KL_LDV(bv0, v_rd_2, v_rd_3, 256u);
+      o_reg[3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv1, o_reg[3]); __asm__ volatile("" : "+v"(o_reg[3]));
+      FA20KL_LDV(bv1, v_rd_0, v_rd_1, 320u);
+      o_reg[4] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv0, o_reg[4]); __asm__ volatile("" : "+v"(o_reg[4]));
+      FA20KL_LDV(bv0, v_rd_2, v_rd_3, 384u);
+      o_reg[5] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv1, o_reg[5]); __asm__ volatile("" : "+v"(o_reg[5]));
+      FA20KL_LDV(bv1, v_rd_0, v_rd_1, 448u);
+      o_reg[6] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv0, o_reg[6]); __asm__ volatile("" : "+v"(o_reg[6]));
+      o_reg[7] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv1, o_reg[7]); __asm__ volatile("" : "+v"(o_reg[7]));
+#undef FA20KL_LDV
+    }
+    if (more) {
+      u32 l_kn = lane(); __asm__ volatile("" : "+v"(l_kn));
+      const u32 th_k = (w << 5u) | l_kn;
+      FA20KL_FETCH_K(kb + 32u, kt + 1u < k_full, th_k);
+      lbarrier();
+      FA20KL_STORE_K(th_k);
+      lbarrier();
+    }
+  }
+#undef FA20KL_FETCH_K
+#undef FA20KL_STORE_K
+
+  lbarrier();
+  {
+    const u32 l = lane(), h = l >> 4u, c = l & 15u, r_loc0 = 8u * w_d + h;
+    const float lt0 = fa15_sum16(l_row0), lt1 = fa15_sum16(l_row1);
+    const float lt2 = fa15_sum16(l_row2), lt3 = fa15_sum16(l_row3);
+    if (c == 0u) {
+      fa20_kl_lds.ml.l_inv[w_q][r_loc0 + 0u] = lt0 > 0.0f ? (1.0f / lt0) : 0.0f;
+      fa20_kl_lds.ml.l_inv[w_q][r_loc0 + 2u] = lt1 > 0.0f ? (1.0f / lt1) : 0.0f;
+      fa20_kl_lds.ml.l_inv[w_q][r_loc0 + 4u] = lt2 > 0.0f ? (1.0f / lt2) : 0.0f;
+      fa20_kl_lds.ml.l_inv[w_q][r_loc0 + 6u] = lt3 > 0.0f ? (1.0f / lt3) : 0.0f;
+    }
+  }
+  lbarrier();
+
+  const u32 q_nb = (n_head * 256u) >> 5u;
+  const u32 b_base = head * 8u;
+  const u32 l_ep = lane(), h_ep = l_ep >> 4u, c_ep = l_ep & 15u;
+#pragma clang loop unroll(disable)
+  for (u32 qb = 0u; qb < 4u; qb++) {
+    const u32 r_base = t0_blk + 16u * qb;
+    if (r_base >= T) break;
+    const u32 nr = (T - r_base < 16u) ? (T - r_base) : 16u;
+    if (qb > 0u) lbarrier();
+    if (w_q == qb) {
+#pragma unroll
+      for (u32 v = 0u; v < 8u; v++) {
+        const u32 r_loc = 2u * v + h_ep;
+        const float inv = fa20_kl_lds.ml.l_inv[qb][r_loc];
+#pragma unroll
+        for (u32 di = 0u; di < 8u; di++)
+          fa20_kl_lds.kv.ep[r_loc][128u * w_d + 16u * di + c_ep] = o_reg[di][v] * inv;
+      }
+    }
+    lbarrier();
+    for (u32 r_loc = 0u; r_loc < nr; r_loc++) {
+      const u32 tok = r_base + r_loc;
+      const u32 d = w * 32u + l_ep;
+      float val = fa20_kl_lds.kv.ep[r_loc][d];
+      if (gate) {
+        const G float *gp = (const G float *)((const G u8 *)gate + (unsigned long)tok * gs)
+                            + (unsigned long)head * gstride;
+        val *= fa13_fast_sig(gp[d]);
+      }
+      if (out) {
+        G float *op = (G float *)((G u8 *)out + (unsigned long)tok * os) + (unsigned long)head * 256u;
+        op[d] = val;
+      }
+      if (qo) quant_wave(val, b_base + w, qo + (unsigned long)tok * oqs, q_nb);
+    }
+  }
+}
+#endif
