@@ -36,4 +36,8 @@ uint16_t ie_f32_to_f16(float f);
  *   bytes [36 nb, 40 nb)    : the u32 sum of the 32 int8 values (asum)   */
 static inline size_t q8_bytes(uint32_t nb) { return (size_t)nb * 40u; }
 
+/* Suite-mode epoch (bumped per --suite case so static getenv() caches reload) and active flag. */
+extern uint64_t ie_env_epoch;
+extern int ie_suite_mode;
+
 #endif

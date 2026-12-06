@@ -93,6 +93,8 @@ struct backend {
   void (*set_rope)(backend *b, uint32_t pos0, uint32_t n, const float *cos_tab, const float *sin_tab);
   /* Inkling-2 GPU fast long-context harness (IE_KV_SYNTH_POS=N): map VMM KV up to pos+512 and fill valid finite KV. */
   void (*synth_kv_seed)(backend *b, uint32_t pos);
+  /* --suite mode: reset mutable GPU/CPU state, reopen trace, refresh env knobs, seed synth_pos. */
+  void (*suite_reset)(backend *b, uint32_t synth_pos);
   /* Wave 15 (R78-R80): async/pipelined disk-cache KV I/O, GPU unshuffle, and fast ephemeral stash. */
   void (*kv_io_async)(backend *b, int out, uint32_t p0, uint32_t n, void *buf, int layer_pipe);
   void (*kv_io_sync)(backend *b);
@@ -117,6 +119,7 @@ typedef struct ie_ds_samp {
 /* Low-level HIP helpers shared by src/vision.c (implemented in src/hip.c). */
 int gpu_vis_ready(void);
 void *gpu_vis_alloc(size_t bytes);
+void *gpu_vis_alloc_persist(size_t bytes);
 void gpu_vis_free(void *p);
 void gpu_vis_h2d(void *dst, const void *src, size_t bytes);
 void gpu_vis_d2h(void *dst, const void *src, size_t bytes);
@@ -146,6 +149,7 @@ backend *cpu_open(const model *m, const graph *g);
  * if libamdhip64.so or a device is missing. */
 backend *gpu_open(const model *m, const graph *g, const char *hsaco);
 void gpu_trace_flush(void);
+void gpu_trace_close(void);
 /* Before model_load: start HIP and set ie_mat_sink, so that each matrix
  * goes to the GPU as soon as it is repacked (host memory: one layer). */
 void gpu_stream_init(void);

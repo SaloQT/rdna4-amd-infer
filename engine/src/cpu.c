@@ -618,6 +618,30 @@ static void cpu_set_rope(backend *bk, uint32_t pos0, uint32_t n, const float *co
   memcpy(b->g->rope_sin + (size_t)pos0 * h2, sin_tab, (size_t)n * h2 * 4u);
 }
 
+static void cpu_suite_reset(backend *bk, uint32_t synth_pos) {
+  cpu_backend *b = (cpu_backend *)bk;
+  const model *m = b->m;
+  const graph *g = b->g;
+  (void)synth_pos;
+  b->base.all_logits = 0;
+  b->base.sample_k = 0;
+  b->base.tree_par = NULL;
+  b->base.ext_rows = NULL;
+  b->base.ds_samp = NULL;
+  {
+    const char *dv = getenv("IE_DUMP_OPS");
+    b->dump = dv && *dv && strcmp(dv, "0") != 0;
+  }
+  const size_t kv = (size_t)g->kv_total * m->n_kv * m->hd;
+  if (b->kc) memset(b->kc, 0, kv * 4u);
+  if (b->vc) memset(b->vc, 0, kv * 4u);
+  if (b->ring && m->n_rec) memset(b->ring, 0, (size_t)m->n_rec * 4u * m->conv_dim * 4u);
+  if (b->st && m->n_rec) memset(b->st, 0, (size_t)m->n_rec * m->n_vh * m->sd * m->sd * 4u);
+  if (b->sc_ring && m->sc_tot) memset(b->sc_ring, 0, (size_t)m->sc_tot * 4u * 4u);
+  if (b->ple_ring && m->n_ple) memset(b->ple_ring, 0, (size_t)m->n_ple * 32u * m->hc_dim * 4u);
+  if (b->ple_toks) memset(b->ple_toks, 0, (size_t)g->n_ctx * 4u + 4u);
+}
+
 backend *cpu_open(const model *m, const graph *g) {
   graph_ensure_rope((graph *)(uintptr_t)g, m);
   cpu_backend *b = calloc(1, sizeof *b);
@@ -627,6 +651,7 @@ backend *cpu_open(const model *m, const graph *g) {
   b->base.snap_io = cpu_snap_io;
   b->base.kv_io = cpu_kv_io;
   b->base.set_rope = cpu_set_rope;
+  b->base.suite_reset = cpu_suite_reset;
   b->base.snap_f32b = (size_t)m->n_rec * m->n_vh * m->sd * m->sd * 4;
   b->base.host_alloc = cpu_host_alloc;
   b->base.host_free = cpu_host_free;

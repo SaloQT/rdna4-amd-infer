@@ -159,6 +159,7 @@ static void dry_apply(sampler *sp, float *v, uint32_t *id, uint32_t n, int by_id
   int any = 0;
   const uint32_t last = dry_tok(sp, L - 1);
   static int dry_hash_on = -1;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; dry_hash_on = -1; } }
   if (dry_hash_on < 0) dry_hash_on = !(getenv("IE_DRY_HASH") && getenv("IE_DRY_HASH")[0] == '0');
   /* i: the end of an earlier occurrence of the last tokens; dry_h[i + 1] would continue the repeat */
   if (dry_hash_on && sp->dry_head && sp->dry_prev) {
@@ -272,6 +273,7 @@ uint32_t sample_cands(sampler *sp, float *v, uint32_t *id, uint32_t n) {
  * host reads the rows and selects). */
 int gpu_cands(const sampler *sp, backend *b, const graph *g, uint32_t r0, uint32_t n, uint32_t V, float *cv, uint32_t *ci) {
   static int host_topk_env = -1;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; host_topk_env = -1; } }
   if (host_topk_env < 0) host_topk_env = getenv("IE_HOST_TOPK") != NULL;
   const uint32_t K = sample_k(sp, V);
   if (!b->topk || K >= V || host_topk_env) return 0;
@@ -476,6 +478,7 @@ static void df_capture(backend *b, const graph *g, const uint32_t *toks, uint32_
  * the row of g->h_out that holds h(n-1). */
 static int bal_chunk_on(void) {
   static int v = -1;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; v = -1; } }
   if (v < 0) {
     const char *e = getenv("IE_BALANCED_CHUNK");
     v = (e && *e) ? (atoi(e) != 0) : 0; /* R50 (H49): rejected on odd_tail (+17 ms at chunk=1024); opt-in via IE_BALANCED_CHUNK=1 */
@@ -1008,7 +1011,7 @@ static void gen_scratch_free(void) {
 }
 
 static uint32_t df_draft(backend *b, const model *m, const graph *g, sampler *sp, uint32_t tP, uint32_t P, uint32_t n, uint32_t *d,
-                         float pmin) {
+                         float pmin, int skip_sel) {
   const dflash *df = m->df;
   const uint32_t K = df->top_k, R = df->rank, B = n + 1;
   uint32_t bt[17];
@@ -1017,8 +1020,9 @@ static uint32_t df_draft(backend *b, const model *m, const graph *g, sampler *sp
   float *uv = sp->cv;
   uint32_t *ci = sp->ci;
   static int nosel_env = -1; /* IE_DFLASH_SEL=0: the top candidate of each position (no selector) */
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; nosel_env = -1; } }
   if (nosel_env < 0) nosel_env = getenv("IE_DFLASH_SEL") && getenv("IE_DFLASH_SEL")[0] == '0';
-  const int nosel = nosel_env || !df->has_sel; /* DFlash v1: no selector */
+  const int nosel = nosel_env || skip_sel || !df->has_sel; /* DFlash v1 or unary DDTree: skip df_sel read_rows + CPU codes */
   const uint32_t ss = nosel ? 0u : g->bufs[g->df_sel].stride / 4u;
   /* IE_DFLASH_PASSES=N (default 1): run the block N times, each pass seeded with the previous
    * pass's chain (coarse first pass, then refinement against it), the last pass's top k the
@@ -1026,6 +1030,7 @@ static uint32_t df_draft(backend *b, const model *m, const graph *g, sampler *sp
    * IE_DFLASH_STRIDE=s (default 1): seed the rows j with (j - 1) % s == 0, a skeleton at every
    * s-th position (s = 2: half the block known, the rest interpolated). */
   static int npass = -1, nfill = -1, nstride = -1;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; npass = -1; nfill = -1; nstride = -1; } }
   if (npass < 0) {
     const char *e = getenv("IE_DFLASH_PASSES");
     const char *f = getenv("IE_DFLASH_FILL");
@@ -1124,6 +1129,7 @@ static uint32_t df_draft(backend *b, const model *m, const graph *g, sampler *sp
   const int df_dbg = getenv("IE_DF_DEBUG") && getenv("IE_DF_DEBUG")[0] != '0' && df_dbg_steps < 8;
   if (df_dbg) df_dbg_steps++;
   static float pcum_thr = -1.0f;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; pcum_thr = -1.0f; } }
   if (pcum_thr < 0.0f) {
     const char *ep = getenv("IE_DFLASH_PCUM");
     pcum_thr = ep && *ep ? (float)atof(ep) : 0.0f;
@@ -1291,9 +1297,10 @@ static uint32_t dd_tree_sel(const model *m, const float *uv, const uint32_t *ci,
                             uint32_t *tok, uint8_t *par, const float *vc, float td,
                             const sampler *sp, uint32_t V, int rej_on, uint64_t *drng,
                             mtp_qdist *q_out, float *ea_out) {
-  static int nosel_env = -1, ddsel_env = -1, sel_maxj_env = -1, dbg_left = -1, stoch_env = -1, maxb_env = -1;
+  static int nosel_env = -1, ddsel_env = -1, sel_maxj_env = -1, dbg_left = -1, stoch_env = -1, maxb_env = -1, surp_env = -1;
   static float gtemp_env = -2.0f, utemp_env = -2.0f, stemp_env = -2.0f, tscale_env = -2.0f, sigma_env = -2.0f;
   static float sel_alpha_env = -2.0f;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; nosel_env = -1; ddsel_env = -1; sel_maxj_env = -1; dbg_left = -1; stoch_env = -1; maxb_env = -1; surp_env = -1; gtemp_env = -2.0f; utemp_env = -2.0f; stemp_env = -2.0f; tscale_env = -2.0f; sigma_env = -2.0f; sel_alpha_env = -2.0f; } }
   if (nosel_env < 0) nosel_env = getenv("IE_DFLASH_SEL") && getenv("IE_DFLASH_SEL")[0] == '0';
   if (ddsel_env < 0) {
     const char *se = getenv("IE_DDTREE_SEL");
@@ -1310,6 +1317,10 @@ static uint32_t dd_tree_sel(const model *m, const float *uv, const uint32_t *ci,
   if (stoch_env < 0) {
     const char *se = getenv("IE_TREE_STOCH");
     stoch_env = (se && *se) ? atoi(se) : 1; /* 1=Sequoia multi-stage without-replacement, 2=1-stoch+det, 0=det */
+  }
+  if (surp_env < 0) {
+    const char *su = getenv("IE_TREE_SURP");
+    surp_env = (su && *su) ? atoi(su) : 0; /* 0=flat H (best T=0.7 & s1), 1=surprisal nhcum (opt-in for T=1.0), 2=hybrid */
   }
   if (maxb_env < 0) {
     const char *mb = getenv("IE_TREE_MAX_BRANCH");
@@ -1390,8 +1401,8 @@ static uint32_t dd_tree_sel(const model *m, const float *uv, const uint32_t *ci,
   }
   uint8_t row_ready[16] = {0};
 
-  float cgain[16][16], ch_node[16] = {0.0f};
-  uint32_t ctok_u[16][16];
+  float cgain[16][16], cqself[16][16], ch_node[16] = {0.0f};
+  uint32_t ctok_u[16][16], cmode[16] = {0u};
   uint8_t clen[16] = {0};
   uint8_t cstoch_avail[16] = {0};
   mtp_qdist node_q[16];
@@ -1490,8 +1501,10 @@ static uint32_t dd_tree_sel(const model *m, const float *uv, const uint32_t *ci,
             for (uint32_t _a = 0u; _a < _qn; _a++) _qw[_a] = node_q[_u].q[_a]; \
             const uint32_t _mdraw = (stoch_env == 1) ? (_qn < max_b ? _qn : max_b) : 1u; \
             uint32_t _m = 0u; \
+            cmode[_u] = node_q[_u].id[0]; \
             for (uint32_t _r = 0u; _r < _mdraw && _qrem > 1e-12; _r++) { \
               const uint32_t _pick = dd_q_draw_rem(_qw, _qn, _qrem, drng); \
+              cqself[_u][_m] = (float)node_q[_u].q[_pick]; \
               ctok_u[_u][_m++] = node_q[_u].id[_pick]; \
               _qrem -= _qw[_pick]; \
               _qw[_pick] = 0.0; \
@@ -1501,7 +1514,7 @@ static uint32_t dd_tree_sel(const model *m, const float *uv, const uint32_t *ci,
               const uint32_t _tid = node_q[_u].id[_a]; \
               int _dup = 0; \
               for (uint32_t _d = 0u; _d < _m; _d++) if (ctok_u[_u][_d] == _tid) { _dup = 1; break; } \
-              if (!_dup) ctok_u[_u][_m++] = _tid; \
+              if (!_dup) { cqself[_u][_m] = (float)node_q[_u].q[_a]; ctok_u[_u][_m++] = _tid; } \
             } \
             const uint32_t _ng = dd_est_sequoia_gains(node_q[_u].q, _qn, nhcum[_u], sigma_env, max_b, cgain[_u], &ch_node[_u]); \
             clen[_u] = (uint8_t)(_m < _ng ? _m : _ng); \
@@ -1529,7 +1542,14 @@ static uint32_t dd_tree_sel(const model *m, const float *uv, const uint32_t *ci,
     cq[bi] = cq[--nc];
     if (c.p < pmin) break;
     np[n] = c.p, npar[n] = c.par, ndep[n] = c.dep, nrank[n] = c.rank, ntok[n] = c.tok;
-    nhcum[n] = nhcum[c.par] + ch_node[c.par];
+    if (use_stoch && surp_env > 0) {
+      const float qsv = cqself[c.par][c.rank] > 0.02f ? cqself[c.par][c.rank] : 0.02f;
+      float s_add = -logf(qsv);
+      if (c.tok == cmode[c.par]) s_add *= 0.55f;
+      nhcum[n] = nhcum[c.par] + (surp_env == 2 ? (0.35f * ch_node[c.par] + 0.65f * s_add) : s_add);
+    } else {
+      nhcum[n] = nhcum[c.par] + ch_node[c.par];
+    }
     if (c.rank + 1u < clen[c.par] && nc < 64u) {
       const uint32_t nr = c.rank + 1u;
       cq[nc++] = (scand){np[c.par] * cgain[c.par][nr], c.par, c.dep, nr, ctok_u[c.par][nr]};
@@ -1599,6 +1619,7 @@ static uint32_t dd_tree_graft_sam(uint32_t *tok, uint8_t *par, uint32_t *tn_io, 
                                   const float *vc, float td, float base_ea) {
   static int graft_env = -1;
   static uint32_t graft_ml = 3u;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; graft_env = -1; graft_ml = 3u; } }
   if (graft_env < 0) {
     const char *e = getenv("IE_SAM_TREE_GRAFT");
     graft_env = !(e && e[0] == '0');
@@ -1869,6 +1890,7 @@ static void mtp_draft_tree(backend *b, const model *m, const graph *g, const sam
                            uint32_t *tree_n_out, mtp_qdist *q_out, uint32_t *lk_np) {
   static int max_d_env = -1;
   static float p_unc = -1.0f, p_par1 = -1.0f, p_t9 = -1.0f, p_t16 = -1.0f;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; max_d_env = -1; p_unc = -1.0f; p_par1 = -1.0f; p_t9 = -1.0f; p_t16 = -1.0f; } }
   if (max_d_env < 0) max_d_env = getenv("IE_MTP_MAX_D") ? atoi(getenv("IE_MTP_MAX_D")) : 0;
   if (p_unc < 0.0f) p_unc = getenv("IE_MTP_UNC_P") ? (float)atof(getenv("IE_MTP_UNC_P")) : 0.06f;
   if (p_par1 < 0.0f) p_par1 = getenv("IE_MTP_PAR1_P") ? (float)atof(getenv("IE_MTP_PAR1_P")) : 0.18f;
@@ -1876,10 +1898,12 @@ static void mtp_draft_tree(backend *b, const model *m, const graph *g, const sam
   if (p_t16 < 0.0f) p_t16 = getenv("IE_MTP_TIER16_P") ? (float)atof(getenv("IE_MTP_TIER16_P")) : 0.42f;
 
   static int mp_env = -1;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; mp_env = -1; } }
   if (mp_env < 0) mp_env = !(getenv("IE_ATTN_LONG_MP") && getenv("IE_ATTN_LONG_MP")[0] == '0');
   const int mp_q8 = mp_env && m->hd == 256u && (m->n_kv ? m->n_head / m->n_kv : 6u) == 6u &&
                     b->kv_rowb == (uint64_t)m->n_kvl * m->n_kv * (m->hd + (m->hd >> 4)) * 2u;
   static int has_t16_env = -1, has_par1_env = -1;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; has_t16_env = -1; has_par1_env = -1; } }
   if (has_t16_env < 0) has_t16_env = getenv("IE_MTP_TIER16_P") != NULL;
   if (has_par1_env < 0) has_par1_env = getenv("IE_MTP_PAR1_P") != NULL;
   /* When ie_attn_long_mp is active (hd=256, grp=6, Q8 KV), nt <= 8 runs _tr8 + 1-pass ie_attn_long_mp
@@ -2472,8 +2496,11 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
   const char *dfe = getenv("IE_DFLASH");
   const int dfm = g->df_feat >= 0 && !(dfe && dfe[0] == '0');
   const int dsm = g->ds_feat >= 0 && m->ds != NULL;
-  /* drafts per DFlash block: 15 (twice the trained block, as lucebox; measured faster than 7 on code and prose) */
-  uint32_t ing = 0, df_n = dfm ? (m->arch == ARCH_QWEN4 && m->df && m->df->block > 1u ? m->df->block - 1u : 15u) : 0u;
+  /* a DFlash step verifies a DDTree (dd_tree) where the backend can (IE_DFLASH_TREE=0: the chain): at most
+   * IE_TREE_B nodes (default 15) of path probability at least IE_TREE_PMIN (default 0.05) */
+  const int tr_on = dfm && b->tree_ok && !(getenv("IE_DFLASH_TREE") && getenv("IE_DFLASH_TREE")[0] == '0');
+  /* drafts per DFlash block: Qwen4 DDTree defaults to 11 (cost-pruned per step); non-tree Qwen4 uses block-1 */
+  uint32_t ing = 0, df_n = dfm ? (m->arch == ARCH_QWEN4 ? (tr_on ? 11u : (m->df && m->df->block > 1u ? m->df->block - 1u : 7u)) : 15u) : 0u;
   if (dfm && df_n > spec_verify_max() - 1u) df_n = spec_verify_max() - 1u;
   if (dfm && b->verify_max && df_n > b->verify_max - 1u) df_n = b->verify_max - 1u;
   if (dfm && df_n + 1u > g->T) df_n = g->T - 1u;
@@ -2482,9 +2509,6 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
   /* IE_DFLASH_AUTO=0: DFlash at every step (the MTP head not run) */
   const int df_auto = dfm && g->mtp_h >= 0 && !(getenv("IE_DFLASH_AUTO") && getenv("IE_DFLASH_AUTO")[0] == '0'); /* no MTP head: DFlash alone */
   int df_mode = 1, use_df = 0, df_seen[2] = {0, 0};
-  /* a DFlash step verifies a DDTree (dd_tree) where the backend can (IE_DFLASH_TREE=0: the chain): at most
-   * IE_TREE_B nodes (default 15) of path probability at least IE_TREE_PMIN (default 0.05) */
-  const int tr_on = dfm && b->tree_ok && (m->arch == ARCH_QWEN4 ? (getenv("IE_DFLASH_TREE") && getenv("IE_DFLASH_TREE")[0] == '1') : !(getenv("IE_DFLASH_TREE") && getenv("IE_DFLASH_TREE")[0] == '0'));
   uint32_t tr_B = getenv("IE_TREE_B") ? (uint32_t)atoi(getenv("IE_TREE_B")) : 15u;
   if (tr_B > 15u) tr_B = 15u;
   if (b->verify_max && tr_B > b->verify_max - 1u) tr_B = b->verify_max - 1u;
@@ -2494,12 +2518,15 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
    * a DFlash draft in the same units (default 4.9) */
   static const float tr_vc_ms[16] = {9.8f, 10.9f, 11.4f, 11.6f, 12.0f, 12.2f, 12.7f, 12.9f,
                                      14.1f, 14.5f, 14.5f, 14.7f, 16.2f, 17.1f, 17.3f, 17.6f};
-  /* Qwen4-35B-A3B MoE DDTree verify times on gfx1151 (7f80900 cliff-free T=1..16 + shared-expert sibling slope) */
+  /* Qwen4-35B-A3B MoE DDTree verify times on gfx1151 (legacy + ac322c9 IE_TREE_VC_V2=1 silicon curve) */
   static const float tr_vc_q4[16] = {18.5f, 24.5f, 27.3f, 29.0f, 30.8f, 32.5f, 34.0f, 35.4f,
                                      38.6f, 40.4f, 41.7f, 43.0f, 44.3f, 45.5f, 46.6f, 47.7f};
+  static const float tr_vc_q4_v2[16] = {18.47f, 23.91f, 26.62f, 28.21f, 30.15f, 32.75f, 35.30f, 37.20f,
+                                        38.80f, 41.59f, 42.87f, 44.60f, 46.17f, 47.64f, 48.78f, 50.10f};
+  const int vc_v2 = !(getenv("IE_TREE_VC_V2") && getenv("IE_TREE_VC_V2")[0] == '0');
   const float *tr_vc = getenv("IE_TREE_COST") && getenv("IE_TREE_COST")[0] == '0'
                            ? NULL
-                           : (m->arch == ARCH_QWEN4 ? tr_vc_q4 : tr_vc_ms);
+                           : (m->arch == ARCH_QWEN4 ? (vc_v2 ? tr_vc_q4_v2 : tr_vc_q4) : tr_vc_ms);
   /* IE_TREE_VC=t1,t2,..,t16: another model's verify times (IE_VERIFY_BENCH=1 prints them), e.g. a dense 8B */
   static float tr_vc_env[16];
   if (tr_vc && getenv("IE_TREE_VC")) {
@@ -2514,7 +2541,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
     if (i == 16u) tr_vc = tr_vc_env;
     else fprintf(stderr, "IE_TREE_VC: 16 comma separated times needed; the built-in ones are used\n");
   }
-  const float tr_td = getenv("IE_TREE_TD") ? (float)atof(getenv("IE_TREE_TD")) : (m->arch == ARCH_QWEN4 ? 2.4f : 4.9f);
+  const float tr_td = getenv("IE_TREE_TD") ? (float)atof(getenv("IE_TREE_TD")) : (m->arch == ARCH_QWEN4 ? (vc_v2 ? 2.9f : 2.4f) : 4.9f);
   uint32_t tree_n = 0, tr_steps = 0;
   uint8_t tpar[16], tpath[16];
   mtp_qdist qnode[16];
@@ -2543,6 +2570,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
   /* R29 ForeSpark online entropy-calibrated survival stopping (IE_DS_FORESPARK=1; default 0 until A/B-proven) */
   static int fs_env = -1;
   static float fs_gain = 1.0f, fs_tau_fix = 0.0f, fs_tau_min = 0.18f, fs_tau_max = 0.62f;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; fs_env = -1; fs_gain = 1.0f; fs_tau_fix = 0.0f; fs_tau_min = 0.18f; fs_tau_max = 0.62f; } }
   if (fs_env < 0) {
     const char *e = getenv("IE_DS_FORESPARK");
     fs_env = (e && e[0] && e[0] != '0') ? 1 : 0;
@@ -2560,6 +2588,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
   static int sam_env = -1, sam_pre_env = -1, sam_persist_env = -1, sam_max_explicit = 0;
   static uint32_t sam_min_ml = 12u, sam_hi_temp_ml = 14u, sam_prompt_ml = 12u, sam_min_draft = 4u, sam_max_draft = 7u;
   static float sam_max_temp = 0.3f;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; sam_env = -1; sam_pre_env = -1; sam_persist_env = -1; sam_max_explicit = 0; sam_min_ml = 12u; sam_hi_temp_ml = 14u; sam_prompt_ml = 12u; sam_min_draft = 4u; sam_max_draft = 7u; sam_max_temp = 0.3f; } }
   if (sam_env < 0) {
     const char *e = getenv("IE_SAM_LOOKUP");
     sam_env = !(e && e[0] == '0');
@@ -2576,6 +2605,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
   }
   const int sam_only = !dsm && !dfm && g->mtp_h < 0;
   static uint32_t sam_only_ml = 0u;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; sam_only_ml = 0u; } }
   if (!sam_only_ml) sam_only_ml = getenv("IE_SAM_ONLY_ML") ? (uint32_t)atoi(getenv("IE_SAM_ONLY_ML")) : 3u;
   ie_sam sam;
   memset(&sam, 0, sizeof sam);
@@ -2610,6 +2640,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
   uint32_t sam_skip_n = 0u, sam_t1_hits = 0u;
   /* R70 (H28): verify-aware EMA adaptive draft depth D in [3..7] at P >= 32768 (promoted default 1; =0 opts out, =2 all P) */
   static int adap_d_env = -1;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; adap_d_env = -1; } }
   if (adap_d_env < 0) {
     const char *ae = getenv("IE_DS_ADAP_D");
     adap_d_env = (ae && *ae) ? atoi(ae) : 1;
@@ -2619,6 +2650,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
   /* R32/R68 8-node DSpark tree verify (IE_DS_TREE=1 2-branch, =2 linear parity, =3 8-node OPT-Tree) */
   static int ds_tree_env = -1;
   static float ds_tree_pmax = 0.78f, ds_tree_p2 = -1.0f;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; ds_tree_env = -1; ds_tree_pmax = 0.78f; ds_tree_p2 = -1.0f; } }
   if (ds_tree_env < 0) {
     const char *e = getenv("IE_DS_TREE");
     ds_tree_env = e ? atoi(e) : 0;
@@ -2634,13 +2666,14 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
 #define SPEC_EMIT() (emit && !ended && n > sent ? (emit(ectx, out + sent, n - sent) ? (ended = 1) : (sent = n, 0)) : 0)
   const double t0 = now_ms();
   *n_steps = 0, *n_acc = 0, *n_drafted = 0;
-  if (getenv("IE_VERIFY_BENCH")) { /* debug: the time of a verify run of T tokens at P (T = 1 .. 16), a tree of 16 nodes
-                                    * (a chain), and the one-token step; then exit */
+  if (getenv("IE_VERIFY_BENCH") && getenv("IE_VERIFY_BENCH")[0] && getenv("IE_VERIFY_BENCH")[0] != '0') { /* debug: the time of a verify run of T tokens at P (T = 1 .. 16), a tree of 16 nodes
+                                    * (a chain), and the one-token step; then exit (or return in --suite mode) */
     const int reps = 20;
     uint8_t cpar[16];
     /* IE_VERIFY_BENCH_TEXT=1: the run holds the last 16 tokens of the text instead of 16 copies of one token (distinct
      * tokens route to more MoE experts, as real drafts do) */
-    const int vb_text = getenv("IE_VERIFY_BENCH_TEXT") && n >= 16u;
+    const char *vbte = getenv("IE_VERIFY_BENCH_TEXT");
+    const int vb_text = vbte && vbte[0] && vbte[0] != '0' && n >= 16u;
     for (uint32_t j = 0; j < 16u; j++) tk[j] = vb_text ? out[n - 16u + j] : tP, cpar[j] = (uint8_t)(j ? j - 1u : 0u);
     const uint32_t vb_t = (uint32_t)atoi(getenv("IE_VERIFY_BENCH")); /* 1: all T; T > 1: that T only (IE_PROFILE=2) */
     for (uint32_t T = vb_t > 1u ? vb_t : 1u; T <= (vb_t > 1u ? vb_t : 16u); T++) {
@@ -2665,6 +2698,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
       b->step(b, tP, P, NULL, NULL);
     }
     fprintf(stderr, "verify bench: step %.3f ms\n", (now_ms() - tq) / reps);
+    if (ie_suite_mode) return n;
     if (vb_t > 1u) b->close(b); /* the IE_PROFILE report */
     exit(0);
   }
@@ -2687,6 +2721,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
     if (dfm && ing && g->df_cap >= 0) df_capture(b, g, &out[P - ing], ing, P - ing); /* IE_DF_CAPTURE */
     if (dsm) {
       static int ds_prob_env = -1;
+      { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; ds_prob_env = -1; } }
       if (ds_prob_env < 0) ds_prob_env = !(getenv("IE_DS_PROB") && getenv("IE_DS_PROB")[0] == '0');
       const int use_ds_prob = ds_prob_env && rej_on && sp && sp->temp > 0.0f;
       ds_prob_nd = 0u;
@@ -3045,7 +3080,16 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
           }
         }
       }
-      nd = df_draft(b, m, g, sp, tP, P, df_n, d, df_pmin);
+      static int df_skip_sel_env = -1, df_ddsel_chk = -1;
+      { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; df_skip_sel_env = -1; df_ddsel_chk = -1; } }
+      if (df_skip_sel_env < 0) {
+        const char *se_sk = getenv("IE_DF_SKIP_SEL");
+        df_skip_sel_env = !(se_sk && se_sk[0] == '0');
+        const char *se_dd = getenv("IE_DDTREE_SEL");
+        df_ddsel_chk = (se_dd && *se_dd) ? atoi(se_dd) : 0;
+      }
+      const int df_skip_sel = (tr_on && df_skip_sel_env && df_ddsel_chk <= 0 && !getenv("IE_DF_DUMP_DIR"));
+      nd = df_draft(b, m, g, sp, tP, P, df_n, d, df_pmin, df_skip_sel);
       const uint32_t lk0 = lk_n;
       if (tdump) {
         if (getenv("IE_DF_RAW") && getenv("IE_DF_RAW")[0]) { /* debug: the drafter's full logits, rows 1 .. df_n */
@@ -3086,6 +3130,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
         const uint32_t B_eff = tr_B < room ? tr_B : room;
         if (B_eff > 0u) {
           static float kv_ms_per_tok = -1.0f;
+          { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; kv_ms_per_tok = -1.0f; } }
           if (kv_ms_per_tok < 0.0f) {
             const char *kve = getenv("IE_TREE_KV_MS");
             kv_ms_per_tok = (kve && *kve) ? (float)atof(kve) : 0.00015f;
@@ -3173,6 +3218,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
     if (tree_n) { /* a tree: one run of its nodes, then walk from root drawing once per visited node and committing
                    * each accepted token into DRY history BEFORE evaluating depth + 1 (100% draft=0 equivalence) */
       static int host_topk_tr = -1;
+      { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; host_topk_tr = -1; } }
       if (host_topk_tr < 0) host_topk_tr = getenv("IE_HOST_TOPK") != NULL;
       b->sample_k = do_samp && b->topk && sample_k(sp, V) < V && !host_topk_tr ? sample_k(sp, V) : 0;
       b->tree_par = tpar;
@@ -3229,6 +3275,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
     for (uint32_t j = 1; j <= nd; j++) tk[j] = d[j];
     /* sampling from the top K on the GPU (gpu_cands below): the verify run takes that top K itself, in its one wait */
     static int host_topk_ver = -1;
+    { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; host_topk_ver = -1; } }
     if (host_topk_ver < 0) host_topk_ver = getenv("IE_HOST_TOPK") != NULL;
     b->sample_k = do_samp && b->topk && sample_k(sp, V) < V && !host_topk_ver ? sample_k(sp, V) : 0;
     const double t_ver0 = (dsm && adap_d_env) ? now_ms() : 0.0;
@@ -3276,6 +3323,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
   commit_step: /* (4) accept */
     {
       static int spec_trace_env = -1;
+      { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; spec_trace_env = -1; } }
       if (spec_trace_env < 0) spec_trace_env = getenv("IE_SPEC_TRACE") != NULL;
       if (spec_trace_env) {
         const uint32_t show = tree_n ? k : nd;
@@ -4214,6 +4262,7 @@ static size_t dc_cap(size_t n) {
 /* IE_DISK_STREAM=1: opt-in plain-RAM e + pre-warmed pinned k pool + overlapped k-before-e streaming (default 0: measured 173 vs 153 ms at warm NVMe ceiling) */
 static int dc_stream_on(void) {
   static int on = -1;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; on = -1; } }
   if (on < 0) on = (getenv("IE_DISK_STREAM") && getenv("IE_DISK_STREAM")[0] == '1');
   return on;
 }
@@ -6326,6 +6375,7 @@ static uint32_t img_prefix_limit(const gen_img *a, uint32_t na, const gen_img *b
 
 static int ie_defer_cksave_mode(void) {
   static int v = -1;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; v = -1; } }
   if (v < 0) {
     const char *e = getenv("IE_DEFER_CKSAVE");
     v = (e && *e) ? atoi(e) : 1; /* R38 (H42): default 1 on Inkling-2; 0 opts out */
@@ -6553,6 +6603,7 @@ void gen_run(gen_ctx *c, const uint32_t *prompt, uint32_t n_prompt, const gen_pa
       }
     }
     static int cache_dbg = -1;
+    { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; cache_dbg = -1; } }
     if (cache_dbg < 0) cache_dbg = getenv("IE_CACHE_DEBUG") != NULL;
     if (cache_dbg) { /* the first token's 5 largest logits (a cached and an uncached run compared) */
       b->read_rows(b, g->logits, hrow, 1, c->logits);
@@ -6635,6 +6686,7 @@ void gen_run(gen_ctx *c, const uint32_t *prompt, uint32_t n_prompt, const gen_pa
     memcpy(out, prompt, (size_t)n_prompt * 4);
     /* R71 (H29): Persistent 2-tier 256K prompt-suffix SAM (promoted default 1; <= 21.75 MiB RAM, 0 B VRAM) */
     static int g_psam_env = -1;
+    { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; g_psam_env = -1; } }
     if (g_psam_env < 0) {
       const char *pse = getenv("IE_SAM_PERSIST");
       g_psam_env = !(pse && pse[0] == '0');
@@ -6711,6 +6763,7 @@ void gen_run(gen_ctx *c, const uint32_t *prompt, uint32_t n_prompt, const gen_pa
   }
   if (!stop0) {
     static int host_topk_step = -1;
+    { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; host_topk_step = -1; } }
     if (host_topk_step < 0) host_topk_step = getenv("IE_HOST_TOPK") != NULL;
     for (; st->n_out < p->max_new; st->n_out++, pos++) {
       const int gk = sp->temp > 0.0f && b->topk && sample_k(sp, V) <= 64u && !host_topk_step;
