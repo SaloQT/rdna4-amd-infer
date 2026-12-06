@@ -143,7 +143,7 @@ typedef struct {
 typedef struct {
   vec attn_norm, ffn_norm, q_norm, k_norm;
   vec aconv_base, fconv_base; /* [2][kernel][dim]: [0] before, [1] after the sublayer */
-  mat wq, wk, wv, wo, wgate, wup, wdown, wgu, aconv, fconv; /* aconv, fconv: dim -> 2*kernel*groups */
+  mat wq, wk, wv, wqkv, wkv, wo, wgate, wup, wdown, wgu, aconv, fconv; /* aconv, fconv: dim -> 2*kernel*groups */
 } df_layer;
 typedef struct {
   uint32_t n_layer, dim, ffn, n_head, n_kv, hd, block, window, mask, top_k, rank, kernel, group;

@@ -2444,8 +2444,20 @@ int model_load_dflash(model *m, gguf_file *g) {
 #undef NAME
     mat *gu[2] = {&L->wgate, &L->wup};
     concat_mats(&L->wgu, gu, 2);
+    mat *kv2[2] = {&L->wk, &L->wv};
+    if (concat_mats(&L->wkv, kv2, 2) && L->wq.kind == L->wkv.kind && L->wq.cols == L->wkv.cols &&
+        (L->wkv.kind == MAT_Q8 || L->wkv.kind == MAT_Q4)) {
+      mat kv_dup = L->wkv;
+      const size_t words = L->wkv.kind == MAT_Q4 ? 4u : 8u;
+      const size_t qwb = (size_t)L->wkv.rows * L->wkv.nb * words * 4u;
+      const size_t qsb = (size_t)L->wkv.rows * L->wkv.nb * 2u;
+      kv_dup.qw = ie_alloc(qwb), kv_dup.qs = ie_alloc(qsb);
+      memcpy(kv_dup.qw, L->wkv.qw, qwb), memcpy(kv_dup.qs, L->wkv.qs, qsb);
+      mat *qkv2[2] = {&L->wq, &kv_dup};
+      if (!concat_mats(&L->wqkv, qkv2, 2)) free(kv_dup.qw), free(kv_dup.qs);
+    }
     if (ie_mat_sink) {
-      mat *all[] = {&L->wq, &L->wk, &L->wv, &L->wo, &L->wgate, &L->wup, &L->wdown, &L->wgu, &L->aconv, &L->fconv};
+      mat *all[] = {&L->wq, &L->wk, &L->wv, &L->wqkv, &L->wkv, &L->wo, &L->wgate, &L->wup, &L->wdown, &L->wgu, &L->aconv, &L->fconv};
       const unsigned na = d->has_conv ? sizeof all / sizeof all[0] : sizeof all / sizeof all[0] - 2u;
       for (unsigned i = 0; i < na; i++) ie_mat_sink(all[i]);
     }
@@ -4053,57 +4065,75 @@ static void df_build(gb *B, const model *m) {
   int cq = fuse_quant(B, dim, "df_ctxn_q8");
   for (uint32_t il = 0; il < d->n_layer; il++) {
     const df_layer *L = &d->l[il];
-    int kv = new_buf(g, "df_kv", 2 * kvd * 4);
-    matvec_into(B, &L->wk, cn, cq, kv, 0, "df_k", NULL, -1);
-    matvec_into(B, &L->wv, cn, cq, kv, kvd * 4, "df_v", NULL, -1);
-    use_last(B, cn), use_last(B, cq);
+    int kv;
+    if (L->wkv.rows) {
+      kv = matvec(B, &L->wkv, cn, cq, "df_kv", NULL, -1);
+    } else {
+      kv = new_buf(g, "df_kv", 2 * kvd * 4);
+      matvec_into(B, &L->wk, cn, cq, kv, 0, "df_k", NULL, -1);
+      matvec_into(B, &L->wv, cn, cq, kv, kvd * 4, "df_v", NULL, -1);
+      use_last(B, cn), use_last(B, cq);
+    }
     o = emit(B, OP_DF_QKV, kv, -1, -1), o->n = kvd, o->nh = 0, o->nv = &L->k_norm, o->layer = (int)il;
   }
   g->i_dfb = g->n_ops;
   const uint32_t df_b0 = g->n_bufs;
   int h = new_buf(g, "df_h", dim * 4);
   emit(B, OP_EMBED, h, -1, -1)->n = dim;
+  int prev_ob = -1, prev_dyn = -1, prev_res = -1;
   for (uint32_t il = 0; il < d->n_layer; il++) {
     const df_layer *L = &d->l[il];
     /* attention */
     int xn = new_buf(g, "df_xn", dim * 4);
     o = emit(B, OP_RMSNORM, h, xn, -1), o->n = dim, o->v = &L->attn_norm;
     int xq = fuse_quant(B, dim, "df_xn_q8");
+    if (prev_ob >= 0) use_last(B, prev_ob), use_last(B, prev_dyn), use_last(B, prev_res), prev_ob = prev_dyn = prev_res = -1;
     int dyn = -1, xc = xn, xcq = xq;
     if (d->has_conv) {
       dyn = matvec(B, &L->aconv, xn, xq, "df_dyn", NULL, -1);
       xc = new_buf(g, "df_xc", dim * 4);
       o = emit(B, OP_DF_CONV, xn, xc, dyn), o->n = dim, o->nh = 0, o->v = &L->aconv_base;
       xcq = quant(B, xc, dim, "df_xc_q8");
+      use_last(B, xn);
     }
-    int qkv = new_buf(g, "df_qkv", (qd + 2 * kvd) * 4);
-    matvec_into(B, &L->wq, xc, xcq, qkv, 0, "df_q", NULL, -1);
-    matvec_into(B, &L->wk, xc, xcq, qkv, qd * 4, "df_k", NULL, -1);
-    matvec_into(B, &L->wv, xc, xcq, qkv, (qd + kvd) * 4, "df_v", NULL, -1);
-    use_last(B, xc), use_last(B, xcq);
+    int qkv;
+    if (L->wqkv.rows) {
+      qkv = matvec(B, &L->wqkv, xc, xcq, "df_qkv", NULL, -1);
+    } else {
+      qkv = new_buf(g, "df_qkv", (qd + 2 * kvd) * 4);
+      matvec_into(B, &L->wq, xc, xcq, qkv, 0, "df_q", NULL, -1);
+      matvec_into(B, &L->wk, xc, xcq, qkv, qd * 4, "df_k", NULL, -1);
+      matvec_into(B, &L->wv, xc, xcq, qkv, (qd + kvd) * 4, "df_v", NULL, -1);
+      use_last(B, xc), use_last(B, xcq);
+    }
     o = emit(B, OP_DF_QKV, qkv, -1, -1), o->n = qd, o->nh = d->n_head, o->v = &L->q_norm, o->nv = &L->k_norm, o->layer = (int)il;
     int att = new_buf(g, "df_att", qd * 4);
     o = emit(B, OP_DF_ATTN, qkv, att, -1), o->n = qd, o->nh = d->n_head, o->layer = (int)il;
     int aq = quant(B, att, qd, "df_att_q8");
+    use_last(B, qkv);
     int h2;
     if (d->has_conv) {
       int ob = matvec(B, &L->wo, att, aq, "df_o", NULL, -1);
       h2 = new_buf(g, "df_h", dim * 4);
       o = emit(B, OP_DF_CONV, ob, h2, dyn), o->n = dim, o->nh = 1, o->v = &L->aconv_base, o->res = h;
-    } else
+      prev_ob = ob, prev_dyn = dyn, prev_res = h;
+    } else {
       h2 = matvec(B, &L->wo, att, aq, "df_h", NULL, h); /* h + wo att */
-    use_last(B, h);
+      use_last(B, h);
+    }
     h = h2;
     /* FFN */
     xn = new_buf(g, "df_xn", dim * 4);
     o = emit(B, OP_RMSNORM, h, xn, -1), o->n = dim, o->v = &L->ffn_norm;
     xq = fuse_quant(B, dim, "df_xn_q8");
+    if (prev_ob >= 0) use_last(B, prev_ob), use_last(B, prev_dyn), use_last(B, prev_res), prev_ob = prev_dyn = prev_res = -1;
     xc = xn, xcq = xq;
     if (d->has_conv) {
       dyn = matvec(B, &L->fconv, xn, xq, "df_dyn", NULL, -1);
       xc = new_buf(g, "df_xc", dim * 4);
       o = emit(B, OP_DF_CONV, xn, xc, dyn), o->n = dim, o->nh = 0, o->v = &L->fconv_base;
       xcq = quant(B, xc, dim, "df_xc_q8");
+      use_last(B, xn);
     }
     int gu;
     if (L->wgu.rows) {
@@ -4121,14 +4151,17 @@ static void df_build(gb *B, const model *m) {
       int dn = matvec(B, &L->wdown, gu, gq, "df_down", NULL, -1);
       h2 = new_buf(g, "df_h", dim * 4);
       o = emit(B, OP_DF_CONV, dn, h2, dyn), o->n = dim, o->nh = 1, o->v = &L->fconv_base, o->res = h;
-    } else
+      prev_ob = dn, prev_dyn = dyn, prev_res = h;
+    } else {
       h2 = matvec(B, &L->wdown, gu, gq, "df_h", NULL, h); /* h + down(swiglu) */
-    use_last(B, h);
+      use_last(B, h);
+    }
     h = h2;
   }
   int hn = new_buf(g, "df_out", dim * 4);
   o = emit(B, OP_RMSNORM, h, hn, -1), o->n = dim, o->v = &d->out_norm;
   int hq = fuse_quant(B, dim, "df_out_q8");
+  if (prev_ob >= 0) use_last(B, prev_ob), use_last(B, prev_dyn), use_last(B, prev_res);
   /* the output matrix (all tokens; one launch for the block): df_head (Q8_0, the draft vocabulary) or the target's.
    * Not the MTP draft head itself: MAT_Q4 has no multi-token GEMV, so a block read it once per row (slower) */
   g->df_logits = matvec(B, m->df_head.rows ? &m->df_head : &m->out, hn, hq, "df_logits", NULL, -1);

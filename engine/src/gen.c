@@ -1096,7 +1096,13 @@ static uint32_t df_draft(backend *b, const model *m, const graph *g, sampler *sp
   static int df_dbg_steps = 0;
   const int df_dbg = getenv("IE_DF_DEBUG") && getenv("IE_DF_DEBUG")[0] != '0' && df_dbg_steps < 8;
   if (df_dbg) df_dbg_steps++;
+  static float pcum_thr = -1.0f;
+  if (pcum_thr < 0.0f) {
+    const char *ep = getenv("IE_DFLASH_PCUM");
+    pcum_thr = ep && *ep ? (float)atof(ep) : 0.0f;
+  }
   uint32_t nd = 0;
+  float pcum = 1.0f;
   for (uint32_t j = 0; j < n; j++) {
     const float *u = uv + j * K;
     const float *scv = sel_sc + j * K;
@@ -1110,12 +1116,15 @@ static uint32_t df_draft(backend *b, const model *m, const graph *g, sampler *sp
       zu += eu, zs += es;
       if (ci[j * K + c] == d[j + 1]) pdu = eu, pds = es;
     }
+    const float ps = zs > 0.0f ? pds / zs : 0.0f;
+    pcum *= ps;
     if (df_dbg) {
-      fprintf(stderr, "df_dbg P=%u j=%u sel=%u top1=%u u=%.2f pu=%.3f s=%.2f ps=%.3f (pmin=%.2f)\n",
+      fprintf(stderr, "df_dbg P=%u j=%u sel=%u top1=%u u=%.2f pu=%.3f s=%.2f ps=%.3f pcum=%.3f (pmin=%.2f thr=%.2f)\n",
               P, j, d[j + 1], ci[j * K], mxu, zu > 0.0f ? pdu / zu : 0.0f,
-              mxs, zs > 0.0f ? pds / zs : 0.0f, pmin);
+              mxs, ps, pcum, pmin, pcum_thr);
     }
     if (pds < pmin * zs) break;
+    if (pcum_thr > 0.0f && pcum < pcum_thr) break;
     nd = j + 1;
   }
   return nd;
