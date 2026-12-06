@@ -8219,3 +8219,601 @@ KERNEL ie_gemm_x8_f16w_wl128_f16m_nt(const G u32 *qw0, const G u16 *qs0, const G
   p22_x8_f16w_wl128_f16m_body(qw0, qs0, X, Y, rows, nb, list, offs, tiles, ntiles, qwn, qsn, xs, ys, xdiv, kind, 1);
 }
 #endif
+/* === PATCH 23: Zero-Cross-Stall KB=2 32KB 0-Bank-Conflict LDS + lgkmcnt(4) === */
+#if defined(__GFX11__) && !defined(X8_SFX)
+#define P23_RFL(x) __builtin_amdgcn_readfirstlane((int)(x))
+#define P23_SB() __builtin_amdgcn_sched_barrier(0)
+typedef f16 p23_h2 __attribute__((ext_vector_type(2)));
+#define P23_WAIT_W(w0_, w1_, w2_, w3_, s0_, s1_) \
+  __asm__ volatile("" : "+v"(w0_), "+v"(w1_), "+v"(w2_), "+v"(w3_), "+v"(s0_), "+v"(s1_))
+#define P23_WAIT_W1(w0_, w1_, w2_, w3_, s01_) \
+  __asm__ volatile("" : "+v"(w0_), "+v"(w1_), "+v"(w2_), "+v"(w3_), "+v"(s01_))
+#define P23_WAIT_X(q0_, q1_, d0_, d1_) \
+  __asm__ volatile("" : "+v"(q0_), "+v"(q1_), "+v"(d0_), "+v"(d1_))
+
+/* 23A: ie_gemm_q8w_128x128_f16m4[_nt] - KB=2 32,768 B 0-bank-conflict LDS, lgkmcnt(4),
+ * zero vmcnt(0) W<->X cross-stalls (W hidden across X-dequant+ds_store+barrier; X hidden across 32 WMMAs) */
+static LDS union {
+  p22_h8 x[2u][128u][8u]; /* 32,768 B: [bf][t][chunk8 ^ (t & 7)] -> 0 bank conflicts */
+  float y[32u][128u];     /* 16,384 B */
+} p23_f16m4_lds __attribute__((aligned(16)));
+
+static inline __attribute__((always_inline)) void p23_q8w_128x128_f16m4_body(
+    const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+    const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs, const int nt_y) {
+  const u32 n_tx = (T + 127u) >> 7u, n_ry = (rows + 127u) >> 7u;
+  u32 tx = (u32)P23_RFL(wgid()), ry = (u32)P23_RFL(tokid());
+  if (n_ry > 1u && n_tx >= 4u) {
+    const u32 lin = ry * n_tx + tx;
+    const u32 g_band = (nb <= 64u) ? 8u : 4u;
+    const u32 blk = g_band * n_tx, b_id = lin / blk, rem = lin - b_id * blk;
+    const u32 ry0 = b_id * g_band, g_sz = n_ry - ry0 < g_band ? n_ry - ry0 : g_band;
+    ry = ry0 + (rem % g_sz); tx = rem / g_sz;
+  }
+  const u32 p0 = tx << 7u, rb = ry << 7u;
+  if (p0 >= T || rb >= rows) return;
+  const u32 npp = T - p0 < 128u ? T - p0 : 128u;
+  const u32 t0 = tid(), w = (u32)P23_RFL(t0 >> 5u), l = lane(), c = l & 15u;
+  const u32 rw = rb + w * 16u;
+  const int row_ok = P23_RFL(rw < rows);
+  const u32 r_my = rw + c, rr = r_my < rows ? r_my : rows - 1u;
+
+  const G u8 *qw_b = (const G u8 *)qw;
+  const G u8 *qs_b = (const G u8 *)qs;
+  u32 w_off = rr * nb * 32u, s_off = rr * nb * 2u;
+  const u32 pj = t0 >> 1u, hf = t0 & 1u, pj7 = pj & 7u;
+  const G u8 *x_b = xq + (unsigned long)p0 * xs;
+  const G u8 *xd_b = x_b + 32u * nb;
+  u32 xd_off = (pj < npp ? pj : 0u) * xs;
+  u32 xq_off = xd_off + hf * 16u;
+
+  u32x4 wq0 = (u32x4)(0u), wq1 = (u32x4)(0u), wq2 = (u32x4)(0u), wq3 = (u32x4)(0u);
+  p23_h2 ws01 = (p23_h2)((f16)0.0f);
+  {
+    const u32x4 rq0 = *(const G u32x4 *)(x_b + xq_off), rq1 = *(const G u32x4 *)(x_b + xq_off + 32u);
+    const float rd0 = *(const G float *)(xd_b + xd_off), rd1 = *(const G float *)(xd_b + xd_off + 4u);
+    const qf_h16 h0 = qf_i8x16_to_h16(rq0, qf_scale128(rd0));
+    const qf_h16 h1 = qf_i8x16_to_h16(rq1, qf_scale128(rd1));
+    if (row_ok) {
+      const G u32x4 *p0w = (const G u32x4 *)(qw_b + w_off);
+      wq0 = p0w[0]; wq1 = p0w[1]; wq2 = p0w[2]; wq3 = p0w[3];
+      ws01 = *(const G p23_h2 *)(qs_b + s_off);
+    }
+    p23_f16m4_lds.x[0][pj][(hf * 2u + 0u) ^ pj7] = p22_lo8(h0);
+    p23_f16m4_lds.x[0][pj][(hf * 2u + 1u) ^ pj7] = p22_hi8(h0);
+    p23_f16m4_lds.x[0][pj][(4u + hf * 2u + 0u) ^ pj7] = p22_lo8(h1);
+    p23_f16m4_lds.x[0][pj][(4u + hf * 2u + 1u) ^ pj7] = p22_hi8(h1);
+  }
+  lbarrier();
+
+  f8 acc0 = (f8)(0.0f), acc1 = (f8)(0.0f), acc2 = (f8)(0.0f), acc3 = (f8)(0.0f);
+  f8 acc4 = (f8)(0.0f), acc5 = (f8)(0.0f), acc6 = (f8)(0.0f), acc7 = (f8)(0.0f);
+
+  u32 bf = 0u;
+  for (u32 kb0 = 0u; kb0 < nb; kb0 += 2u) {
+    const int more = (kb0 + 2u < nb);
+    if (row_ok) P23_WAIT_W1(wq0, wq1, wq2, wq3, ws01);
+    P23_SB();
+    u32x4 rq0 = (u32x4)(0u), rq1 = (u32x4)(0u);
+    float rd0 = 0.0f, rd1 = 0.0f;
+    if (more) {
+      xq_off += 64u; xd_off += 8u;
+      rq0 = *(const G u32x4 *)(x_b + xq_off);
+      rq1 = *(const G u32x4 *)(x_b + xq_off + 32u);
+      rd0 = *(const G float *)(xd_b + xd_off);
+      rd1 = *(const G float *)(xd_b + xd_off + 4u);
+    }
+    P23_SB();
+    if (row_ok) {
+      const f16 wdk0 = ws01[0] * (f16)128.0f, wdk1 = ws01[1] * (f16)128.0f;
+      u32 ck = lane() & 15u; __asm__ volatile("" : "+v"(ck));
+      const u32 c7 = ck & 7u;
+#define P23F_LD(OFF_) p22_cat16(_xlo[(OFF_)], _xhi[(OFF_)])
+#define P23F_W8(BW_, KH_) do { \
+        const qf_h16 _bw = (BW_); \
+        const LDSP p22_h8 *_xlo = &p23_f16m4_lds.x[bf][ck][((KH_) * 2u + 0u) ^ c7]; \
+        const LDSP p22_h8 *_xhi = &p23_f16m4_lds.x[bf][ck][((KH_) * 2u + 1u) ^ c7]; \
+        qf_h16 _a0 = P23F_LD(0u), _a1 = P23F_LD(128u); P23_SB(); \
+        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc0); _a0 = P23F_LD(256u); P23_SB(); \
+        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc1); _a1 = P23F_LD(384u); P23_SB(); \
+        acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc2); _a0 = P23F_LD(512u); P23_SB(); \
+        acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc3); _a1 = P23F_LD(640u); P23_SB(); \
+        acc4 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc4); _a0 = P23F_LD(768u); P23_SB(); \
+        acc5 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc5); _a1 = P23F_LD(896u); P23_SB(); \
+        acc6 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc6); P23_SB(); \
+        acc7 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc7); P23_SB(); \
+      } while (0)
+      P23F_W8(qf_i8x16_to_h16(wq0, wdk0), 0u);
+      P23F_W8(qf_i8x16_to_h16(wq1, wdk0), 1u);
+      P23F_W8(qf_i8x16_to_h16(wq2, wdk1), 2u);
+      P23F_W8(qf_i8x16_to_h16(wq3, wdk1), 3u);
+#undef P23F_W8
+#undef P23F_LD
+    }
+    P23_SB();
+    if (more) {
+      P23_WAIT_X(rq0, rq1, rd0, rd1);
+      P23_SB();
+      if (row_ok) {
+        w_off += 64u; s_off += 4u;
+        const G u32x4 *pn = (const G u32x4 *)(qw_b + w_off);
+        wq0 = pn[0]; wq1 = pn[1]; wq2 = pn[2]; wq3 = pn[3];
+        ws01 = *(const G p23_h2 *)(qs_b + s_off);
+      }
+      P23_SB();
+      const qf_h16 h0 = qf_i8x16_to_h16(rq0, qf_scale128(rd0));
+      const qf_h16 h1 = qf_i8x16_to_h16(rq1, qf_scale128(rd1));
+      p23_f16m4_lds.x[bf ^ 1u][pj][(hf * 2u + 0u) ^ pj7] = p22_lo8(h0);
+      p23_f16m4_lds.x[bf ^ 1u][pj][(hf * 2u + 1u) ^ pj7] = p22_hi8(h0);
+      p23_f16m4_lds.x[bf ^ 1u][pj][(4u + hf * 2u + 0u) ^ pj7] = p22_lo8(h1);
+      p23_f16m4_lds.x[bf ^ 1u][pj][(4u + hf * 2u + 1u) ^ pj7] = p22_hi8(h1);
+      lbarrier();
+      bf ^= 1u;
+    }
+  }
+  const u32 l_ep = lane(), h_ep = l_ep >> 4u, c_ep = l_ep & 15u;
+  const float bv = (bias && rw + c_ep < rows) ? bias[rw + c_ep] : 0.0f;
+  const u32 col_w = (w & 3u) * 32u + l_ep, r_out = rb + col_w, half_w = w >> 2u;
+#define P23F_EP(HP_, A0_, A1_) do { \
+    const u32 _h0 = (HP_) * 32u; \
+    if (_h0 < npp) { \
+      const u32 _nh = npp - _h0 < 32u ? npp - _h0 : 32u; \
+      lbarrier(); \
+      _Pragma("unroll") for (u32 _v = 0u; _v < 8u; _v++) { \
+        const u32 _p0 = 2u * _v + h_ep, _p1 = 16u + _p0; \
+        if (_p0 < _nh) p23_f16m4_lds.y[_p0][16u * w + c_ep] = (A0_)[_v] + bv; \
+        if (_p1 < _nh) p23_f16m4_lds.y[_p1][16u * w + c_ep] = (A1_)[_v] + bv; \
+      } \
+      lbarrier(); \
+      if (r_out < rows) { \
+        for (u32 _pj = half_w; _pj < _nh; _pj += 2u) { \
+          const u32 _pid = p0 + _h0 + _pj; \
+          float _val = p23_f16m4_lds.y[_pj][col_w]; \
+          if (!nt_y && res) _val += res[(unsigned long)_pid * rs + r_out]; \
+          G float *_dst = y + (unsigned long)_pid * ys + r_out; \
+          if (nt_y) __builtin_nontemporal_store(_val, _dst); \
+          else *_dst = _val; \
+        } \
+      } \
+    } \
+  } while (0)
+  P23F_EP(0u, acc0, acc1); P23F_EP(1u, acc2, acc3); P23F_EP(2u, acc4, acc5); P23F_EP(3u, acc6, acc7);
+#undef P23F_EP
+}
+KERNEL ie_gemm_q8w_128x128_f16m4(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+                                 const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
+  p23_q8w_128x128_f16m4_body(qw, qs, xq, y, rows, nb, bias, res, T, xs, ys, rs, 0);
+}
+KERNEL ie_gemm_q8w_128x128_f16m4_nt(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+                                    const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
+  p23_q8w_128x128_f16m4_body(qw, qs, xq, y, rows, nb, bias, res, T, xs, ys, rs, 1);
+}
+
+/* 23B: ie_gemm_x8_gul_wl128_f16m_kb2 - TP=128 (~40% fewer DRAM weight reads) + KB=2 32,768 B
+ * 0-bank-conflict LDS + lgkmcnt(4) + zero vmcnt(0) cross-stalls + split uniform do_m4! */
+static LDS union {
+  p22_h8 x[2u][128u][8u]; /* 32,768 B -> 2 WGs/CU, 0 bank conflicts */
+  float y[32u][128u];     /* 16,384 B */
+} p23_gul128_lds __attribute__((aligned(16)));
+
+KERNEL ie_gemm_x8_gul_wl128_f16m_kb2(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *MQ, u32 eff, u32 nb,
+                                     const G u32 *list, const G u32 *offs, const G u32 *tiles, const G u32 *ntiles,
+                                     u32 qwn, u32 qsn, u32 xs, u32 qstr, u32 xdiv, u32 kind) {
+  const u32 tid_wl = (u32)P23_RFL(tokid());
+  if (tid_wl >= (u32)P23_RFL(ntiles[0])) return;
+  const u32 rb = (u32)P23_RFL(wgid()) * 64u;
+  if (rb >= eff) return;
+  const u32 e = (u32)P23_RFL(tiles[2u * tid_wl] & 0x7FFFFFFFu);
+  const u32 pb = (u32)P23_RFL(tiles[2u * tid_wl + 1u]);
+  const u32 p1 = (u32)P23_RFL(offs[e + 1u]);
+  const u32 npp = p1 - pb < 128u ? p1 - pb : 128u;
+
+  const u32 t0 = tid(), w = (u32)P23_RFL(t0 >> 5u), l = lane(), c = l & 15u;
+  const u32 rw = (w >= 4u ? eff : 0u) + rb + (w & 3u) * 16u;
+  const u32 tiled = (u32)P23_RFL(kind == IE_KIND_Q8T);
+  const u32 wst = tiled ? 512u : 32u, sst = tiled ? 32u : 2u;
+  const G u8 *qw = (const G u8 *)(qw0 + (unsigned long)e * qwn);
+  const G u8 *qs = (const G u8 *)(qs0 + (unsigned long)e * qsn);
+  const u32 rr = rw + c;
+  const u32 bi = tiled ? ((rr >> 4u) * nb * 16u + (rr & 15u)) : (rr * nb);
+  u32 w_off = bi << 5u, s_off = bi << 1u;
+
+  const u32 pj = t0 >> 1u, hf = t0 & 1u, pj7 = pj & 7u;
+  const u32 pid_x = list[pb + (pj < npp ? pj : 0u)];
+  const G u8 *xd_b = X + 32u * nb;
+  u32 xd_off = (pid_x / xdiv) * xs;
+  u32 xq_off = xd_off + hf * 16u;
+
+  u32x4 wq0, wq1, wq2, wq3;
+  f16 ws0, ws1;
+  {
+    const u32x4 rq0 = *(const G u32x4 *)(X + xq_off), rq1 = *(const G u32x4 *)(X + xq_off + 32u);
+    const float rd0 = *(const G float *)(xd_b + xd_off), rd1 = *(const G float *)(xd_b + xd_off + 4u);
+    const qf_h16 h0 = qf_i8x16_to_h16(rq0, qf_scale128(rd0));
+    const qf_h16 h1 = qf_i8x16_to_h16(rq1, qf_scale128(rd1));
+    const G u32x4 *p0w = (const G u32x4 *)(qw + w_off);
+    const G u32x4 *p1w = (const G u32x4 *)(qw + (u32)(w_off + wst));
+    wq0 = p0w[0]; wq1 = p0w[1]; wq2 = p1w[0]; wq3 = p1w[1];
+    ws0 = *(const G f16 *)(qs + s_off); ws1 = *(const G f16 *)(qs + (u32)(s_off + sst));
+    p23_gul128_lds.x[0][pj][(hf * 2u + 0u) ^ pj7] = p22_lo8(h0);
+    p23_gul128_lds.x[0][pj][(hf * 2u + 1u) ^ pj7] = p22_hi8(h0);
+    p23_gul128_lds.x[0][pj][(4u + hf * 2u + 0u) ^ pj7] = p22_lo8(h1);
+    p23_gul128_lds.x[0][pj][(4u + hf * 2u + 1u) ^ pj7] = p22_hi8(h1);
+  }
+  lbarrier();
+
+  f8 acc0 = (f8)(0.0f), acc1 = (f8)(0.0f), acc2 = (f8)(0.0f), acc3 = (f8)(0.0f);
+  f8 acc4 = (f8)(0.0f), acc5 = (f8)(0.0f), acc6 = (f8)(0.0f), acc7 = (f8)(0.0f);
+  const int do_m4 = P23_RFL(npp > 64u);
+  const u32 w_step = wst << 1u, s_step = sst << 1u;
+
+  u32 bf = 0u;
+  if (do_m4) {
+    for (u32 kb0 = 0u; kb0 < nb; kb0 += 2u) {
+      const int more = (kb0 + 2u < nb);
+      P23_WAIT_W(wq0, wq1, wq2, wq3, ws0, ws1);
+      P23_SB();
+      u32x4 rq0 = (u32x4)(0u), rq1 = (u32x4)(0u);
+      float rd0 = 0.0f, rd1 = 0.0f;
+      if (more) {
+        xq_off += 64u; xd_off += 8u;
+        rq0 = *(const G u32x4 *)(X + xq_off);
+        rq1 = *(const G u32x4 *)(X + xq_off + 32u);
+        rd0 = *(const G float *)(xd_b + xd_off);
+        rd1 = *(const G float *)(xd_b + xd_off + 4u);
+      }
+      P23_SB();
+      {
+        const f16 wdk0 = ws0 * (f16)128.0f, wdk1 = ws1 * (f16)128.0f;
+        u32 ck = lane() & 15u; __asm__ volatile("" : "+v"(ck));
+        const u32 c7 = ck & 7u;
+#define P23G_LD(OFF_) p22_cat16(_xlo[(OFF_)], _xhi[(OFF_)])
+#define P23G_W8(BW_, KH_) do { \
+          const qf_h16 _bw = (BW_); \
+          const LDSP p22_h8 *_xlo = &p23_gul128_lds.x[bf][ck][((KH_) * 2u + 0u) ^ c7]; \
+          const LDSP p22_h8 *_xhi = &p23_gul128_lds.x[bf][ck][((KH_) * 2u + 1u) ^ c7]; \
+          qf_h16 _a0 = P23G_LD(0u), _a1 = P23G_LD(128u); P23_SB(); \
+          acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc0); _a0 = P23G_LD(256u); P23_SB(); \
+          acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc1); _a1 = P23G_LD(384u); P23_SB(); \
+          acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc2); _a0 = P23G_LD(512u); P23_SB(); \
+          acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc3); _a1 = P23G_LD(640u); P23_SB(); \
+          acc4 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc4); _a0 = P23G_LD(768u); P23_SB(); \
+          acc5 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc5); _a1 = P23G_LD(896u); P23_SB(); \
+          acc6 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc6); P23_SB(); \
+          acc7 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc7); P23_SB(); \
+        } while (0)
+        P23G_W8(qf_i8x16_to_h16(wq0, wdk0), 0u);
+        P23G_W8(qf_i8x16_to_h16(wq1, wdk0), 1u);
+        P23G_W8(qf_i8x16_to_h16(wq2, wdk1), 2u);
+        P23G_W8(qf_i8x16_to_h16(wq3, wdk1), 3u);
+#undef P23G_W8
+      }
+      P23_SB();
+      if (more) {
+        P23_WAIT_X(rq0, rq1, rd0, rd1);
+        P23_SB();
+        w_off += w_step; s_off += s_step;
+        const G u32x4 *p0w = (const G u32x4 *)(qw + w_off);
+        const G u32x4 *p1w = (const G u32x4 *)(qw + (u32)(w_off + wst));
+        wq0 = p0w[0]; wq1 = p0w[1]; wq2 = p1w[0]; wq3 = p1w[1];
+        ws0 = *(const G f16 *)(qs + s_off); ws1 = *(const G f16 *)(qs + (u32)(s_off + sst));
+        P23_SB();
+        const qf_h16 h0 = qf_i8x16_to_h16(rq0, qf_scale128(rd0));
+        const qf_h16 h1 = qf_i8x16_to_h16(rq1, qf_scale128(rd1));
+        p23_gul128_lds.x[bf ^ 1u][pj][(hf * 2u + 0u) ^ pj7] = p22_lo8(h0);
+        p23_gul128_lds.x[bf ^ 1u][pj][(hf * 2u + 1u) ^ pj7] = p22_hi8(h0);
+        p23_gul128_lds.x[bf ^ 1u][pj][(4u + hf * 2u + 0u) ^ pj7] = p22_lo8(h1);
+        p23_gul128_lds.x[bf ^ 1u][pj][(4u + hf * 2u + 1u) ^ pj7] = p22_hi8(h1);
+        lbarrier();
+        bf ^= 1u;
+      }
+    }
+  } else {
+    for (u32 kb0 = 0u; kb0 < nb; kb0 += 2u) {
+      const int more = (kb0 + 2u < nb);
+      P23_WAIT_W(wq0, wq1, wq2, wq3, ws0, ws1);
+      P23_SB();
+      u32x4 rq0 = (u32x4)(0u), rq1 = (u32x4)(0u);
+      float rd0 = 0.0f, rd1 = 0.0f;
+      if (more) {
+        xq_off += 64u; xd_off += 8u;
+        rq0 = *(const G u32x4 *)(X + xq_off);
+        rq1 = *(const G u32x4 *)(X + xq_off + 32u);
+        rd0 = *(const G float *)(xd_b + xd_off);
+        rd1 = *(const G float *)(xd_b + xd_off + 4u);
+      }
+      P23_SB();
+      {
+        const f16 wdk0 = ws0 * (f16)128.0f, wdk1 = ws1 * (f16)128.0f;
+        u32 ck = lane() & 15u; __asm__ volatile("" : "+v"(ck));
+        const u32 c7 = ck & 7u;
+#define P23G_W4(BW_, KH_) do { \
+          const qf_h16 _bw = (BW_); \
+          const LDSP p22_h8 *_xlo = &p23_gul128_lds.x[bf][ck][((KH_) * 2u + 0u) ^ c7]; \
+          const LDSP p22_h8 *_xhi = &p23_gul128_lds.x[bf][ck][((KH_) * 2u + 1u) ^ c7]; \
+          qf_h16 _a0 = P23G_LD(0u), _a1 = P23G_LD(128u); P23_SB(); \
+          acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc0); _a0 = P23G_LD(256u); P23_SB(); \
+          acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc1); _a1 = P23G_LD(384u); P23_SB(); \
+          acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc2); P23_SB(); \
+          acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc3); P23_SB(); \
+        } while (0)
+        P23G_W4(qf_i8x16_to_h16(wq0, wdk0), 0u);
+        P23G_W4(qf_i8x16_to_h16(wq1, wdk0), 1u);
+        P23G_W4(qf_i8x16_to_h16(wq2, wdk1), 2u);
+        P23G_W4(qf_i8x16_to_h16(wq3, wdk1), 3u);
+#undef P23G_W4
+#undef P23G_LD
+      }
+      P23_SB();
+      if (more) {
+        P23_WAIT_X(rq0, rq1, rd0, rd1);
+        P23_SB();
+        w_off += w_step; s_off += s_step;
+        const G u32x4 *p0w = (const G u32x4 *)(qw + w_off);
+        const G u32x4 *p1w = (const G u32x4 *)(qw + (u32)(w_off + wst));
+        wq0 = p0w[0]; wq1 = p0w[1]; wq2 = p1w[0]; wq3 = p1w[1];
+        ws0 = *(const G f16 *)(qs + s_off); ws1 = *(const G f16 *)(qs + (u32)(s_off + sst));
+        P23_SB();
+        const qf_h16 h0 = qf_i8x16_to_h16(rq0, qf_scale128(rd0));
+        const qf_h16 h1 = qf_i8x16_to_h16(rq1, qf_scale128(rd1));
+        p23_gul128_lds.x[bf ^ 1u][pj][(hf * 2u + 0u) ^ pj7] = p22_lo8(h0);
+        p23_gul128_lds.x[bf ^ 1u][pj][(hf * 2u + 1u) ^ pj7] = p22_hi8(h0);
+        p23_gul128_lds.x[bf ^ 1u][pj][(4u + hf * 2u + 0u) ^ pj7] = p22_lo8(h1);
+        p23_gul128_lds.x[bf ^ 1u][pj][(4u + hf * 2u + 1u) ^ pj7] = p22_hi8(h1);
+        lbarrier();
+        bf ^= 1u;
+      }
+    }
+  }
+
+  const u32 l_ep = lane(), h_ep = l_ep >> 4u, c_ep = l_ep & 15u;
+  const u32 blk = w & 1u, wtok = w >> 1u, b_idx = (rb >> 5u) + blk, nb_eff = eff >> 5u;
+#define P23G_EP(HP_, A0_, A1_) do { \
+    const u32 _h0 = (HP_) * 32u; \
+    if (_h0 < npp) { \
+      const u32 _nh = npp - _h0 < 32u ? npp - _h0 : 32u; \
+      lbarrier(); \
+      _Pragma("unroll") for (u32 _v = 0u; _v < 8u; _v++) { \
+        const u32 _p0 = 2u * _v + h_ep, _p1 = 16u + _p0; \
+        if (_p0 < _nh) p23_gul128_lds.y[_p0][16u * w + c_ep] = (A0_)[_v]; \
+        if (_p1 < _nh) p23_gul128_lds.y[_p1][16u * w + c_ep] = (A1_)[_v]; \
+      } \
+      lbarrier(); \
+      for (u32 _pj = wtok; _pj < _nh; _pj += 4u) { \
+        const u32 _pid = list[pb + _h0 + _pj]; \
+        const float _g = p23_gul128_lds.y[_pj][32u * blk + l_ep]; \
+        const float _u = p23_gul128_lds.y[_pj][64u + 32u * blk + l_ep]; \
+        const float _v = _g / (1.0f + __builtin_expf(-_g)) * _u; \
+        quant_wave(_v, b_idx, MQ + (unsigned long)_pid * qstr, nb_eff); \
+      } \
+    } \
+  } while (0)
+  P23G_EP(0u, acc0, acc1); P23G_EP(1u, acc2, acc3); P23G_EP(2u, acc4, acc5); P23G_EP(3u, acc6, acc7);
+#undef P23G_EP
+}
+
+/* 23C: ie_gemm_x8_f16w_wl128_f16m_kb2[_nt] - TP=128 + KB=2 32,768 B 0-bank-conflict LDS
+ * + lgkmcnt(4) + zero vmcnt(0) cross-stalls + split uniform do_m4! */
+static LDS union {
+  p22_h8 x[2u][128u][8u]; /* 32,768 B -> 2 WGs/CU, 0 bank conflicts */
+  f16 y[64u][128u];       /* 16,384 B */
+} p23_dn128_lds __attribute__((aligned(16)));
+
+static inline __attribute__((always_inline)) void p23_x8_f16w_wl128_kb2_body(
+    const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb,
+    const G u32 *list, const G u32 *offs, const G u32 *tiles, const G u32 *ntiles,
+    u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind, const int nt_y) {
+  const u32 tid_wl = (u32)P23_RFL(tokid());
+  if (tid_wl >= (u32)P23_RFL(ntiles[0])) return;
+  const u32 rb = (u32)P23_RFL(wgid()) * 128u;
+  if (rb >= rows) return;
+  const u32 e = (u32)P23_RFL(tiles[2u * tid_wl] & 0x7FFFFFFFu);
+  const u32 pb = (u32)P23_RFL(tiles[2u * tid_wl + 1u]);
+  const u32 p1 = (u32)P23_RFL(offs[e + 1u]);
+  const u32 npp = p1 - pb < 128u ? p1 - pb : 128u;
+
+  const u32 t0 = tid(), w = (u32)P23_RFL(t0 >> 5u), l = lane(), c = l & 15u;
+  const u32 rw = rb + w * 16u;
+  const int row_ok = P23_RFL(rw < rows);
+  const u32 tiled = (u32)P23_RFL(kind == IE_KIND_Q8T);
+  const u32 wst = tiled ? 512u : 32u, sst = tiled ? 32u : 2u;
+  const G u8 *qw = (const G u8 *)(qw0 + (unsigned long)e * qwn);
+  const G u8 *qs = (const G u8 *)(qs0 + (unsigned long)e * qsn);
+  const u32 rr = rw + c < rows ? rw + c : rows - 1u;
+  const u32 bi = tiled ? ((rr >> 4u) * nb * 16u + (rr & 15u)) : (rr * nb);
+  u32 w_off = bi << 5u, s_off = bi << 1u;
+
+  const u32 pj = t0 >> 1u, hf = t0 & 1u, pj7 = pj & 7u;
+  const u32 pid_x = list[pb + (pj < npp ? pj : 0u)];
+  const G u8 *xd_b = X + 32u * nb;
+  u32 xd_off = (pid_x / xdiv) * xs;
+  u32 xq_off = xd_off + hf * 16u;
+
+  u32x4 wq0 = (u32x4)(0u), wq1 = (u32x4)(0u), wq2 = (u32x4)(0u), wq3 = (u32x4)(0u);
+  f16 ws0 = (f16)0.0f, ws1 = (f16)0.0f;
+  {
+    const u32x4 rq0 = *(const G u32x4 *)(X + xq_off), rq1 = *(const G u32x4 *)(X + xq_off + 32u);
+    const float rd0 = *(const G float *)(xd_b + xd_off), rd1 = *(const G float *)(xd_b + xd_off + 4u);
+    const qf_h16 h0 = qf_i8x16_to_h16(rq0, qf_scale128(rd0));
+    const qf_h16 h1 = qf_i8x16_to_h16(rq1, qf_scale128(rd1));
+    if (row_ok) {
+      const G u32x4 *p0w = (const G u32x4 *)(qw + w_off);
+      const G u32x4 *p1w = (const G u32x4 *)(qw + (u32)(w_off + wst));
+      wq0 = p0w[0]; wq1 = p0w[1]; wq2 = p1w[0]; wq3 = p1w[1];
+      ws0 = *(const G f16 *)(qs + s_off); ws1 = *(const G f16 *)(qs + (u32)(s_off + sst));
+    }
+    p23_dn128_lds.x[0][pj][(hf * 2u + 0u) ^ pj7] = p22_lo8(h0);
+    p23_dn128_lds.x[0][pj][(hf * 2u + 1u) ^ pj7] = p22_hi8(h0);
+    p23_dn128_lds.x[0][pj][(4u + hf * 2u + 0u) ^ pj7] = p22_lo8(h1);
+    p23_dn128_lds.x[0][pj][(4u + hf * 2u + 1u) ^ pj7] = p22_hi8(h1);
+  }
+  lbarrier();
+
+  f8 acc0 = (f8)(0.0f), acc1 = (f8)(0.0f), acc2 = (f8)(0.0f), acc3 = (f8)(0.0f);
+  f8 acc4 = (f8)(0.0f), acc5 = (f8)(0.0f), acc6 = (f8)(0.0f), acc7 = (f8)(0.0f);
+  const int do_m4 = P23_RFL(npp > 64u);
+  const u32 w_step = wst << 1u, s_step = sst << 1u;
+
+  u32 bf = 0u;
+  if (do_m4) {
+    for (u32 kb0 = 0u; kb0 < nb; kb0 += 2u) {
+      const int more = (kb0 + 2u < nb);
+      if (row_ok) P23_WAIT_W(wq0, wq1, wq2, wq3, ws0, ws1);
+      P23_SB();
+      u32x4 rq0 = (u32x4)(0u), rq1 = (u32x4)(0u);
+      float rd0 = 0.0f, rd1 = 0.0f;
+      if (more) {
+        xq_off += 64u; xd_off += 8u;
+        rq0 = *(const G u32x4 *)(X + xq_off);
+        rq1 = *(const G u32x4 *)(X + xq_off + 32u);
+        rd0 = *(const G float *)(xd_b + xd_off);
+        rd1 = *(const G float *)(xd_b + xd_off + 4u);
+      }
+      P23_SB();
+      if (row_ok) {
+        const f16 wdk0 = ws0 * (f16)128.0f, wdk1 = ws1 * (f16)128.0f;
+        u32 ck = lane() & 15u; __asm__ volatile("" : "+v"(ck));
+        const u32 c7 = ck & 7u;
+#define P23D_LD(OFF_) p22_cat16(_xlo[(OFF_)], _xhi[(OFF_)])
+#define P23D_W8(BW_, KH_) do { \
+          const qf_h16 _bw = (BW_); \
+          const LDSP p22_h8 *_xlo = &p23_dn128_lds.x[bf][ck][((KH_) * 2u + 0u) ^ c7]; \
+          const LDSP p22_h8 *_xhi = &p23_dn128_lds.x[bf][ck][((KH_) * 2u + 1u) ^ c7]; \
+          qf_h16 _a0 = P23D_LD(0u), _a1 = P23D_LD(128u); P23_SB(); \
+          acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc0); _a0 = P23D_LD(256u); P23_SB(); \
+          acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc1); _a1 = P23D_LD(384u); P23_SB(); \
+          acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc2); _a0 = P23D_LD(512u); P23_SB(); \
+          acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc3); _a1 = P23D_LD(640u); P23_SB(); \
+          acc4 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc4); _a0 = P23D_LD(768u); P23_SB(); \
+          acc5 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc5); _a1 = P23D_LD(896u); P23_SB(); \
+          acc6 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc6); P23_SB(); \
+          acc7 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc7); P23_SB(); \
+        } while (0)
+        P23D_W8(qf_i8x16_to_h16(wq0, wdk0), 0u);
+        P23D_W8(qf_i8x16_to_h16(wq1, wdk0), 1u);
+        P23D_W8(qf_i8x16_to_h16(wq2, wdk1), 2u);
+        P23D_W8(qf_i8x16_to_h16(wq3, wdk1), 3u);
+#undef P23D_W8
+      }
+      P23_SB();
+      if (more) {
+        P23_WAIT_X(rq0, rq1, rd0, rd1);
+        P23_SB();
+        if (row_ok) {
+          w_off += w_step; s_off += s_step;
+          const G u32x4 *p0w = (const G u32x4 *)(qw + w_off);
+          const G u32x4 *p1w = (const G u32x4 *)(qw + (u32)(w_off + wst));
+          wq0 = p0w[0]; wq1 = p0w[1]; wq2 = p1w[0]; wq3 = p1w[1];
+          ws0 = *(const G f16 *)(qs + s_off); ws1 = *(const G f16 *)(qs + (u32)(s_off + sst));
+        }
+        P23_SB();
+        const qf_h16 h0 = qf_i8x16_to_h16(rq0, qf_scale128(rd0));
+        const qf_h16 h1 = qf_i8x16_to_h16(rq1, qf_scale128(rd1));
+        p23_dn128_lds.x[bf ^ 1u][pj][(hf * 2u + 0u) ^ pj7] = p22_lo8(h0);
+        p23_dn128_lds.x[bf ^ 1u][pj][(hf * 2u + 1u) ^ pj7] = p22_hi8(h0);
+        p23_dn128_lds.x[bf ^ 1u][pj][(4u + hf * 2u + 0u) ^ pj7] = p22_lo8(h1);
+        p23_dn128_lds.x[bf ^ 1u][pj][(4u + hf * 2u + 1u) ^ pj7] = p22_hi8(h1);
+        lbarrier();
+        bf ^= 1u;
+      }
+    }
+  } else {
+    for (u32 kb0 = 0u; kb0 < nb; kb0 += 2u) {
+      const int more = (kb0 + 2u < nb);
+      if (row_ok) P23_WAIT_W(wq0, wq1, wq2, wq3, ws0, ws1);
+      P23_SB();
+      u32x4 rq0 = (u32x4)(0u), rq1 = (u32x4)(0u);
+      float rd0 = 0.0f, rd1 = 0.0f;
+      if (more) {
+        xq_off += 64u; xd_off += 8u;
+        rq0 = *(const G u32x4 *)(X + xq_off);
+        rq1 = *(const G u32x4 *)(X + xq_off + 32u);
+        rd0 = *(const G float *)(xd_b + xd_off);
+        rd1 = *(const G float *)(xd_b + xd_off + 4u);
+      }
+      P23_SB();
+      if (row_ok) {
+        const f16 wdk0 = ws0 * (f16)128.0f, wdk1 = ws1 * (f16)128.0f;
+        u32 ck = lane() & 15u; __asm__ volatile("" : "+v"(ck));
+        const u32 c7 = ck & 7u;
+#define P23D_W4(BW_, KH_) do { \
+          const qf_h16 _bw = (BW_); \
+          const LDSP p22_h8 *_xlo = &p23_dn128_lds.x[bf][ck][((KH_) * 2u + 0u) ^ c7]; \
+          const LDSP p22_h8 *_xhi = &p23_dn128_lds.x[bf][ck][((KH_) * 2u + 1u) ^ c7]; \
+          qf_h16 _a0 = P23D_LD(0u), _a1 = P23D_LD(128u); P23_SB(); \
+          acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc0); _a0 = P23D_LD(256u); P23_SB(); \
+          acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc1); _a1 = P23D_LD(384u); P23_SB(); \
+          acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a0, _bw, acc2); P23_SB(); \
+          acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_a1, _bw, acc3); P23_SB(); \
+        } while (0)
+        P23D_W4(qf_i8x16_to_h16(wq0, wdk0), 0u);
+        P23D_W4(qf_i8x16_to_h16(wq1, wdk0), 1u);
+        P23D_W4(qf_i8x16_to_h16(wq2, wdk1), 2u);
+        P23D_W4(qf_i8x16_to_h16(wq3, wdk1), 3u);
+#undef P23D_W4
+#undef P23D_LD
+      }
+      P23_SB();
+      if (more) {
+        P23_WAIT_X(rq0, rq1, rd0, rd1);
+        P23_SB();
+        if (row_ok) {
+          w_off += w_step; s_off += s_step;
+          const G u32x4 *p0w = (const G u32x4 *)(qw + w_off);
+          const G u32x4 *p1w = (const G u32x4 *)(qw + (u32)(w_off + wst));
+          wq0 = p0w[0]; wq1 = p0w[1]; wq2 = p1w[0]; wq3 = p1w[1];
+          ws0 = *(const G f16 *)(qs + s_off); ws1 = *(const G f16 *)(qs + (u32)(s_off + sst));
+        }
+        P23_SB();
+        const qf_h16 h0 = qf_i8x16_to_h16(rq0, qf_scale128(rd0));
+        const qf_h16 h1 = qf_i8x16_to_h16(rq1, qf_scale128(rd1));
+        p23_dn128_lds.x[bf ^ 1u][pj][(hf * 2u + 0u) ^ pj7] = p22_lo8(h0);
+        p23_dn128_lds.x[bf ^ 1u][pj][(hf * 2u + 1u) ^ pj7] = p22_hi8(h0);
+        p23_dn128_lds.x[bf ^ 1u][pj][(4u + hf * 2u + 0u) ^ pj7] = p22_lo8(h1);
+        p23_dn128_lds.x[bf ^ 1u][pj][(4u + hf * 2u + 1u) ^ pj7] = p22_hi8(h1);
+        lbarrier();
+        bf ^= 1u;
+      }
+    }
+  }
+
+  const u32 l_ep = lane(), h_ep = l_ep >> 4u, c_ep = l_ep & 15u;
+  const u32 c4 = l_ep * 4u, r_out4 = rb + c4;
+#define P23D_EP(HP_, A0_, A1_, A2_, A3_) do { \
+    const u32 _h0 = (HP_) * 64u; \
+    if (_h0 < npp) { \
+      const u32 _nh = npp - _h0 < 64u ? npp - _h0 : 64u; \
+      lbarrier(); \
+      _Pragma("unroll") for (u32 _v = 0u; _v < 8u; _v++) { \
+        const u32 _p0 = 2u * _v + h_ep, _p1 = 16u + _p0, _p2 = 32u + _p0, _p3 = 48u + _p0; \
+        if (_p0 < _nh) p23_dn128_lds.y[_p0][16u * w + c_ep] = (f16)__builtin_fminf(__builtin_fmaxf((A0_)[_v], -65504.0f), 65504.0f); \
+        if (_p1 < _nh) p23_dn128_lds.y[_p1][16u * w + c_ep] = (f16)__builtin_fminf(__builtin_fmaxf((A1_)[_v], -65504.0f), 65504.0f); \
+        if (_p2 < _nh) p23_dn128_lds.y[_p2][16u * w + c_ep] = (f16)__builtin_fminf(__builtin_fmaxf((A2_)[_v], -65504.0f), 65504.0f); \
+        if (_p3 < _nh) p23_dn128_lds.y[_p3][16u * w + c_ep] = (f16)__builtin_fminf(__builtin_fmaxf((A3_)[_v], -65504.0f), 65504.0f); \
+      } \
+      lbarrier(); \
+      if (r_out4 < rows) { \
+        for (u32 _pj = w; _pj < _nh; _pj += 8u) { \
+          const u32 _pid = list[pb + _h0 + _pj]; \
+          G dwf17_h4 *_dst = (G dwf17_h4 *)((G f16 *)(Y + (unsigned long)_pid * ys) + r_out4); \
+          const dwf17_h4 _v4 = *(const LDSP dwf17_h4 *)&p23_dn128_lds.y[_pj][c4]; \
+          if (nt_y) __builtin_nontemporal_store(_v4, _dst); \
+          else *_dst = _v4; \
+        } \
+      } \
+    } \
+  } while (0)
+  P23D_EP(0u, acc0, acc1, acc2, acc3); P23D_EP(1u, acc4, acc5, acc6, acc7);
+#undef P23D_EP
+}
+KERNEL ie_gemm_x8_f16w_wl128_f16m_kb2(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb,
+                                      const G u32 *list, const G u32 *offs, const G u32 *tiles, const G u32 *ntiles,
+                                      u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind) {
+  p23_x8_f16w_wl128_kb2_body(qw0, qs0, X, Y, rows, nb, list, offs, tiles, ntiles, qwn, qsn, xs, ys, xdiv, kind, 0);
+}
+KERNEL ie_gemm_x8_f16w_wl128_f16m_kb2_nt(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb,
+                                         const G u32 *list, const G u32 *offs, const G u32 *tiles, const G u32 *ntiles,
+                                         u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind) {
+  p23_x8_f16w_wl128_kb2_body(qw0, qs0, X, Y, rows, nb, list, offs, tiles, ntiles, qwn, qsn, xs, ys, xdiv, kind, 1);
+}
+#endif
