@@ -308,6 +308,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_QSA_SCORE_T1_I8, K_QSA_SCORE_MT_I8,
        K_QSA_TOPK_P1_CUT1_U16, K_QSA_TOPK_GFIN_U16, K_QSA_UNION_U16,
        K_ATTN_VER_F16_DSA, K_ATTN_DSA_TOK_V2,
+       K_QSA_QK_PROJ_BF16_WMMA, K_QSA_UNION_PF32_U32, K_ATTN_PF_F16_DSA,
        K_HC_NORM, K_HC_POST, /* Qwen4 HC blocks fused at decode (qwen4_hc_fuse) */
        K_HC_NORM_T,          /* ie_hc_norm for prompt chunks */
        K_EMBED_Q8_T,         /* the Q8 token embedding of a prompt chunk in one launch */
@@ -528,6 +529,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
               "ie_qsa_score_t1_i8", "ie_qsa_score_mt_i8",
               "ie_qsa_topk_p1_cut1_u16", "ie_qsa_topk_gfin_u16", "ie_qsa_union_u16",
               "ie_attn_ver_f16_dsa", "ie_attn_dsa_tok_v2",
+              "ie_qsa_qk_proj_bf16_wmma", "ie_qsa_union_pf32_u32", "ie_attn_pf_f16_dsa",
                "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t", "ie_embed_q8_t", "ie_hc_upmix_t", "ie_hc_norm_rn_t", "ie_hc_upmix_rn_t",
                "ie_gemv_q8q8_x", "ie_gemv_q8q8_x64r2", "ie_gemv_q8q8_x128", "ie_gemm_x8", "ie_gemm_q8w", "ie_pf_run", "ie_gemm_q8w64", "ie_gemm_x8_gul", "ie_gexp_vt", "ie_gexp_vt_gul", "ie_gexp_vt_gul_t", "ie_gexp_vt_gul_c4", "ie_gexp_vt_dn_sum_c4", "ie_gexp_vt_gul_c", "ie_gexp_vt_gul_c_nt", "ie_gexp_vt_gul_v2_nt", "ie_gexp_vt_gul_v2_t", "ie_gexp_vt_gul_act8", "ie_gexp_vt_gul_act16", "ie_gexp_vt_dn", "ie_gexp_vt_dn_t", "ie_gexp_vt_dn_sum", "ie_gexp_vt_dn_sum_nt", "ie_gexp_vt_dn_sum_t", "ie_gemv_q8q8_xt8", "ie_gemv_q8q8_xt8_64", "ie_gemv_q8q8_xt8_64r2", "ie_gemv_q8q8_xt8_64r2_v2", "ie_gemv_q8q8_xt8_128", "ie_gemv_q8q8_xt8_128sk2", "ie_gemv_q8q8_xt8_k", "ie_gemv_q8q8_xt8_k2", "ie_gemv_q8q8_xt8_sk4", "ie_hc_norm_down_xt8", "ie_hc_norm_down_xt16", "ie_gemv_q8q8_xt16", "ie_gemv_q8q8_xt16_64r2", "ie_gemv_q8q8_xt16_k64", "ie_gemv_q8q8_xt16_128sk2", "ie_gemv_q8q8_xt16_sk4", "ie_q4_router_route_xt8", "ie_q4_router_route_xt8_v2", "ie_q4_router_route_xt16_v2", "ie_q4_router_route_xt8_v3", "ie_q4_router_route_xt16_v3", "ie_gdn_prep_ring_s", "ie_attn_fa_fast", "ie_gemm_f32_t64", "ie_gemm_q8w64_k4", "ie_gexp_dnl_r4t", "ie_attn_dec_f16", "ie_attn_ver_f16", "ie_gdn1p_nt", "ie_gdn1p_f16", "ie_gdn1p_f16_wy", "ie_gdn_replay_f16", "ie_df_attn_g2", "ie_df_attn_wmma", "ie_df_conv_q8", "ie_df_conv_rn_q8", "ie_gexp_gul", "ie_gexp_gul_r4t", "ie_gexp_dnl",
                "ie_gdn1_t1",
@@ -1047,6 +1049,9 @@ typedef struct {
   u32 *dsa_ublk;            /* [6144] u32 union block indices */
   uint16_t *dsa_umask;      /* [6144] u16 per-token visibility bitmasks */
   u32 *dsa_ucnt;            /* [1] u32 union count (or 0xFFFFFFFFu on overflow) */
+  u32 *dsa_pf_ublk;         /* [4 * 3072] u32 batched 32-tok union block indices (48 KiB) */
+  u32 *dsa_pf_umask;        /* [4 * 3072] u32 batched 32-tok union 32-bit masks (48 KiB) */
+  u32 *dsa_pf_ucnt;         /* [8] u32 per-32-tok-tile union counts (32 B, lazy-allocated) */
   uint16_t *snap_dsa_kraw[IE_SNAP_MAX]; /* [nk * 3 * 128] BF16 partial-block tail per snapshot */
   u32 snap_dsa_pos[IE_SNAP_MAX];
   u32 *ple_toks;    /* qwen4 host token history [n_ctx] for PLE n-gram hashing */
@@ -3585,7 +3590,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
-    if (i >= K_QSA_QK_PROJ_BF16 && i <= K_ATTN_DSA_TOK_V2) {
+    if (i >= K_QSA_QK_PROJ_BF16 && i <= K_ATTN_PF_F16_DSA) {
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -6564,6 +6569,23 @@ static void kv_ensure(gpu_backend *b, u32 need) {
  * (need = pos + T), and on long answers continued from the cache that write could fault as "Page not present" just
  * past the old end. With it, every chunk is mapped at least KV_SLACK positions before its first use. */
 /* Lazy growth helpers for Qwen4 QSA/DSA indexer caches (0 VRAM at startup, grows cleanly to 1M). */
+static inline int dsa_pf_wmma_on(const gpu_backend *b) {
+  const char *e = getenv("IE_DSA_PF_WMMA");
+  return !(e && e[0] == '0') && b->k[K_QSA_UNION_PF32_U32] && b->k[K_ATTN_PF_F16_DSA] &&
+         b->k[K_ATTN_DSA_TOK_V2];
+}
+static inline int dsa_qk_wmma_on(const gpu_backend *b) {
+  const char *e = getenv("IE_DSA_QK_WMMA");
+  return !(e && e[0] == '0') && b->k[K_QSA_QK_PROJ_BF16_WMMA];
+}
+static void dsa_ensure_pf_union(gpu_backend *b) {
+  if (!b->dsa_pf_ublk) {
+    HIP(H.Malloc((void **)&b->dsa_pf_ublk, 4u * 3072u * sizeof(u32)));
+    HIP(H.Malloc((void **)&b->dsa_pf_umask, 4u * 3072u * sizeof(u32)));
+    HIP(H.Malloc((void **)&b->dsa_pf_ucnt, 8u * sizeof(u32)));
+    HIP(H.MemsetAsync(b->dsa_pf_ucnt, 0, 8u * sizeof(u32), cur_stream));
+  }
+}
 static void dsa_ensure_pos(gpu_backend *b, u32 need) {
   if (!b->dsa_on || need <= b->dsa_cap) return;
   const graph *g = b->g;
@@ -9278,7 +9300,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             u32 c0_start = 0u;
             /* Cold prefill dense-prefix fast-path: skip scoring/Top-K for tokens < 4*top_b (100% dense!) */
             if (!b->tr_on && T > 16u && pos < 4u * top_b && aligned_kv &&
-                (b->k[K_ATTN_FA_HD256_V3] || b->k[K_ATTN_FA_HD256_V2])) {
+                (b->k[K_ATTN_FA_HD256_V3P] || b->k[K_ATTN_FA_HD256_V3] || b->k[K_ATTN_FA_HD256_V2])) {
               u32 dense_T = 4u * top_b - pos;
               if (dense_T > T) dense_T = T;
               if (dense_T >= 32u) {
@@ -9286,7 +9308,9 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
                 u32 qst_d = qst, ost_d = ost, gst_d = gst, oqst_d = oqst;
                 void *a_d[] = {&A, &kc, &vc, &Bout, &pos_d, &hd_d, &nh_d, &nkv_d, &GT0, &gs_d,
                                &qst_d, &ost_d, &gst_d, &dense_T, &Q, &oqst_d};
-                if (b->k[K_ATTN_FA_HD256_V3])
+                if (b->k[K_ATTN_FA_HD256_V3P])
+                  launch(b, K_ATTN_FA_HD256_V3P, nkv * ((dense_T + 31u) / 32u) * (nhd / nkv), a_d);
+                else if (b->k[K_ATTN_FA_HD256_V3])
                   launch(b, K_ATTN_FA_HD256_V3, nkv * ((dense_T + 31u) / 32u) * (nhd / nkv), a_d);
                 else
                   launch(b, K_ATTN_FA_HD256_V2, nkv * ((dense_T + 15u) / 16u) * ((nhd / nkv + 7u) / 8u), a_d);
@@ -9394,8 +9418,18 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
                               &b->dsa_count, &Qq, &Gq, &gsv, &qsv, &osv, &oqsv, &gstv, &pstr_v, &trp};
                 launch(b, K_ATTN_VER_F16_DSA, nkv * ns_ver, va);
                 ucnt_fb = (void *)b->dsa_ucnt;
+              } else if (!b->tr_on && Tc >= 17u && Tc <= 128u && aligned_kv && dsa_pf_wmma_on(b)) {
+                /* Batched 32-tok Shared-Union FP16 WMMA Prefill (zero part/atomics + per-tile zero-sync fallback!) */
+                dsa_ensure_pf_union(b);
+                u32 nt_pf = (Tc + 31u) / 32u;
+                void *ua[] = {&b->dsa_sel, &b->dsa_pf_ublk, &b->dsa_pf_umask, &b->dsa_pf_ucnt, &Tc, &pos_c, &tb_a};
+                launch(b, K_QSA_UNION_PF32_U32, nt_pf, ua);
+                void *pa[] = {&Aq, &kc, &vc, &b->dsa_pf_ublk, &b->dsa_pf_umask, &b->dsa_pf_ucnt,
+                              &Bq, &pos_c, &nhv, &nkvv, &Gq, &gsv, &qsv, &osv, &gstv, &Tc, &Qq, &oqsv};
+                launch(b, K_ATTN_PF_F16_DSA, nkv * nt_pf * (nhd / nkv), pa);
+                ucnt_fb = (void *)b->dsa_pf_ucnt;
               }
-              /* Unified Sparse Gather Attention (T=1, T>=17 prefill, or zero-sync overflow fallback) */
+              /* Unified Sparse Gather Attention (T=1, or per-32-tok-tile zero-sync overflow fallback) */
               if (!ucnt_fb || b->k[K_ATTN_DSA_TOK_V2]) {
                 u32 nsplit_a = b->dsa_wg / (nkv * Tc);
                 if (nsplit_a < 1u) nsplit_a = 1u;
@@ -10444,7 +10478,10 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         void *wqk_p = (void *)b->dsa_wqk[kvi];
         void *kraw_p = (void *)b->dsa_kraw[kvi];
         void *pa[] = {&A, &wqk_p, &b->dsa_qraw, &kraw_p, &dim_v, &T_v, &pos_v, &cur_st};
-        launch_t(b, K_QSA_QK_PROJ_BF16, 40u, (T + 15u) / 16u, pa);
+        if (T >= 32u && (dim_v & 31u) == 0u && (cur_st & 15u) == 0u && (((uintptr_t)A) & 15u) == 0u && dsa_qk_wmma_on(b))
+          launch_t(b, K_QSA_QK_PROJ_BF16_WMMA, 5u, (T + 63u) / 64u, pa);
+        else
+          launch_t(b, K_QSA_QK_PROJ_BF16, 40u, (T + 15u) / 16u, pa);
         void *qn_p = (void *)b->dsa_qnorm[kvi];
         void *trp = b->tr_on ? (void *)b->tr_dev : NULL;
         float eps_v = m->eps;
@@ -19436,7 +19473,7 @@ static void gpu_close(backend *bk) {
     H.Free(b->dsa_hist1), H.Free(b->dsa_meta), H.Free(b->dsa_sel);
     H.Free(b->dsa_cand_u), H.Free(b->dsa_cand_u16), H.Free(b->dsa_cand_b), H.Free(b->dsa_topk_cnt);
     H.Free(b->dsa_part), H.Free(b->dsa_count);
-    H.Free(b->dsa_ublk), H.Free(b->dsa_umask), H.Free(b->dsa_ucnt);
+    H.Free(b->dsa_ublk), H.Free(b->dsa_umask), H.Free(b->dsa_ucnt), H.Free(b->dsa_pf_ublk), H.Free(b->dsa_pf_umask), H.Free(b->dsa_pf_ucnt);
   }
   H.Free(b->arena), H.Free(b->kc), H.Free(b->vc), H.Free(b->ring), H.Free(b->sc_ring), H.Free(b->sc_hist), H.Free(b->ple_ring), H.Free(b->st), H.Free(b->rec_buf[0]), H.Free(b->rec_buf[1]);
   free(b->ple_toks), free(b->ple_host);

@@ -6970,6 +6970,122 @@ KERNEL ie_qsa_qk_proj_bf16(const G float *cur, const G u16 *wqk, G float *q_raw,
   }
 }
 
+#if defined(__GFX11__)
+/* Patch 4 (QSA v3): 128x64x32 double-buffered BF16 WMMA Q/K indexer projection (T >= 32).
+ * Exact 5x128 = 640 output rows (rows 0..511 -> q_raw F32, rows 512..639 -> k_raw BF16),
+ * reusing gf64_w/gf64_x (30,720 B LDS = 2 WGs/CU), 0 spills, 0 scratch, 0 -O3 allocas. */
+KERNEL ie_qsa_qk_proj_bf16_wmma(const G float *cur, const G u16 *wqk, G float *q_raw, G u16 *k_raw,
+                                u32 dim, u32 T, u32 pos0, u32 cur_stride_b) {
+  const u32 r0 = __builtin_amdgcn_readfirstlane(wgid() * 128u);
+  const u32 t0 = __builtin_amdgcn_readfirstlane(tokid() * 64u);
+  if (r0 >= 640u || t0 >= T) return;
+  const int is_k = __builtin_amdgcn_readfirstlane(r0 >= 512u ? 1 : 0);
+  const u32 t = tid(), wv = __builtin_amdgcn_readfirstlane(t >> 5), l = lane(), h = l >> 4, c = l & 15u;
+  const u32 lr = t >> 3, lc = (t & 7u) << 2;
+
+  const G u16 *wrow[4];
+#pragma unroll
+  for (u32 p = 0u; p < 4u; p++) {
+    const u32 gr = r0 + p * 32u + lr;
+    wrow[p] = wqk + (unsigned long)gr * dim + lc;
+  }
+  const G float *xrow[2];
+#pragma unroll
+  for (u32 p = 0u; p < 2u; p++) {
+    const u32 gt = t0 + p * 32u + lr;
+    xrow[p] = (const G float *)((const G u8 *)cur + (unsigned long)(gt < T ? gt : T - 1u) * cur_stride_b) + lc;
+  }
+
+  {
+    gf_u2 rw[4];
+    f32x4 rx[2];
+#pragma unroll
+    for (u32 p = 0u; p < 4u; p++) rw[p] = *(const G gf_u2 *)wrow[p];
+#pragma unroll
+    for (u32 p = 0u; p < 2u; p++) rx[p] = *(const G f32x4 *)xrow[p];
+#pragma unroll
+    for (u32 p = 0u; p < 4u; p++) *(LDSP gf_u2 *)&gf64_w[0][p * 32u + lr][lc] = rw[p];
+#pragma unroll
+    for (u32 p = 0u; p < 2u; p++) *(LDSP gf_u2 *)&gf64_x[0][p * 32u + lr][lc] = gf_f4_bf16(rx[p]);
+  }
+  lbarrier();
+
+  const u32 wm = (wv & 1u) * 32u, wn = (wv >> 1) * 32u;
+  gf_f8 acc00 = (gf_f8)(0.0f), acc01 = (gf_f8)(0.0f), acc10 = (gf_f8)(0.0f), acc11 = (gf_f8)(0.0f);
+  u32 bf = 0u;
+  for (u32 c0 = 0u; c0 < dim; c0 += 32u) {
+    const int more = c0 + 32u < dim;
+    gf_u2 rwn[4];
+    f32x4 rxn[2];
+    if (more) {
+      const u32 nc = c0 + 32u;
+#pragma unroll
+      for (u32 p = 0u; p < 4u; p++) rwn[p] = *(const G gf_u2 *)(wrow[p] + nc);
+#pragma unroll
+      for (u32 p = 0u; p < 2u; p++) rxn[p] = *(const G f32x4 *)(xrow[p] + nc);
+    }
+
+#pragma unroll
+    for (u32 kh = 0u; kh < 32u; kh += 16u) {
+      const gf_s16 a0 = *(const LDSP gf_s16 *)&gf64_x[bf][wm + c][kh];
+      const gf_s16 a1 = *(const LDSP gf_s16 *)&gf64_x[bf][wm + 16u + c][kh];
+      const gf_s16 b0 = *(const LDSP gf_s16 *)&gf64_w[bf][wn + c][kh];
+      const gf_s16 b1 = *(const LDSP gf_s16 *)&gf64_w[bf][wn + 16u + c][kh];
+      acc00 = gf_wmma1(a0, b0, acc00);
+      acc01 = gf_wmma1(a0, b1, acc01);
+      acc10 = gf_wmma1(a1, b0, acc10);
+      acc11 = gf_wmma1(a1, b1, acc11);
+    }
+
+    if (more) {
+      const u32 nb = bf ^ 1u;
+#pragma unroll
+      for (u32 p = 0u; p < 4u; p++) *(LDSP gf_u2 *)&gf64_w[nb][p * 32u + lr][lc] = rwn[p];
+#pragma unroll
+      for (u32 p = 0u; p < 2u; p++) *(LDSP gf_u2 *)&gf64_x[nb][p * 32u + lr][lc] = gf_f4_bf16(rxn[p]);
+    }
+    lbarrier();
+    bf ^= 1u;
+  }
+
+  const u32 n0 = r0 + wn + c, n1 = n0 + 16u;
+  if (!is_k) {
+#pragma unroll
+    for (u32 v = 0u; v < 8u; v++) {
+      const u32 tk0 = t0 + wm + 2u * v + h;
+      if (tk0 < T) {
+        G float *qp = q_raw + (unsigned long)tk0 * 512ul;
+        qp[n0] = acc00[v];
+        qp[n1] = acc01[v];
+      }
+      const u32 tk1 = t0 + wm + 16u + 2u * v + h;
+      if (tk1 < T) {
+        G float *qp = q_raw + (unsigned long)tk1 * 512ul;
+        qp[n0] = acc10[v];
+        qp[n1] = acc11[v];
+      }
+    }
+  } else {
+    const u32 k0 = n0 - 512u, k1 = n1 - 512u;
+#pragma unroll
+    for (u32 v = 0u; v < 8u; v++) {
+      const u32 tk0 = t0 + wm + 2u * v + h;
+      if (tk0 < T) {
+        G u16 *kp = k_raw + (unsigned long)(pos0 + tk0) * 128ul;
+        kp[k0] = qsa_f32_to_bf16(acc00[v]);
+        kp[k1] = qsa_f32_to_bf16(acc01[v]);
+      }
+      const u32 tk1 = t0 + wm + 16u + 2u * v + h;
+      if (tk1 < T) {
+        G u16 *kp = k_raw + (unsigned long)(pos0 + tk1) * 128ul;
+        kp[k0] = qsa_f32_to_bf16(acc10[v]);
+        kp[k1] = qsa_f32_to_bf16(acc11[v]);
+      }
+    }
+  }
+}
+#endif
+
 /* Kernel 1B: Query RMSNorm + inline 111-bit Cody-Waite RoPE -> q_rot[T, 4, 128] FP16.
  * 1 wave per (t, h) head (8 heads = 2 tokens per WG); lane l holds dims (l, l+32, l+64, l+96).
  * 0 LDS, 0 barriers! Supports DDTree node depth tr[t] when tr != NULL. */
@@ -8375,6 +8491,98 @@ KERNEL ie_qsa_union_u16(const G u32 *sel_idx, G u32 *u_blk, G u16 *u_mask, G u32
   if (t_id == 0u) u_cnt[0] = qsa_u_ovf;
 }
 
+/* Patch 4 (QSA v3): Batched 32-Token Tile 4096-slot LDS Hash Union (T >= 17).
+ * Grid: (T + 31) / 32 WGs (1 WG per 32-tok tile). Deduplicates sel_idx[t0..t0+nt-1]
+ * into u_blk[tile, 0..n_u-1] + 32-bit u_mask32[tile, 0..n_u-1], cap QSA_PF_UCAP=3072.
+ * Writes u_cnt[tile] = n_u (<= 3072) or 0xFFFFFFFFu on per-tile overflow (zero sync!). */
+#define QSA_PF_UCAP 3072u
+static LDS u32 qsa_pf_htk[4096]; /* 16,384 B */
+static LDS u32 qsa_pf_htm[4096]; /* 16,384 B */
+static LDS u32 qsa_pf_ovf;
+static LDS u32 qsa_pf_cnt;
+
+KERNEL ie_qsa_union_pf32_u32(const G u32 *sel_idx, G u32 *u_blk, G u32 *u_mask32, G u32 *u_cnt,
+                             u32 T, u32 pos0, u32 top_b) {
+  const u32 tile_id = __builtin_amdgcn_readfirstlane(wgid());
+  const u32 t0_blk = __builtin_amdgcn_readfirstlane(tile_id * 32u);
+  if (t0_blk >= T) return;
+  const u32 nt = __builtin_amdgcn_readfirstlane(T - t0_blk < 32u ? (T - t0_blk) : 32u);
+  const u32 t_id = tid();
+  const u32 l = t_id & 31u;
+
+#pragma unroll
+  for (u32 i = 0; i < 16u; i++) {
+    qsa_pf_htk[t_id + 256u * i] = 0xFFFFFFFFu;
+    qsa_pf_htm[t_id + 256u * i] = 0u;
+  }
+  if (t_id == 0u) qsa_pf_ovf = 0u, qsa_pf_cnt = 0u;
+  lbarrier();
+
+  const u32 total = nt * top_b;
+  for (u32 idx = t_id; idx < total; idx += 256u) {
+    const u32 tj = idx / top_b;
+    const u32 bi = idx - tj * top_b;
+    const u32 t_abs = t0_blk + tj;
+    const u32 n_pool_t = (pos0 + t_abs + 1u) >> 2;
+    const u32 n_sel_t = n_pool_t < top_b ? n_pool_t : top_b;
+    if (bi >= n_sel_t) continue;
+    const u32 blk = sel_idx[(unsigned long)t_abs * top_b + bi];
+    u32 slot = (blk + (blk >> 12) * 131u) & 4095u;
+    int placed = 0;
+    for (u32 step = 0; step < 128u; step++) {
+      u32 cur = __atomic_load_n(&qsa_pf_htk[slot], __ATOMIC_RELAXED);
+      if (cur == blk) { placed = 1; break; }
+      if (cur == 0xFFFFFFFFu) {
+        u32 exp = 0xFFFFFFFFu;
+        if (__atomic_compare_exchange_n(&qsa_pf_htk[slot], &exp, blk, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+          const u32 n_now = __atomic_fetch_add(&qsa_pf_cnt, 1u, __ATOMIC_RELAXED) + 1u;
+          if (n_now > QSA_PF_UCAP) qsa_pf_ovf = 1u;
+          placed = 1;
+          break;
+        }
+        if (exp == blk) { placed = 1; break; }
+      }
+      slot = (slot + 1u) & 4095u;
+    }
+    if (!placed) {
+      qsa_pf_ovf = 1u;
+    } else {
+      __atomic_fetch_or(&qsa_pf_htm[slot], 1u << tj, __ATOMIC_RELAXED);
+    }
+  }
+  lbarrier();
+
+  if (qsa_pf_ovf != 0u || qsa_pf_cnt > QSA_PF_UCAP) {
+    if (t_id == 0u) u_cnt[tile_id] = 0xFFFFFFFFu;
+    return;
+  }
+
+  if (t_id == 0u) qsa_pf_ovf = 0u; /* reuse as output compaction cursor */
+  lbarrier();
+
+  G u32 *ub_dst = u_blk + (unsigned long)tile_id * QSA_PF_UCAP;
+  G u32 *um_dst = u_mask32 + (unsigned long)tile_id * QSA_PF_UCAP;
+  for (u32 base = 0; base < 4096u; base += 256u) {
+    const u32 s = base + t_id;
+    const u32 k = qsa_pf_htk[s];
+    const int has = (k != 0xFFFFFFFFu);
+    const u32 mask_w = __builtin_amdgcn_ballot_w32(has);
+    u32 w_base = 0u;
+    if (l == 0u && mask_w) {
+      w_base = __atomic_fetch_add(&qsa_pf_ovf, (u32)__builtin_popcount(mask_w), __ATOMIC_RELAXED);
+    }
+    w_base = __builtin_amdgcn_readfirstlane(w_base);
+    if (has) {
+      const u32 rank = (u32)__builtin_popcount(mask_w & ((1u << l) - 1u));
+      const u32 oi = w_base + rank;
+      ub_dst[oi] = k;
+      um_dst[oi] = qsa_pf_htm[s];
+    }
+  }
+  lbarrier();
+  if (t_id == 0u) u_cnt[tile_id] = qsa_pf_ovf;
+}
+
 /* Kernel 4A-v2: Shared-Union FP16 WMMA Sparse Verify (T=2..16 linear & DDTree).
  * Built on attn_wmma_v3 (ie_attn_ver_f16): reads each deduplicated 4-tok block ONCE
  * across all T<=16 tokens x 8 heads in ONE unified union+tail WMMA loop (0 spills, 0 scratch).
@@ -8625,9 +8833,8 @@ KERNEL ie_attn_dsa_tok_v2(const G float *q, const G kvt *kc, const G kvt *vc, co
                           u32 top_b, u32 nsplit, G u32 *count, G u8 *oq, const G float *gate,
                           u32 gstride, u32 qs, u32 os, u32 oqs, u32 gs, const G u8 *tr,
                           const G u32 *u_cnt) {
-  if (u_cnt && __builtin_amdgcn_readfirstlane(u_cnt[0]) <= QSA_UNION_CAP) return;
-
   const u32 t_rel = __builtin_amdgcn_readfirstlane(wgid() % T);
+  if (u_cnt && __builtin_amdgcn_readfirstlane(u_cnt[t_rel >> 5]) <= QSA_UNION_CAP) return;
   const u32 kh = __builtin_amdgcn_readfirstlane((wgid() / T) % n_kv);
   const u32 sg = __builtin_amdgcn_readfirstlane(wgid() / (T * n_kv));
   const u32 t_id = tid();
@@ -24757,6 +24964,385 @@ KERNEL ie_attn_fa_hd256_v3p(const G float *q, const G kvt *kc, const G kvt *vc, 
   }
 #undef FA18P_FETCH_K
 #undef FA18P_STORE_K
+
+  const float l0_tot = fa15_sum16(l_row0);
+  const float l1_tot = fa15_sum16(l_row1);
+  if (c == 0u) {
+    fa18p_lds.l_inv[w_q][r_loc0] = l0_tot > 0.0f ? (1.0f / l0_tot) : 0.0f;
+    fa18p_lds.l_inv[w_q][r_loc1] = l1_tot > 0.0f ? (1.0f / l1_tot) : 0.0f;
+  }
+  lbarrier();
+
+  const u32 q_nb = (n_head * 256u) >> 5u;
+  const u32 b_base = head * 8u;
+#pragma unroll
+  for (u32 qb = 0u; qb < 2u; qb++) {
+    const u32 r_base = t0_blk + 16u * qb;
+    if (r_base >= T) break;
+    const u32 nr = (T - r_base < 16u) ? (T - r_base) : 16u;
+    if (qb > 0u) lbarrier();
+    if (w_q == qb) {
+#pragma unroll
+      for (u32 v = 0u; v < 8u; v++) {
+        const u32 r_loc = 2u * v + h;
+        const float inv = fa18p_lds.l_inv[qb][r_loc];
+#pragma unroll
+        for (u32 di = 0u; di < 4u; di++)
+          fa18p_lds.kv.ep[r_loc][64u * w_d + 16u * di + c] = o_reg[di][v] * inv;
+      }
+    }
+    lbarrier();
+    for (u32 r_loc = 0u; r_loc < nr; r_loc++) {
+      const u32 tok = r_base + r_loc;
+      const u32 d = w * 32u + l;
+      float val = fa18p_lds.kv.ep[r_loc][d];
+      if (gate) {
+        const G float *gp = (const G float *)((const G u8 *)gate + (unsigned long)tok * gs)
+                            + (unsigned long)head * gstride;
+        val *= fa13_fast_sig(gp[d]);
+      }
+      if (out) {
+        G float *op = (G float *)((G u8 *)out + (unsigned long)tok * os) + (unsigned long)head * 256u;
+        op[d] = val;
+      }
+      if (qo) quant_wave(val, b_base + w, qo + (unsigned long)tok * oqs, q_nb);
+    }
+  }
+}
+
+/* Patch 4 (QSA v3): Batched 32-Token Shared-Union FP16 WMMA Sparse Prefill Attention (T >= 17).
+ * Built directly on 75.5 ms ie_attn_fa_hd256_v3p (reuses fa18p_lds = 31,496 B <= 32 KB -> 2 WGs/CU!).
+ * Grid: n_kv * n_tiles * ga (64 WGs for Tc=128; adjacent 8 WGs share (kv_h, tile_id) in 32 MB MALL!).
+ * Zero part buffer, zero global atomics, double-buffered K/V (wave w loads 1 complete 4-tok block!),
+ * unified union + exact tail loop, instant 0.5 us exit on per-tile overflow (u_cnt[tile_id] > 3072). */
+KERNEL ie_attn_pf_f16_dsa(const G float *q, const G kvt *kc, const G kvt *vc,
+                          const G u32 *u_blk, const G u32 *u_mask32, const G u32 *u_cnt,
+                          G float *out, u32 pos0, u32 n_head, u32 n_kv,
+                          const G float *gate, u32 gstride, u32 qs, u32 os, u32 gs, u32 T,
+                          G u8 *qo, u32 oqs) {
+  const u32 ga = __builtin_amdgcn_readfirstlane(n_head / n_kv);
+  const u32 n_tiles = __builtin_amdgcn_readfirstlane((T + 31u) >> 5u);
+  const u32 wid = __builtin_amdgcn_readfirstlane(wgid());
+  const u32 gh = __builtin_amdgcn_readfirstlane(wid % ga);
+  const u32 tmp = __builtin_amdgcn_readfirstlane(wid / ga);
+  const u32 tile_id = __builtin_amdgcn_readfirstlane(tmp % n_tiles);
+  const u32 kv_h = __builtin_amdgcn_readfirstlane(tmp / n_tiles);
+  if (kv_h >= n_kv) return;
+
+  const u32 n_u = __builtin_amdgcn_readfirstlane(u_cnt[tile_id]);
+  if (n_u > QSA_PF_UCAP) return;
+
+  const u32 t0_blk = __builtin_amdgcn_readfirstlane(tile_id << 5u);
+  const u32 head = __builtin_amdgcn_readfirstlane(kv_h * ga + gh);
+  const G u32 *ub_ptr = u_blk + (unsigned long)tile_id * QSA_PF_UCAP;
+  const G u32 *um_ptr = u_mask32 + (unsigned long)tile_id * QSA_PF_UCAP;
+
+  const u32 kv_stride = n_kv * 256u;
+  const unsigned long kv_row_b = (unsigned long)kv_stride * sizeof(kvt);
+  const u32 t0 = tid(), l = lane(), h = l >> 4u, c = l & 15u;
+  const u32 w = (u32)__builtin_amdgcn_readfirstlane((int)(t0 >> 5u));
+  const u32 w_q = w >> 2u, w_d = w & 3u;
+  const u32 q_row = t0_blk + 16u * w_q + c;
+
+  const float qscale = 0.0625f * 1.4426950408889634f;
+  fa15_h16 q_reg[4];
+  {
+    const u32 qt = q_row < T ? q_row : T - 1u;
+    const G f32x4 *p4 = (const G f32x4 *)((const G float *)((const G u8 *)q + (unsigned long)qt * qs)
+                                          + (unsigned long)head * 256u + 64u * w_d);
+#pragma unroll
+    for (u32 ds = 0u; ds < 4u; ds++) {
+      const f32x4 a0 = p4[4u * ds + 0u] * qscale;
+      const f32x4 a1 = p4[4u * ds + 1u] * qscale;
+      const f32x4 a2 = p4[4u * ds + 2u] * qscale;
+      const f32x4 a3 = p4[4u * ds + 3u] * qscale;
+      q_reg[ds] = (fa15_h16){
+          (f16)a0.x, (f16)a0.y, (f16)a0.z, (f16)a0.w,
+          (f16)a1.x, (f16)a1.y, (f16)a1.z, (f16)a1.w,
+          (f16)a2.x, (f16)a2.y, (f16)a2.z, (f16)a2.w,
+          (f16)a3.x, (f16)a3.y, (f16)a3.z, (f16)a3.w};
+    }
+  }
+
+  v8f o_reg[4];
+#pragma unroll
+  for (u32 di = 0u; di < 4u; di++) o_reg[di] = (v8f)(0.0f);
+
+  float m_row0 = -1e30f, m_row1 = -1e30f;
+  float l_row0 = 0.0f, l_row1 = 0.0f;
+
+  const u32 t_lim = __builtin_amdgcn_readfirstlane(t0_blk + 32u < T ? (t0_blk + 32u) : T);
+  const u32 tail_min = __builtin_amdgcn_readfirstlane(4u * ((pos0 + t0_blk) >> 2u));
+  const u32 k_end = __builtin_amdgcn_readfirstlane(pos0 + t_lim);
+  const u32 n_utiles = __builtin_amdgcn_readfirstlane((n_u + 7u) >> 3u);
+  const u32 n_ttiles = __builtin_amdgcn_readfirstlane(k_end > tail_min ? ((k_end - tail_min + 31u) >> 5u) : 0u);
+  const u32 k_tiles = __builtin_amdgcn_readfirstlane(n_utiles + n_ttiles);
+
+  const u32 k_tk0 = t0 >> 4u, k_ch = t0 & 15u;
+  const u32 k_grp = k_tk0 >> 2u, k_sub = k_tk0 & 3u;
+  const u32 v_tk0 = w << 2u;
+  const G kvt *kc_h = kc + (unsigned long)kv_h * 256u + k_ch * 16u;
+  const G kvt *vc_h = vc + (unsigned long)kv_h * 256u + l * 8u;
+
+  const u32 d0_pv = 64u * w_d + c;
+  const u32 sw_pv = (d0_pv & 3u) ^ ((d0_pv >> 3u) & 3u);
+  const LDSP u32x4 *v_rd_0 = (const LDSP u32x4 *)&fa18p_lds.kv.v[d0_pv][(0u ^ sw_pv) << 1u];
+  const LDSP u32x4 *v_rd_1 = (const LDSP u32x4 *)&fa18p_lds.kv.v[d0_pv][(1u ^ sw_pv) << 1u];
+  const LDSP u32x4 *v_rd_2 = (const LDSP u32x4 *)&fa18p_lds.kv.v[d0_pv][(2u ^ sw_pv) << 1u];
+  const LDSP u32x4 *v_rd_3 = (const LDSP u32x4 *)&fa18p_lds.kv.v[d0_pv][(3u ^ sw_pv) << 1u];
+  const LDSP fa15_h16 *p_rd0 = (const LDSP fa15_h16 *)&fa18p_lds.p[w_q][c][0u];
+
+  u32x4 kv_buf[4];
+#define PFDSA_FETCH_K(kt_) do { \
+    u32 _r0, _r1; \
+    if (__builtin_expect((kt_) < n_utiles, 1)) { \
+      const u32 _ub0 = ((kt_) << 3u) + k_grp; \
+      const u32 _ub1 = _ub0 + 4u; \
+      _r0 = (_ub0 < n_u) ? (4u * ub_ptr[_ub0] + k_sub) : 0u; \
+      _r1 = (_ub1 < n_u) ? (4u * ub_ptr[_ub1] + k_sub) : 0u; \
+    } else { \
+      const u32 _kbt = tail_min + (((kt_) - n_utiles) << 5u); \
+      _r0 = (_kbt + k_tk0 < k_end) ? (_kbt + k_tk0) : 0u; \
+      _r1 = (_kbt + k_tk0 + 16u < k_end) ? (_kbt + k_tk0 + 16u) : 0u; \
+    } \
+    const G u32x4 *_p0 = (const G u32x4 *)(kc_h + (unsigned long)_r0 * kv_stride); \
+    const G u32x4 *_p1 = (const G u32x4 *)(kc_h + (unsigned long)_r1 * kv_stride); \
+    kv_buf[0] = _p0[0]; kv_buf[1] = _p0[1]; kv_buf[2] = _p1[0]; kv_buf[3] = _p1[1]; \
+  } while (0)
+#define PFDSA_STORE_K() do { \
+    LDSP u32x4 *_d0 = (LDSP u32x4 *)&fa18p_lds.kv.k[k_tk0][k_ch ^ k_tk0]; \
+    LDSP u32x4 *_d1 = (LDSP u32x4 *)&fa18p_lds.kv.k[k_tk0 + 16u][k_ch ^ k_tk0]; \
+    _d0[0] = kv_buf[0]; _d0[1] = kv_buf[1]; _d1[0] = kv_buf[2]; _d1[1] = kv_buf[3]; \
+  } while (0)
+
+  if (k_tiles > 0u) {
+    PFDSA_FETCH_K(0u);
+    PFDSA_STORE_K();
+  }
+  lbarrier();
+
+  const u32 r_loc0 = 2u * (2u * w_d + 0u) + h;
+  const u32 r_loc1 = 2u * (2u * w_d + 1u) + h;
+  const u32 tq_loc0 = 16u * w_q + r_loc0;
+  const u32 tq_loc1 = 16u * w_q + r_loc1;
+  const u32 q_pos0 = pos0 + t0_blk + tq_loc0;
+  const u32 q_pos1 = pos0 + t0_blk + tq_loc1;
+  const u32 tail_q0 = 4u * ((q_pos0 + 1u) >> 2u);
+  const u32 tail_q1 = 4u * ((q_pos1 + 1u) >> 2u);
+
+  for (u32 kt = 0u; kt < k_tiles; kt++) {
+    const int more = (kt + 1u < k_tiles);
+    const int is_union = (kt < n_utiles);
+
+    if (__builtin_expect(is_union, 1)) {
+      const u32 ub_v = (kt << 3u) + w;
+      const u32 vbase = (ub_v < n_u) ? (4u * ub_ptr[ub_v]) : 0u;
+      const G u8 *vp0 = (const G u8 *)(vc_h + (unsigned long)vbase * kv_stride);
+      kv_buf[0] = *(const G u32x4 *)(vp0);
+      kv_buf[1] = *(const G u32x4 *)(vp0 + kv_row_b);
+      kv_buf[2] = *(const G u32x4 *)(vp0 + 2ul * kv_row_b);
+      kv_buf[3] = *(const G u32x4 *)(vp0 + 3ul * kv_row_b);
+    } else {
+      const u32 kb_t = tail_min + ((kt - n_utiles) << 5u);
+#pragma unroll
+      for (u32 vi = 0u; vi < 4u; vi++) {
+        const u32 vp = kb_t + v_tk0 + vi;
+        const u32 vr = (vp < k_end) ? vp : 0u;
+        kv_buf[vi] = *(const G u32x4 *)(vc_h + (unsigned long)vr * kv_stride);
+      }
+    }
+
+    __builtin_amdgcn_s_setprio(1);
+    v8f s0 = (v8f)(0.0f), s1 = (v8f)(0.0f);
+    {
+      u32 ck = c;
+      __asm__ volatile("" : "+v"(ck));
+      fa15_h16 bk0 = fa18p_lds.kv.k[ck][(4u * w_d) ^ ck];
+      __asm__ volatile("" : "+v"(bk0));
+#pragma unroll
+      for (u32 ds = 0u; ds < 4u; ds++) {
+        fa15_h16 bk1 = fa18p_lds.kv.k[16u + ck][(4u * w_d + ds) ^ ck];
+        __asm__ volatile("" : "+v"(bk1));
+        s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[ds], bk0, s0);
+        __asm__ volatile("" : "+v"(s0));
+        if (ds + 1u < 4u) {
+          bk0 = fa18p_lds.kv.k[ck][(4u * w_d + ds + 1u) ^ ck];
+          __asm__ volatile("" : "+v"(bk0));
+        }
+        s1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[ds], bk1, s1);
+        __asm__ volatile("" : "+v"(s1));
+      }
+    }
+    __builtin_amdgcn_s_setprio(0);
+
+    float my00, my10, my01, my11;
+    switch (w_d) {
+      case 0u:
+        my00 = s0[0]; my01 = s0[1]; my10 = s1[0]; my11 = s1[1];
+        fa18p_lds.s_red[w_q][1u][0u][0u][0u][l] = s0[2]; fa18p_lds.s_red[w_q][1u][0u][0u][1u][l] = s0[3];
+        fa18p_lds.s_red[w_q][1u][0u][1u][0u][l] = s1[2]; fa18p_lds.s_red[w_q][1u][0u][1u][1u][l] = s1[3];
+        fa18p_lds.s_red[w_q][2u][0u][0u][0u][l] = s0[4]; fa18p_lds.s_red[w_q][2u][0u][0u][1u][l] = s0[5];
+        fa18p_lds.s_red[w_q][2u][0u][1u][0u][l] = s1[4]; fa18p_lds.s_red[w_q][2u][0u][1u][1u][l] = s1[5];
+        fa18p_lds.s_red[w_q][3u][0u][0u][0u][l] = s0[6]; fa18p_lds.s_red[w_q][3u][0u][0u][1u][l] = s0[7];
+        fa18p_lds.s_red[w_q][3u][0u][1u][0u][l] = s1[6]; fa18p_lds.s_red[w_q][3u][0u][1u][1u][l] = s1[7];
+        break;
+      case 1u:
+        my00 = s0[2]; my01 = s0[3]; my10 = s1[2]; my11 = s1[3];
+        fa18p_lds.s_red[w_q][0u][0u][0u][0u][l] = s0[0]; fa18p_lds.s_red[w_q][0u][0u][0u][1u][l] = s0[1];
+        fa18p_lds.s_red[w_q][0u][0u][1u][0u][l] = s1[0]; fa18p_lds.s_red[w_q][0u][0u][1u][1u][l] = s1[1];
+        fa18p_lds.s_red[w_q][2u][1u][0u][0u][l] = s0[4]; fa18p_lds.s_red[w_q][2u][1u][0u][1u][l] = s0[5];
+        fa18p_lds.s_red[w_q][2u][1u][1u][0u][l] = s1[4]; fa18p_lds.s_red[w_q][2u][1u][1u][1u][l] = s1[5];
+        fa18p_lds.s_red[w_q][3u][1u][0u][0u][l] = s0[6]; fa18p_lds.s_red[w_q][3u][1u][0u][1u][l] = s0[7];
+        fa18p_lds.s_red[w_q][3u][1u][1u][0u][l] = s1[6]; fa18p_lds.s_red[w_q][3u][1u][1u][1u][l] = s1[7];
+        break;
+      case 2u:
+        my00 = s0[4]; my01 = s0[5]; my10 = s1[4]; my11 = s1[5];
+        fa18p_lds.s_red[w_q][0u][1u][0u][0u][l] = s0[0]; fa18p_lds.s_red[w_q][0u][1u][0u][1u][l] = s0[1];
+        fa18p_lds.s_red[w_q][0u][1u][1u][0u][l] = s1[0]; fa18p_lds.s_red[w_q][0u][1u][1u][1u][l] = s1[1];
+        fa18p_lds.s_red[w_q][1u][1u][0u][0u][l] = s0[2]; fa18p_lds.s_red[w_q][1u][1u][0u][1u][l] = s0[3];
+        fa18p_lds.s_red[w_q][1u][1u][1u][0u][l] = s1[2]; fa18p_lds.s_red[w_q][1u][1u][1u][1u][l] = s1[3];
+        fa18p_lds.s_red[w_q][3u][2u][0u][0u][l] = s0[6]; fa18p_lds.s_red[w_q][3u][2u][0u][1u][l] = s0[7];
+        fa18p_lds.s_red[w_q][3u][2u][1u][0u][l] = s1[6]; fa18p_lds.s_red[w_q][3u][2u][1u][1u][l] = s1[7];
+        break;
+      default:
+        my00 = s0[6]; my01 = s0[7]; my10 = s1[6]; my11 = s1[7];
+        fa18p_lds.s_red[w_q][0u][2u][0u][0u][l] = s0[0]; fa18p_lds.s_red[w_q][0u][2u][0u][1u][l] = s0[1];
+        fa18p_lds.s_red[w_q][0u][2u][1u][0u][l] = s1[0]; fa18p_lds.s_red[w_q][0u][2u][1u][1u][l] = s1[1];
+        fa18p_lds.s_red[w_q][1u][2u][0u][0u][l] = s0[2]; fa18p_lds.s_red[w_q][1u][2u][0u][1u][l] = s0[3];
+        fa18p_lds.s_red[w_q][1u][2u][1u][0u][l] = s1[2]; fa18p_lds.s_red[w_q][1u][2u][1u][1u][l] = s1[3];
+        fa18p_lds.s_red[w_q][2u][2u][0u][0u][l] = s0[4]; fa18p_lds.s_red[w_q][2u][2u][0u][1u][l] = s0[5];
+        fa18p_lds.s_red[w_q][2u][2u][1u][0u][l] = s1[4]; fa18p_lds.s_red[w_q][2u][2u][1u][1u][l] = s1[5];
+        break;
+    }
+    lbarrier();
+
+    float sv0_0 = my00 + fa18p_lds.s_red[w_q][w_d][0u][0u][0u][l]
+                       + fa18p_lds.s_red[w_q][w_d][1u][0u][0u][l]
+                       + fa18p_lds.s_red[w_q][w_d][2u][0u][0u][l];
+    float sv1_0 = my10 + fa18p_lds.s_red[w_q][w_d][0u][1u][0u][l]
+                       + fa18p_lds.s_red[w_q][w_d][1u][1u][0u][l]
+                       + fa18p_lds.s_red[w_q][w_d][2u][1u][0u][l];
+    float sv0_1 = my01 + fa18p_lds.s_red[w_q][w_d][0u][0u][1u][l]
+                       + fa18p_lds.s_red[w_q][w_d][1u][0u][1u][l]
+                       + fa18p_lds.s_red[w_q][w_d][2u][0u][1u][l];
+    float sv1_1 = my11 + fa18p_lds.s_red[w_q][w_d][0u][1u][1u][l]
+                       + fa18p_lds.s_red[w_q][w_d][1u][1u][1u][l]
+                       + fa18p_lds.s_red[w_q][w_d][2u][1u][1u][l];
+
+    int v0_0, v1_0, v0_1, v1_1;
+    if (__builtin_expect(is_union, 1)) {
+      const u32 ub0 = (kt << 3u) + (c >> 2u);
+      const u32 ub1 = ub0 + 4u;
+      const u32 m0 = ub0 < n_u ? um_ptr[ub0] : 0u;
+      const u32 m1 = ub1 < n_u ? um_ptr[ub1] : 0u;
+      v0_0 = (int)((m0 >> tq_loc0) & 1u);
+      v1_0 = (int)((m1 >> tq_loc0) & 1u);
+      v0_1 = (int)((m0 >> tq_loc1) & 1u);
+      v1_1 = (int)((m1 >> tq_loc1) & 1u);
+    } else {
+      const u32 kb_t = tail_min + ((kt - n_utiles) << 5u);
+      const u32 k0_pos = kb_t + c, k1_pos = kb_t + 16u + c;
+      v0_0 = (k0_pos >= tail_q0 && k0_pos <= q_pos0 && k0_pos < k_end);
+      v1_0 = (k1_pos >= tail_q0 && k1_pos <= q_pos0 && k1_pos < k_end);
+      v0_1 = (k0_pos >= tail_q1 && k0_pos <= q_pos1 && k0_pos < k_end);
+      v1_1 = (k1_pos >= tail_q1 && k1_pos <= q_pos1 && k1_pos < k_end);
+    }
+    if (!v0_0) sv0_0 = -1e30f; if (!v1_0) sv1_0 = -1e30f;
+    if (!v0_1) sv0_1 = -1e30f; if (!v1_1) sv1_1 = -1e30f;
+
+    float rm0 = fa18_max_dpp(__builtin_fmaxf(sv0_0, sv1_0));
+    float rm1 = fa18_max_dpp(__builtin_fmaxf(sv0_1, sv1_1));
+    __asm__ volatile("" : "+v"(rm0), "+v"(rm1));
+    float s4_0 = fa13_swz_f(rm0, 0x101F), s4_1 = fa13_swz_f(rm1, 0x101F);
+    __asm__ volatile("" : "+v"(s4_0), "+v"(s4_1));
+    rm0 = __builtin_fmaxf(rm0, s4_0); rm1 = __builtin_fmaxf(rm1, s4_1);
+    float s8_0 = fa13_swz_f(rm0, 0x201F), s8_1 = fa13_swz_f(rm1, 0x201F);
+    __asm__ volatile("" : "+v"(s8_0), "+v"(s8_1));
+    rm0 = __builtin_fmaxf(rm0, s8_0); rm1 = __builtin_fmaxf(rm1, s8_1);
+    const float mn0 = __builtin_fmaxf(m_row0, rm0), mn1 = __builtin_fmaxf(m_row1, rm1);
+    const float alp0 = fa13_exp2f(m_row0 - mn0), alp1 = fa13_exp2f(m_row1 - mn1);
+    const float p0_0 = v0_0 ? fa13_exp2f(sv0_0 - mn0) : 0.0f;
+    const float p1_0 = v1_0 ? fa13_exp2f(sv1_0 - mn0) : 0.0f;
+    const float p0_1 = v0_1 ? fa13_exp2f(sv0_1 - mn1) : 0.0f;
+    const float p1_1 = v1_1 ? fa13_exp2f(sv1_1 - mn1) : 0.0f;
+    l_row0 = l_row0 * alp0 + (p0_0 + p1_0);
+    l_row1 = l_row1 * alp1 + (p0_1 + p1_1);
+    m_row0 = mn0; m_row1 = mn1;
+
+    fa18p_lds.p[w_q][r_loc0][c] = (f16)p0_0; fa18p_lds.p[w_q][r_loc0][16u + c] = (f16)p1_0;
+    fa18p_lds.p[w_q][r_loc1][c] = (f16)p0_1; fa18p_lds.p[w_q][r_loc1][16u + c] = (f16)p1_1;
+    const u32 any_chg = __builtin_amdgcn_ballot_w32((alp0 != 1.0f) | (alp1 != 1.0f));
+    if (c == 0u) {
+      fa18p_lds.alpha[w_q][r_loc0] = alp0;
+      fa18p_lds.alpha[w_q][r_loc1] = alp1;
+      if (h == 0u) fa18p_lds.need_r[w_q][w_d] = (u8)(any_chg != 0u);
+    }
+
+    {
+      const u32 q4 = w >> 1u, sub = w & 1u;
+#pragma unroll
+      for (u32 p = 0u; p < 4u; p++) {
+        const u32 b0 = kv_buf[0][p], b1 = kv_buf[1][p], b2 = kv_buf[2][p], b3 = kv_buf[3][p];
+        const u32 d0 = l * 8u + 2u * p, d1 = d0 + 1u;
+        const u32 sw0 = (d0 & 3u) ^ ((d0 >> 3u) & 3u), sw1 = (d1 & 3u) ^ ((d1 >> 3u) & 3u);
+        fa18p_lds.kv.v[d0][((q4 ^ sw0) << 1u) | sub] = (fa15_u2){
+            __builtin_amdgcn_perm(b1, b0, 0x05040100u), __builtin_amdgcn_perm(b3, b2, 0x05040100u)};
+        fa18p_lds.kv.v[d1][((q4 ^ sw1) << 1u) | sub] = (fa15_u2){
+            __builtin_amdgcn_perm(b1, b0, 0x07060302u), __builtin_amdgcn_perm(b3, b2, 0x07060302u)};
+      }
+    }
+    if (more) PFDSA_FETCH_K(kt + 1u);
+    lbarrier();
+
+    __builtin_amdgcn_s_setprio(1);
+    const u32 nr_u = (u32)__builtin_amdgcn_readfirstlane((int)(*(const LDSP u32 *)&fa18p_lds.need_r[w_q][0u]));
+    if (__builtin_expect(nr_u != 0u, 0)) {
+      float alps[8];
+      u32 any_r = 0u;
+#pragma unroll
+      for (u32 v = 0u; v < 8u; v++) {
+        alps[v] = fa18p_lds.alpha[w_q][2u * v + h];
+        any_r |= (alps[v] != 1.0f);
+      }
+      if (__builtin_amdgcn_ballot_w32(any_r) != 0u) {
+#pragma unroll
+        for (u32 v = 0u; v < 8u; v++) {
+          const float a = alps[v];
+          o_reg[0][v] *= a; o_reg[1][v] *= a; o_reg[2][v] *= a; o_reg[3][v] *= a;
+        }
+      }
+    }
+    {
+      const fa15_h16 pa0 = p_rd0[0];
+      fa15_h16 bv0, bv1;
+      { u32x4 _va[2] = { v_rd_0[0u], v_rd_1[0u] }; bv0 = __builtin_bit_cast(fa15_h16, _va); __asm__ volatile("" : "+v"(bv0)); }
+      { u32x4 _va[2] = { v_rd_2[64u], v_rd_3[64u] }; bv1 = __builtin_bit_cast(fa15_h16, _va); __asm__ volatile("" : "+v"(bv1)); }
+      o_reg[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv0, o_reg[0]); __asm__ volatile("" : "+v"(o_reg[0]));
+      { u32x4 _va[2] = { v_rd_0[128u], v_rd_1[128u] }; bv0 = __builtin_bit_cast(fa15_h16, _va); __asm__ volatile("" : "+v"(bv0)); }
+      o_reg[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv1, o_reg[1]); __asm__ volatile("" : "+v"(o_reg[1]));
+      { u32x4 _va[2] = { v_rd_2[192u], v_rd_3[192u] }; bv1 = __builtin_bit_cast(fa15_h16, _va); __asm__ volatile("" : "+v"(bv1)); }
+      o_reg[2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv0, o_reg[2]); __asm__ volatile("" : "+v"(o_reg[2]));
+      const fa15_h16 pa1 = p_rd0[1];
+      { u32x4 _va[2] = { v_rd_2[0u], v_rd_3[0u] }; bv0 = __builtin_bit_cast(fa15_h16, _va); __asm__ volatile("" : "+v"(bv0)); }
+      o_reg[3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, bv1, o_reg[3]); __asm__ volatile("" : "+v"(o_reg[3]));
+      { u32x4 _va[2] = { v_rd_0[64u], v_rd_1[64u] }; bv1 = __builtin_bit_cast(fa15_h16, _va); __asm__ volatile("" : "+v"(bv1)); }
+      o_reg[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv0, o_reg[0]); __asm__ volatile("" : "+v"(o_reg[0]));
+      { u32x4 _va[2] = { v_rd_2[128u], v_rd_3[128u] }; bv0 = __builtin_bit_cast(fa15_h16, _va); __asm__ volatile("" : "+v"(bv0)); }
+      o_reg[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv1, o_reg[1]); __asm__ volatile("" : "+v"(o_reg[1]));
+      { u32x4 _va[2] = { v_rd_0[192u], v_rd_1[192u] }; bv1 = __builtin_bit_cast(fa15_h16, _va); __asm__ volatile("" : "+v"(bv1)); }
+      o_reg[2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv0, o_reg[2]); __asm__ volatile("" : "+v"(o_reg[2]));
+      o_reg[3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, bv1, o_reg[3]); __asm__ volatile("" : "+v"(o_reg[3]));
+    }
+    __builtin_amdgcn_s_setprio(0);
+
+    if (more) {
+      lbarrier();
+      PFDSA_STORE_K();
+      lbarrier();
+    }
+  }
+#undef PFDSA_FETCH_K
+#undef PFDSA_STORE_K
 
   const float l0_tot = fa15_sum16(l_row0);
   const float l1_tot = fa15_sum16(l_row1);
