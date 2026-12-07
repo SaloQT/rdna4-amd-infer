@@ -1427,6 +1427,10 @@ static inline __attribute__((always_inline)) void hc_upmix_rn_v2_body(
   const f32x4 wd0 = __builtin_convertvector(sh0, f32x4);
   const f32x4 wd1 = __builtin_convertvector(sh1, f32x4);
   const float wda[8] = {wd0.x, wd0.y, wd0.z, wd0.w, wd1.x, wd1.y, wd1.z, wd1.w};
+  /* nw loads hoisted above the WMMA loop: same values, latency hidden under it. */
+  float nwv[4];
+#pragma unroll
+  for (u32 s = 0; s < 4u; s++) nwv[s] = nw[s * n + d0 + l];
 
   v8i x8z = (v8i)(0);
   __asm__ volatile("" : "+v"(x8z));
@@ -1462,9 +1466,6 @@ static inline __attribute__((always_inline)) void hc_upmix_rn_v2_body(
     }
   }
 
-  float nwv[4];
-#pragma unroll
-  for (u32 s = 0; s < 4u; s++) nwv[s] = nw[s * n + d0 + l];
 
   lbarrier();
 #pragma unroll
@@ -2676,10 +2677,6 @@ static inline __attribute__((always_inline)) void q10_dense_body(
 #pragma unroll
     for (u32 v = 0; v < 8u; v++) acc[j][v] = 0.0f;
 
-  Q10_FETCH(0u);
-  Q10_STORE(0u);
-  lbarrier();
-
   x8_v4i w0[2], w1[2];
   q6_h4 sh;
   {
@@ -2688,6 +2685,10 @@ static inline __attribute__((always_inline)) void q10_dense_body(
     w1[0] = __builtin_bit_cast(x8_v4i, p[1]);
     sh = *(const G q6_h4 *)srow;
   }
+  Q10_FETCH(0u);
+  Q10_STORE(0u);
+  lbarrier();
+
 
   u32 bf = 0u;
   for (u32 kb0 = 0u; kb0 < nb; kb0 += Q6_KB) {
@@ -8653,6 +8654,9 @@ static inline __attribute__((always_inline)) void p23_x8_f16w_wl128_kb2_body(
   f8 acc4 = (f8)(0.0f), acc5 = (f8)(0.0f), acc6 = (f8)(0.0f), acc7 = (f8)(0.0f);
   const int do_m4 = P23_RFL(npp > 64u);
   const u32 w_step = wst << 1u, s_step = sst << 1u;
+  /* second weight set: iteration i+1's 2 k-blocks load while iteration i's 32 WMMAs issue */
+  u32x4 nq0 = (u32x4)(0u), nq1 = (u32x4)(0u), nq2 = (u32x4)(0u), nq3 = (u32x4)(0u);
+  f16 ns0 = (f16)0.0f, ns1 = (f16)0.0f;
 
   u32 bf = 0u;
   if (do_m4) {
@@ -8668,6 +8672,13 @@ static inline __attribute__((always_inline)) void p23_x8_f16w_wl128_kb2_body(
         rq1 = *(const G u32x4 *)(X + xq_off + 32u);
         rd0 = *(const G float *)(xd_b + xd_off);
         rd1 = *(const G float *)(xd_b + xd_off + 4u);
+        if (row_ok) { /* weight prefetch: i+1's 2 k-blocks issue now, i's 32 WMMAs hide the latency */
+          const u32 nw = w_off + w_step, nsc = s_off + s_step;
+          const G u32x4 *q0w = (const G u32x4 *)(qw + nw);
+          const G u32x4 *q1w = (const G u32x4 *)(qw + (u32)(nw + wst));
+          nq0 = q0w[0]; nq1 = q0w[1]; nq2 = q1w[0]; nq3 = q1w[1];
+          ns0 = *(const G f16 *)(qs + nsc); ns1 = *(const G f16 *)(qs + (u32)(nsc + sst));
+        }
       }
       P23_SB();
       if (row_ok) {
@@ -8699,13 +8710,8 @@ static inline __attribute__((always_inline)) void p23_x8_f16w_wl128_kb2_body(
       if (more) {
         P23_WAIT_X(rq0, rq1, rd0, rd1);
         P23_SB();
-        if (row_ok) {
-          w_off += w_step; s_off += s_step;
-          const G u32x4 *p0w = (const G u32x4 *)(qw + w_off);
-          const G u32x4 *p1w = (const G u32x4 *)(qw + (u32)(w_off + wst));
-          wq0 = p0w[0]; wq1 = p0w[1]; wq2 = p1w[0]; wq3 = p1w[1];
-          ws0 = *(const G f16 *)(qs + s_off); ws1 = *(const G f16 *)(qs + (u32)(s_off + sst));
-        }
+        w_off += w_step; s_off += s_step;
+        wq0 = nq0; wq1 = nq1; wq2 = nq2; wq3 = nq3; ws0 = ns0; ws1 = ns1;
         P23_SB();
         const qf_h16 h0 = qf_i8x16_to_h16(rq0, qf_scale128(rd0));
         const qf_h16 h1 = qf_i8x16_to_h16(rq1, qf_scale128(rd1));
@@ -8730,6 +8736,13 @@ static inline __attribute__((always_inline)) void p23_x8_f16w_wl128_kb2_body(
         rq1 = *(const G u32x4 *)(X + xq_off + 32u);
         rd0 = *(const G float *)(xd_b + xd_off);
         rd1 = *(const G float *)(xd_b + xd_off + 4u);
+        if (row_ok) { /* weight prefetch: i+1's 2 k-blocks issue now, i's 32 WMMAs hide the latency */
+          const u32 nw = w_off + w_step, nsc = s_off + s_step;
+          const G u32x4 *q0w = (const G u32x4 *)(qw + nw);
+          const G u32x4 *q1w = (const G u32x4 *)(qw + (u32)(nw + wst));
+          nq0 = q0w[0]; nq1 = q0w[1]; nq2 = q1w[0]; nq3 = q1w[1];
+          ns0 = *(const G f16 *)(qs + nsc); ns1 = *(const G f16 *)(qs + (u32)(nsc + sst));
+        }
       }
       P23_SB();
       if (row_ok) {
@@ -8757,13 +8770,8 @@ static inline __attribute__((always_inline)) void p23_x8_f16w_wl128_kb2_body(
       if (more) {
         P23_WAIT_X(rq0, rq1, rd0, rd1);
         P23_SB();
-        if (row_ok) {
-          w_off += w_step; s_off += s_step;
-          const G u32x4 *p0w = (const G u32x4 *)(qw + w_off);
-          const G u32x4 *p1w = (const G u32x4 *)(qw + (u32)(w_off + wst));
-          wq0 = p0w[0]; wq1 = p0w[1]; wq2 = p1w[0]; wq3 = p1w[1];
-          ws0 = *(const G f16 *)(qs + s_off); ws1 = *(const G f16 *)(qs + (u32)(s_off + sst));
-        }
+        w_off += w_step; s_off += s_step;
+        wq0 = nq0; wq1 = nq1; wq2 = nq2; wq3 = nq3; ws0 = ns0; ws1 = ns1;
         P23_SB();
         const qf_h16 h0 = qf_i8x16_to_h16(rq0, qf_scale128(rd0));
         const qf_h16 h1 = qf_i8x16_to_h16(rq1, qf_scale128(rd1));

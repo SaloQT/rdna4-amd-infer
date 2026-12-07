@@ -287,6 +287,16 @@ KERNEL ie_embed_q8(G float *out, const G u32 *qw, const G f16 *qs, u32 nb, u32 t
 /* ie_embed_q8 for a prompt chunk: grid (nb * 32 / NT, T), token toks[grid y] into the row out + grid y * os bytes */
 KERNEL ie_embed_q8_t(G float *out, const G u32 *qw, const G f16 *qs, u32 nb, const G u32 *toks, u32 os, float sc) {
   const u32 e = wgid() * NT + tid();
+  if ((os & 15u) == 0u) {
+    /* float4 per thread: elems 4e..4e+3 share one qw word (bytes 0..3) and one scale; same arithmetic order per element */
+    if (e >= nb * 8u) return;
+    const u32 tok = toks[tokid()], b = e >> 3;
+    const u32 w = qw[ie_q8_dst_word(tok, b, e & 7u, nb)];
+    const float qf = (float)qs[ie_q8_dst_scale(tok, b, nb)];
+    ((G f32x4 *)TOK(out, os))[e] = (f32x4){qf * (float)(i8)ie_byte(w, 0u) * sc, qf * (float)(i8)ie_byte(w, 1u) * sc,
+                                            qf * (float)(i8)ie_byte(w, 2u) * sc, qf * (float)(i8)ie_byte(w, 3u) * sc};
+    return;
+  }
   if (e >= nb * 32u) return;
   const u32 tok = toks[tokid()], b = e >> 5, j = e & 31u;
   const u32 w = qw[ie_q8_dst_word(tok, b, j >> 2, nb)];
@@ -9831,16 +9841,31 @@ KERNEL ie_qkn_rope_kv(const G float *qkv, G float *qo, G kvt *kc, G kvt *vc, con
   const G float *src = is_k ? qkv + nq * qstr + h * hd : qkv + h * qstr;
   const G float *w = is_k ? kw : qw;
   const float x = t < hd ? src[t] : 0.0f;
-  const float ss = wg_sum(x * x);
-  const float y = x * (1.0f / __builtin_sqrtf(ss / (float)hd + eps)) * (t < hd ? w[t] : 0.0f);
-  if (t < hd) qk_buf[t] = y;
-  barrier();
-  float r = y;
+  const float wt = t < hd ? w[t] : 0.0f;
+  /* RoPE partner (i +/- h2) values, loaded now (L1-hot: this workgroup just
+   * touched the row) so their latency hides behind the reduction barrier;
+   * recomputing them from src/w below replaces the qk_buf LDS round-trip
+   * and its barrier with no extra global traffic. */
   const u32 h2 = nrot >> 1;
+  const u32 pi = t < h2 ? t + h2 : t - h2;
+  const int has_p = t < nrot && pi < hd;
+  const float xp = has_p ? src[pi] : 0.0f;
+  const float wp = has_p ? w[pi] : 0.0f;
+  /* Single-barrier cross-wave reduction: identical wave_tree_f partials and
+   * identical 0..7 summation order as wg_sum(), but no second barrier (the
+   * partials are read once and never rewritten in this kernel). */
+  float ss = wave_tree_f(x * x);
+  if (lane() == 0u) red_sum[tid() >> 5] = ss;
+  lbarrier();
+  ss = 0.0f;
+  for (u32 wv = 0; wv < 8u; wv++) ss += red_sum[wv];
+  const float inv = 1.0f / __builtin_sqrtf(ss / (float)hd + eps);
+  float r = x * inv * wt;
   if (t < nrot) {
-    const u32 i = t < h2 ? t : t - h2;
-    const float a = qk_buf[i], b = qk_buf[i + h2];
-    r = t < h2 ? a * cs[i] - b * sn[i] : a * sn[i] + b * cs[i];
+    const float yp = xp * inv * wp;
+    const u32 ci = t < h2 ? t : pi; /* cos/sin index i = min(t, partner) */
+    const float a = t < h2 ? r : yp, b = t < h2 ? yp : r;
+    r = t < h2 ? a * cs[ci] - b * sn[ci] : a * sn[ci] + b * cs[ci];
   }
 #ifdef IE_KV_QUANT
   if (is_k) kvq_store(t < hd ? r : 0.0f, kc8 + h * KVR(hd), hd, t);
@@ -18146,9 +18171,9 @@ KERNEL ie_gemv_q8q8_xt8_sk4(const G u32 *qw, const G f16 *qs, const G u8 *xq, G 
   }
 }
 
-KERNEL ie_moe_route(const G float *lg, u32 n, u32 K, const G float *bias, float scale, G u32 *out, u32 ls, u32 ost) {
-  if (tid() >= 32u) return;
-  lg = TOKC(lg, ls), out = TOK(out, ost); /* token tokid() (grid y) */
+/* One token's routing on a single wave (lg/out already at the token): the
+ * n <= 256 fast path (moe_route8) or the general form below (unchanged). */
+static inline void moe_route_tok(const G float *lg, u32 n, u32 K, const G float *bias, float scale, G u32 *out) {
   if (n <= 256u) {
     moe_route8(lg, n, K, bias, scale, out);
     return;
@@ -18195,6 +18220,25 @@ KERNEL ie_moe_route(const G float *lg, u32 n, u32 K, const G float *bias, float 
   }
   const float inv = 1.0f / (sum + 1e-20f);
   if (l < K) out[l] = myid, ((G float *)out)[K + l] = myw * inv * ascale;
+}
+
+KERNEL ie_moe_route(const G float *lg, u32 n, u32 K, const G float *bias, float scale, G u32 *out, u32 ls, u32 ost) {
+#if defined(IE_MEGA) || defined(IE_CPU_SIM)
+  /* the megakernel replays virtual workgroups (tokid from LDS): keep the
+   * one-wave-per-workgroup mapping so each virtual workgroup is one token */
+  if (tid() >= 32u) return;
+  moe_route_tok(TOKC(lg, ls), n, K, bias, scale, TOK(out, ost));
+#else
+  /* One token per wave (NT=256: 8 waves per workgroup): token tokid*8+wave.
+   * The launched grid y is the token count, so waves with tk >= gy exit;
+   * per-token arithmetic is unchanged (bitwise vs the wave-0 form). */
+  const u32 tk = tokid() * 8u + (tid() >> 5);
+  const u32 gy = __builtin_amdgcn_grid_size_y(); /* workgroups in y: block is (256,1,1) in every launch */
+  if (tk >= gy) return;
+  const G float *lt = (const G float *)((const G u8 *)lg + (unsigned long)tk * ls);
+  G u32 *ot = out ? (G u32 *)((G u8 *)out + (unsigned long)tk * ost) : out;
+  moe_route_tok(lt, n, K, bias, scale, ot);
+#endif
 }
 
 /* out = res + sum over slots k of weight_k y_k (fma, slot order). */
@@ -20747,6 +20791,42 @@ KERNEL ie_grmsnorm(const G float *a, const G float *w, G float *b, G u8 *qo, u32
   w = w + s * n;
   b = TOK(b, bs) + s * n;
   G u8 *qp = qo ? TOK(qo, qs) : (G u8 *)0;
+  if (n == 2048u) {
+    /* Bitexact register cache: same strided ownership (j = t0 + 256k), same ss
+     * accumulation order, wave/wg reduction order, r formula and quant_wave
+     * calls as the scalar path below; the 8 a-values and 8 w-values stay in
+     * registers across the reduction so pass 2 issues no loads at all. */
+    const float v0 = a[t0], v1 = a[t0 + 256u], v2 = a[t0 + 512u], v3 = a[t0 + 768u];
+    const float v4 = a[t0 + 1024u], v5 = a[t0 + 1280u], v6 = a[t0 + 1536u], v7 = a[t0 + 1792u];
+    const float u0 = w[t0], u1 = w[t0 + 256u], u2 = w[t0 + 512u], u3 = w[t0 + 768u];
+    const float u4 = w[t0 + 1024u], u5 = w[t0 + 1280u], u6 = w[t0 + 1536u], u7 = w[t0 + 1792u];
+    float ss = v0 * v0;
+    ss += v1 * v1;
+    ss += v2 * v2;
+    ss += v3 * v3;
+    ss += v4 * v4;
+    ss += v5 * v5;
+    ss += v6 * v6;
+    ss += v7 * v7;
+    ss = wave_sum_all(ss);
+    if (l == 0u) q4_red[wid] = ss;
+    lbarrier();
+    float tot = 0.0f;
+    for (u32 k = 0; k < 8u; k++) tot += q4_red[k];
+    const float r = 1.0f / __builtin_sqrtf(tot / (float)n + eps);
+    const u32 nb_tot = (nh * n) >> 5;
+    const u32 jb = s * n + t0;
+    float y;
+    y = v0 * r * u0; b[t0] = y; if (qp) quant_wave(y, jb >> 5, qp, nb_tot);
+    y = v1 * r * u1; b[t0 + 256u] = y; if (qp) quant_wave(y, (jb + 256u) >> 5, qp, nb_tot);
+    y = v2 * r * u2; b[t0 + 512u] = y; if (qp) quant_wave(y, (jb + 512u) >> 5, qp, nb_tot);
+    y = v3 * r * u3; b[t0 + 768u] = y; if (qp) quant_wave(y, (jb + 768u) >> 5, qp, nb_tot);
+    y = v4 * r * u4; b[t0 + 1024u] = y; if (qp) quant_wave(y, (jb + 1024u) >> 5, qp, nb_tot);
+    y = v5 * r * u5; b[t0 + 1280u] = y; if (qp) quant_wave(y, (jb + 1280u) >> 5, qp, nb_tot);
+    y = v6 * r * u6; b[t0 + 1536u] = y; if (qp) quant_wave(y, (jb + 1536u) >> 5, qp, nb_tot);
+    y = v7 * r * u7; b[t0 + 1792u] = y; if (qp) quant_wave(y, (jb + 1792u) >> 5, qp, nb_tot);
+    return;
+  }
   float ss = 0.0f;
   for (u32 j = t0; j < n; j += NT) {
     const float v = a[j];
@@ -22048,7 +22128,7 @@ static inline __attribute__((always_inline)) void hc_norm_hedge_body(
     c0 = *(const G f32x4 *)(c + e0);
     c1 = *(const G f32x4 *)(c + e0 + 4u);
   }
-#pragma clang loop unroll(disable)
+#pragma clang loop unroll(full)
   for (u32 s = 0u; s < HC_NH; s++) {
     const float ws = c ? 2.0f * sigmoidf(inj[s] * escale) : 0.0f;
     f32x4 a0, a1;
@@ -23160,17 +23240,38 @@ KERNEL ie_ple_gate(const G float *a, const G float *c, const G float *val, G flo
   val = TOKC(val, vs);
   b = TOK(b, bs) + s * n;
   float acc = 0.0f;
-  for (u32 d = t0; d < n; d += NT) acc += a[d] * c[d];
+  u32 d = t0;
+  for (; d + 3u * NT < n; d += 4u * NT) { /* batched loads, same FMA order as the scalar loop */
+    const float a0 = a[d], c0 = c[d], a1 = a[d + NT], c1 = c[d + NT];
+    const float a2 = a[d + 2u * NT], c2 = c[d + 2u * NT], a3 = a[d + 3u * NT], c3 = c[d + 3u * NT];
+    acc += a0 * c0;
+    acc += a1 * c1;
+    acc += a2 * c2;
+    acc += a3 * c3;
+  }
+  for (; d < n; d += NT) acc += a[d] * c[d];
   acc = wave_sum_all(acc);
   if (l == 0u) q4_red[wid] = acc;
   lbarrier();
-  float dot = 0.0f;
-  for (u32 k = 0; k < 8u; k++) dot += q4_red[k];
-  dot *= 1.0f / __builtin_sqrtf((float)n);
-  const float ad = __builtin_fabsf(dot);
-  const float mag = __builtin_sqrtf(ad > 1e-6f ? ad : 1e-6f);
-  const float sg = sigmoidf(dot > 0.0f ? mag : dot < 0.0f ? -mag : 0.0f);
-  for (u32 d = t0; d < n; d += NT) b[d] = val[d] * sg;
+  if (t0 == 0u) { /* dot + gate once (same order/ops as the per-thread form), broadcast via LDS */
+    float dot = 0.0f;
+    for (u32 k = 0; k < 8u; k++) dot += q4_red[k];
+    dot *= 1.0f / __builtin_sqrtf((float)n);
+    const float ad = __builtin_fabsf(dot);
+    const float mag = __builtin_sqrtf(ad > 1e-6f ? ad : 1e-6f);
+    q4_red[0] = sigmoidf(dot > 0.0f ? mag : dot < 0.0f ? -mag : 0.0f);
+  }
+  lbarrier();
+  const float sg = q4_red[0];
+  d = t0;
+  for (; d + 3u * NT < n; d += 4u * NT) {
+    const float v0 = val[d], v1 = val[d + NT], v2 = val[d + 2u * NT], v3 = val[d + 3u * NT];
+    b[d] = v0 * sg;
+    b[d + NT] = v1 * sg;
+    b[d + 2u * NT] = v2 * sg;
+    b[d + 3u * NT] = v3 * sg;
+  }
+  for (; d < n; d += NT) b[d] = val[d] * sg;
 }
 
 /* PLE dilated causal depthwise conv1d (kern=4, dilation=dil) + SiLU + res + gated: grid ((n+255)/256, 1), block 256. */
