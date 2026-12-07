@@ -6,3 +6,5 @@
 #include "rsi/ie_gemv_q8q8_xt16_k64_rsi1.inc"
 #include "rsi/ie_df_attn_wmma_f16_db.inc"
 #include "rsi/ie_ple_conv_rsi.inc"
+#include "rsi/ie_hc_fused.inc"
+#include "rsi/ie_gexp_dnl_abyss.inc"

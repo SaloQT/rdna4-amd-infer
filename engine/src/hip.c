@@ -5864,6 +5864,13 @@ static void launch_lds(gpu_backend *b, int k, unsigned groups, unsigned lds_byte
 static void launch_t(gpu_backend *b, int k, unsigned groups, unsigned T, void **args) {
   launch_grid(b, k, groups, T, 0, args);
 }
+static void launch_nt(gpu_backend *b, int k, unsigned groups, unsigned T, unsigned block_x, void **args) {
+  tr_event *event = tr_begin();
+  hip_launch_raw(b, k, groups, T, 1, block_x, 1, 1, 0, cur_stream, args);
+  launch_n++;
+  tr_launch(kname[k], groups, T, &tr_op, 1, event);
+  fl_mark(b);
+}
 static void launch(gpu_backend *b, int k, unsigned groups, void **args) {
   if (k == K_GDN_WY_BF16_V2) {
     static int gdn_wy3 = -1;
@@ -14883,6 +14890,45 @@ static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
             void *QW = b->d[i + 2u].w0, *QS = b->d[i + 2u].w1, *Y = HP(og->b, 0);
             void *PART = b->xt8_sk_part, *CNT = b->moe_cnt;
             u32 rows = w->rows, nb = w->nb, ys = g->bufs[og->b].stride / 4u, TT = T;
+            IE_RSI_ENV(hc_fused, "IE_HC_FUSED", 2);
+            const int khcf = T <= 8u ? K_HC_FUSED_XT8 : K_HC_FUSED_XT16;
+            if (hc_fused > 0 && C != NULL && T <= 16u && i + 6u <= i1 && b->k[khcf] &&
+                (xs & 15u) == 0u && (((uintptr_t)XN) & 15u) == 0u && !g->ops[i + 4u].w->tiled) {
+              const op *os_op = &g->ops[i + 3u], *oum = &g->ops[i + 5u];
+              void *UQW = b->d[i + 4u].w0, *UQS = b->d[i + 4u].w1;
+              void *MX = HP(oum->b, 0), *MQ = HP(oum->qo, 0);
+              u32 bs_m = g->bufs[oum->b].stride, mqs = oum->qo >= 0 ? g->bufs[oum->qo].stride : 0u;
+              u32 un = oum->n;
+              float ssc = os_op->escale, msc = oum->escale;
+              int tap_fused = 0;
+              static int tap_fuse_hcf = -1;
+              { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; tap_fuse_hcf = -1; } }
+              if (tap_fuse_hcf < 0) { const char *e = getenv("IE_TAP_FUSE"); tap_fuse_hcf = (e && *e) ? atoi(e) : 1; }
+              if (tap_fuse_hcf > 0 && i + 7u <= i1) {
+                const op *oc = &g->ops[i + 6u];
+                if (oc->kind == OP_COPY && oc->a == oum->b && oc->aoff == 0u && oc->n == un && oc->b >= 0 &&
+                    oc->b != oum->b && hc_buf_dead_after(g, i + 6u, oum->b)) {
+                  const int tap_in[6] = {os_op->a, os_op->b, os_op->qo, oum->a, oum->qo, o->b};
+                  const int tap_out[1] = {oc->b};
+                  void *tap_dst = HP(oc->b, oc->boff);
+                  const u32 tap_str = g->bufs[oc->b].stride;
+                  if (hc_disjoint(g, tap_in, 6, tap_out, 1) && (((uintptr_t)tap_dst) & 15u) == 0u && (tap_str & 15u) == 0u) {
+                    MX = tap_dst;
+                    bs_m = tap_str;
+                    tap_fused = 1;
+                  }
+                }
+              }
+              void *MX_out = (!tap_fused && hc_fused >= 2 && hc_mix_dead_b(b, g, i + 5u, oum)) ? NULL : MX;
+              const u32 ret_f = tap_fused ? 7u : 6u;
+              void *hca[] = {&A, &C, &INJ, &esc, &RN, &NW, &XN, &XQ, &eps, &as, &cs, &is, &rs, &xs, &qs,
+                             &QW, &QS, &Y, &rows, &nb, &ys, &TT, &PART, &CNT,
+                             &ssc, &UQW, &UQS, &MX_out, &bs_m, &MQ, &mqs, &un, &msc};
+              b->hc_xn_buf = -1;
+              tr_span(g, i, ret_f);
+              launch(b, khcf, 68u, hca);
+              return ret_f;
+            }
             void *nda[] = {&A, &C, &INJ, &esc, &RN, &NW, &XN, &XQ, &eps, &as, &cs, &is, &rs, &xs, &qs,
                            &QW, &QS, &Y, &rows, &nb, &ys, &TT, &PART, &CNT};
             tr_span(g, i, 3u);
@@ -15661,7 +15707,12 @@ static u32 qwen4_moe_fuse(gpu_backend *b, u32 i, u32 i1) {
     void *YO = HP(on->b), *YR = HP(on->res);
     void *args[] = {&W0, &W1, &X, &Y, &rows, &nb, &RT, &qwn, &qsn, &astr, &YO, &YR, &K, &CNT};
     tr_span(g, i, 2u);
-    if (b->k[K_GEXP_DNL_R4T] && dnl_r4t_on() && (rows & 31u) == 0u)
+    IE_RSI_ENV(dnl_abyss, "IE_DNL_ABYSS", 1);
+    if (dnl_abyss > 0 && b->k[K_GEXP_DNL_ABYSS] && K <= 8u && (rows & 31u) == 0u) {
+      void *SG_nil = NULL;
+      void *aa[] = {&W0, &W1, &X, &YO, &rows, &nb, &RT, &YR, &SG_nil, &K, &qwn, &qsn, &astr};
+      launch_nt(b, K_GEXP_DNL_ABYSS, rows / 32u, 1u, 128u, aa);
+    } else if (b->k[K_GEXP_DNL_R4T] && dnl_r4t_on() && (rows & 31u) == 0u)
       launch_t(b, K_GEXP_DNL_R4T, rows / 32u, K, args);
     else
       launch_t(b, K_GEXP_DNL, rows / 16u, K, args);
