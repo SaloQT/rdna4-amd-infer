@@ -100,6 +100,19 @@ struct backend {
   void (*kv_io_sync)(backend *b);
   int (*kv_io_unshuf)(backend *b, uint32_t p0, uint32_t n, const void *buf, uint32_t fmt, int async_pipe);
   int (*kv_ephem_copy)(backend *b, int save, uint32_t pos);
+  /* Batched multi-branch isolated DFlash2 block execution (sec == 3):
+   * Arms n_br in [2..4] independent branches packed back-to-back in toks[0..T-1],
+   * with branch br occupying br_len[br] >= 1 tokens and sum(br_len) == T <= 16.
+   * All branches share committed DFlash KV ring keys < kv_end_pos (pass kv_end_pos == pos),
+   * compute RoPE at pos + local_s, isolate OP_DF_CONV across branch boundaries (o <= local_s),
+   * write K/V ONLY to per-branch scratch (never mutating committed dfk/dfv ring), and attend
+   * to committed ring [lo .. kv_end_pos - 1] union own-branch scratch
+   * [0 .. (is_causal ? local_s : br_len[br] - 1)]. Disables row-0 df_trim on df_logits so all
+   * T output rows [0..T-1] are valid (df_sel skip when last_only != 0 remains active).
+   * Auto-clears at the end of the next b->run(b, 3, ...) call (df_batch_cfg(b, 0, NULL, 0)
+   * clears explicitly). Respects IE_DF_COND_BATCH (default 1; 0 disables and returns 0).
+   * Returns 1 if armed, 0 if disabled/unsupported/invalid args. */
+  int (*df_batch_cfg)(backend *b, uint32_t n_br, const uint32_t *br_len, uint32_t kv_end_pos);
 };
 
 typedef struct ie_ds_samp {
@@ -170,5 +183,9 @@ void cpu_gemv_q6k(const mat *w, const uint8_t *xq, float *y);
 void cpu_gemv_q8(const mat *w, const uint8_t *xq, float *y);
 void cpu_gemv_q5k(const mat *w, const uint8_t *xq, float *y);
 void cpu_gemv_iq4xs(const mat *w, const uint8_t *xq, float *y);
+/* CPU reference DFlash2 runner (sec == 2 context ingest, sec == 3 block sequential/batched) + row helpers. */
+void cpu_df_run(backend *b, int sec, const uint32_t *toks, uint32_t T, uint32_t pos, int last_only,
+                uint32_t *out, float *prob);
+void cpu_write_rows(backend *b, int id, uint32_t r0, uint32_t n, const float *src);
 
 #endif

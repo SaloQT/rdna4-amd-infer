@@ -8,3 +8,6 @@
 #include "rsi/ie_ple_conv_rsi.inc"
 #include "rsi/ie_hc_fused.inc"
 #include "rsi/ie_gexp_dnl_abyss.inc"
+#include "rsi/ie_attn_ver_xt8.inc"
+#include "rsi/ie_df_batch.inc"
+#include "rsi/ie_gemv_q4k_xt16.inc"

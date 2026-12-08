@@ -1259,7 +1259,7 @@ static void sink_pageout(const model *m, uint32_t i) {
     if (e > a) madvise((void *)a, e - a, MADV_PAGEOUT);
   }
 #else
-  (void)m, (void)i;
+  (void)m, (void)i, (void)sink_g;
 #endif
 }
 
@@ -2540,11 +2540,10 @@ int model_load_dflash(model *m, gguf_file *g) {
     concat_mats(&L->wgu, gu, 2);
     mat *kv2[2] = {&L->wk, &L->wv};
     if (concat_mats(&L->wkv, kv2, 2) && L->wq.kind == L->wkv.kind && L->wq.cols == L->wkv.cols &&
-        (L->wkv.kind == MAT_Q8 || L->wkv.kind == MAT_Q4)) {
+        (L->wkv.kind == MAT_Q8 || L->wkv.kind == MAT_Q4 || L->wkv.kind == MAT_Q4K)) {
       mat kv_dup = L->wkv;
-      const size_t words = L->wkv.kind == MAT_Q4 ? 4u : 8u;
-      const size_t qwb = (size_t)L->wkv.rows * L->wkv.nb * words * 4u;
-      const size_t qsb = (size_t)L->wkv.rows * L->wkv.nb * 2u;
+      const size_t qwb = (size_t)mat_qw_words(L->wkv.kind, L->wkv.rows, L->wkv.cols) * 4u;
+      const size_t qsb = (size_t)mat_qs_n(L->wkv.kind, L->wkv.rows, L->wkv.cols) * 2u;
       kv_dup.qw = ie_alloc(qwb), kv_dup.qs = ie_alloc(qsb);
       memcpy(kv_dup.qw, L->wkv.qw, qwb), memcpy(kv_dup.qs, L->wkv.qs, qsb);
       mat *qkv2[2] = {&L->wq, &kv_dup};
@@ -2754,6 +2753,100 @@ static void quant_q2_k_bytes(const float *x, uint64_t n, uint8_t *out) {
       }
     }
   }
+}
+
+/* GGUF Q4_K blocks (144 bytes per 256 weights, matching dequant_raw / q4k_scale_min / repack_q4k):
+ *   bytes 0..1  : f16 d; bytes 2..3: f16 dmin
+ *   bytes 4..15 : 12 bytes packing 6-bit scales[0..7] and mins[0..7] (inverse of q4k_scale_min)
+ *   bytes 16..143: qs[128], 4 groups of 32 bytes (low nibbles = sub-block 2g, high nibbles = sub-block 2g + 1)
+ *   dequantized y = (d * sc) * q - (dmin * mn), q in 0..15. */
+static void quant_q4_k_bytes(const float *x, uint64_t n, uint8_t *out) {
+  for (uint64_t b = 0; b < n / 256u; b++) {
+    uint8_t *p = out + 144u * b;
+    const float *xb = x + 256u * b;
+    float scales[8], mins[8], max_s = 0.0f, max_m = 0.0f;
+    for (int is = 0; is < 8; is++) {
+      const float *xs = xb + 32 * is;
+      float xmin = 0.0f, xmax = 0.0f, sumx2 = 0.0f;
+      for (int l = 0; l < 32; l++) {
+        const float v = xs[l];
+        if (v < xmin) xmin = v;
+        if (v > xmax) xmax = v;
+        sumx2 += v * v;
+      }
+      float m = -xmin, s = (xmax + m) * (1.0f / 15.0f);
+      if (s > 0.0f) {
+        const float avx = sqrtf(sumx2 * (1.0f / 32.0f));
+        float w[32], sw = 0.0f, swx = 0.0f;
+        for (int l = 0; l < 32; l++) {
+          const float wl = avx + xs[l] * xs[l];
+          w[l] = wl, sw += wl, swx += wl * xs[l];
+        }
+        for (int it = 0; it < 3; it++) {
+          const float isc = s > 0.0f ? 1.0f / s : 0.0f;
+          float swq = 0.0f, swq2 = 0.0f, swqx = 0.0f;
+          for (int l = 0; l < 32; l++) {
+            int q = (int)lrintf((xs[l] + m) * isc);
+            q = q < 0 ? 0 : q > 15 ? 15 : q;
+            const float fq = (float)q, wq = w[l] * fq;
+            swq += wq, swq2 += wq * fq, swqx += wq * xs[l];
+          }
+          const float det = sw * swq2 - swq * swq;
+          if (det > 0.0f) {
+            float ns = (sw * swqx - swq * swx) / det;
+            float nm = (swq * swqx - swq2 * swx) / det;
+            if (nm < 0.0f) nm = 0.0f, ns = swq2 > 0.0f ? swqx / swq2 : 0.0f;
+            if (ns < 0.0f) ns = 0.0f;
+            s = ns, m = nm;
+          }
+        }
+      } else {
+        s = 0.0f, m = 0.0f;
+      }
+      scales[is] = s, mins[is] = m;
+      if (s > max_s) max_s = s;
+      if (m > max_m) max_m = m;
+    }
+    const uint16_t hd = ie_f32_to_f16(max_s * (1.0f / 63.0f)), hm = ie_f32_to_f16(max_m * (1.0f / 63.0f));
+    const float d = ie_f16_to_f32(hd), dmin = ie_f16_to_f32(hm);
+    const float id = d > 0.0f ? 1.0f / d : 0.0f, idm = dmin > 0.0f ? 1.0f / dmin : 0.0f;
+    memcpy(p, &hd, 2);
+    memcpy(p + 2, &hm, 2);
+    uint8_t ls[8], lm[8];
+    for (int is = 0; is < 8; is++) {
+      int s6 = (int)lrintf(scales[is] * id), m6 = (int)lrintf(mins[is] * idm);
+      ls[is] = (uint8_t)(s6 < 0 ? 0 : s6 > 63 ? 63 : s6);
+      lm[is] = (uint8_t)(m6 < 0 ? 0 : m6 > 63 ? 63 : m6);
+    }
+    uint8_t *sc = p + 4;
+    for (int j = 0; j < 4; j++) {
+      sc[j] = (uint8_t)((ls[j] & 63u) | ((ls[j + 4] >> 4) << 6));
+      sc[j + 4] = (uint8_t)((lm[j] & 63u) | ((lm[j + 4] >> 4) << 6));
+      sc[j + 8] = (uint8_t)((ls[j + 4] & 0xFu) | ((lm[j + 4] & 0xFu) << 4));
+    }
+    uint8_t *qs = p + 16;
+    for (int g = 0; g < 4; g++) {
+      const int i0 = 2 * g, i1 = 2 * g + 1;
+      const float dl0 = d * (float)ls[i0], ml0 = dmin * (float)lm[i0], idl0 = dl0 > 0.0f ? 1.0f / dl0 : 0.0f;
+      const float dl1 = d * (float)ls[i1], ml1 = dmin * (float)lm[i1], idl1 = dl1 > 0.0f ? 1.0f / dl1 : 0.0f;
+      const float *x0 = xb + 32 * i0, *x1 = xb + 32 * i1;
+      uint8_t *qg = qs + 32 * g;
+      for (int l = 0; l < 32; l++) {
+        int q0 = dl0 > 0.0f ? (int)lrintf((x0[l] + ml0) * idl0) : 0;
+        int q1 = dl1 > 0.0f ? (int)lrintf((x1[l] + ml1) * idl1) : 0;
+        q0 = q0 < 0 ? 0 : q0 > 15 ? 15 : q0;
+        q1 = q1 < 0 ? 0 : q1 > 15 ? 15 : q1;
+        qg[l] = (uint8_t)(q0 | (q1 << 4));
+      }
+    }
+  }
+}
+
+static int is_q4k_tag(const char *s) {
+  return s && (!strcmp(s, "q4k") || !strcmp(s, "q4_k") || !strcmp(s, "Q4K") || !strcmp(s, "Q4_K"));
+}
+static int is_q8_tag(const char *s) {
+  return s && (!strcmp(s, "q8") || !strcmp(s, "q8_0") || !strcmp(s, "Q8") || !strcmp(s, "Q8_0"));
 }
 
 /* ---- vocabulary shortlists (IE_DRAFT_VOCAB=64k or a manifest) ---- */
@@ -2978,19 +3071,51 @@ uint32_t model_draft_tok_map(const model *m, uint32_t i) {
   return m->dv_map[i];
 }
 
-/* The DFlash block's logits over the draft vocabulary (the rows of the MTP draft head, IE_DRAFT_VOCAB) as Q8_0: the
- * Q8_0 GEMV has multi-token kernels (the draft head's Q4_0 has not: a block read it once per row). Only the drafts
- * change (the verify uses out). Default for DFlash v1 drafters: MiMo-9B, 33044 rows (144 MB read per block instead
- * of the 834 MB Q6_K output matrix), drafts 5.55 -> 4.37 ms per step, slightly fewer accepted, +0.7 to +3.4 % on
- * four prompts. Not for DFlash 2 (Saluki 27B, 65812 rows: -4 %). IE_DFLASH_HEAD=full / draft: either one. */
+/* The DFlash block's logits over the draft vocabulary (the rows of the MTP draft head, IE_DRAFT_VOCAB) as Q8_0
+ * (default) or Q4_K (opt-in via IE_DFLASH_HEAD=q4k or IE_DRAFT_QTYPE=q4k): multi-token GEMV kernels read it once per
+ * block. Only the drafts change (the verify uses out). IE_DFLASH_HEAD=full / draft / q8 / q4k selects the mode. */
 void model_make_df_head(model *m, gguf_file *g) {
   mat *w = &m->df_head;
   memset(w, 0, sizeof *w);
   const char *e = getenv("IE_DFLASH_HEAD");
-  if (!m->df || !m->out_draft.rows || (e && !strcmp(e, "full")) || (m->arch != ARCH_QWEN4 && m->df->has_sel && !(e && !strcmp(e, "draft")))) return;
+  const char *qt = getenv("IE_DRAFT_QTYPE");
+  const int e_opt = e && (!strcmp(e, "draft") || is_q4k_tag(e) || is_q8_tag(e));
+  if (!m->df || !m->out_draft.rows || (e && !strcmp(e, "full")) || (m->arch != ARCH_QWEN4 && m->df->has_sel && !e_opt)) return;
   const gguf_tensor *t = gguf_tensor_find(g, "output.weight");
   if (!t) t = need_tensor(g, "token_embd.weight"); /* tied */
-  w->kind = MAT_Q8, w->rows = m->out_draft.rows, w->cols = m->dim, w->nb = m->dim / 32;
+  const int want_q4k = (e && e[0]) ? is_q4k_tag(e) : is_q4k_tag(qt);
+  w->rows = m->out_draft.rows, w->cols = m->dim, w->nb = m->dim / 32;
+  if (want_q4k && m->dim % 256u == 0u && ie_q4k_sizes_ok(w->rows, w->nb)) {
+    w->kind = MAT_Q4K;
+    if (m->out_draft.kind == MAT_Q4K && m->out_draft.rows == w->rows && m->out_draft.cols == w->cols &&
+        m->out_draft.qw && m->out_draft.qs) {
+      const size_t qwb = (size_t)mat_qw_words(MAT_Q4K, w->rows, w->cols) * 4u;
+      const size_t qsb = (size_t)mat_qs_n(MAT_Q4K, w->rows, w->cols) * 2u;
+      w->qw = ie_alloc(qwb), w->qs = ie_alloc(qsb);
+      memcpy(w->qw, m->out_draft.qw, qwb), memcpy(w->qs, m->out_draft.qs, qsb);
+    } else {
+      uint8_t *q4k = ie_alloc((size_t)w->rows * w->nb * 18);
+      if (t->type == GGML_Q4_K) {
+        const size_t rb = (size_t)w->nb * 18u;
+        const uint8_t *src = (const uint8_t *)t->data;
+        for (uint32_t r = 0; r < w->rows; r++)
+          memcpy(q4k + (size_t)r * rb, src + (size_t)model_draft_tok(m, r) * rb, rb);
+      } else {
+        float *row = ie_alloc((size_t)m->dim * 4);
+        for (uint32_t r = 0; r < w->rows; r++) {
+          dequant(t, (uint64_t)model_draft_tok(m, r) * m->dim, m->dim, row);
+          quant_q4_k_bytes(row, m->dim, q4k + (size_t)r * w->nb * 18);
+        }
+        free(row);
+      }
+      repack_q4k(w, q4k);
+      free(q4k);
+    }
+    if (ie_mat_sink) ie_mat_sink(w);
+    fprintf(stderr, "dflash: head Q4_K over the draft vocabulary (%u rows, %.2f MB)\n", w->rows, (double)w->rows * w->nb * 18 / 1e6);
+    return;
+  }
+  w->kind = MAT_Q8;
   if (!ie_q8_sizes_ok(w->rows, w->nb)) {
     memset(w, 0, sizeof *w);
     return;
@@ -3196,15 +3321,17 @@ void model_make_draft_head(model *m, gguf_file *g) {
   /* the rows come from the model file's output matrix (the MTP file's own copy is identical): vocab rows of dim */
   if (t->ne[0] != m->dim || t->ne[1] * t->ne[2] * t->ne[3] < m->vocab) ie_die("draft head: %s is %llu x %llu, expected %u x %u", t->name, (unsigned long long)t->ne[0], (unsigned long long)t->ne[1], m->dim, m->vocab);
   /* IE_DRAFT_QTYPE: raw (default when output.weight is already a MAT_RAWQ type and dim % 256 == 0: exact raw GGUF row
-   * copy, zero requantization loss, full _tr/_tr4/_tr8/t16 speed), q2_k (MAT_RAWQ GGML_Q2_K), q4_0 (MAT_Q4), or q8_0 (MAT_Q8).
+   * copy, zero requantization loss, full _tr/_tr4/_tr8/t16 speed), q2_k (MAT_RAWQ GGML_Q2_K), q4_k (MAT_Q4K),
+   * q4_0 (MAT_Q4), or q8_0 (MAT_Q8).
    * IE_DRAFT_VOCAB: default 64k corpus-ranked manifest when present for 248k Qwen vocab (else 65536 shortlist); 0 = full vocab. */
   const char *qt = getenv("IE_DRAFT_QTYPE");
   const uint32_t src_rbs = (m->dim % 256u == 0u) ? ie_rq_bs(rq_tag(t->type)) : 0u;
-  int want_q = src_rbs ? 1 : (m->dim % 256u == 0u ? 2 : 4); /* 1: exact raw MAT_RAWQ, 2: Q2_K, 4: Q4_0, 8: Q8_0 */
+  int want_q = src_rbs ? 1 : (m->dim % 256u == 0u ? 2 : 4); /* 1: exact raw MAT_RAWQ, 2: Q2_K, 4: Q4_0, 8: Q8_0, 12: Q4_K */
   if (qt && (!strcmp(qt, "q2_k") || !strcmp(qt, "Q2_K") || !strcmp(qt, "q2"))) want_q = 2;
+  else if (is_q4k_tag(qt)) want_q = 12;
   else if (qt && (!strcmp(qt, "q4_0") || !strcmp(qt, "Q4_0") || !strcmp(qt, "q4"))) want_q = 4;
   else if (qt && (!strcmp(qt, "q8_0") || !strcmp(qt, "Q8_0") || !strcmp(qt, "q8"))) want_q = 8;
-  if ((want_q == 1 && !src_rbs) || (want_q == 2 && m->dim % 256u != 0u)) want_q = 4;
+  if ((want_q == 1 && !src_rbs) || ((want_q == 2 || want_q == 12) && m->dim % 256u != 0u)) want_q = 4;
 
   m->dv_n = m->dv_s = 0;
   free(m->dv_map);
@@ -3238,6 +3365,7 @@ void model_make_draft_head(model *m, gguf_file *g) {
     }
   }
   if ((want_q == 1 || want_q == 2) && (w->rows == 0u || w->nb < 8u || w->nb % 8u != 0u)) want_q = 4;
+  if (want_q == 12 && (w->rows == 0u || !ie_q4k_sizes_ok(w->rows, w->nb))) want_q = 4;
   if ((want_q == 4 && !ie_sizes_ok(w->rows, w->nb)) || (want_q == 8 && !ie_q8_sizes_ok(w->rows, w->nb))) {
     memset(w, 0, sizeof *w);
     free(m->dv_map);
@@ -3278,6 +3406,26 @@ void model_make_draft_head(model *m, gguf_file *g) {
     free(row);
     if (ie_mat_sink) ie_mat_sink(w);
     fprintf(stderr, "mtp: draft head Q2_K (%u rows, %.2f MB)\n", w->rows, (double)tot / 1e6);
+    return;
+  }
+  if (want_q == 12) {
+    w->kind = MAT_Q4K;
+    uint8_t *q4k = ie_alloc((size_t)w->rows * w->nb * 18);
+    if (t->type == GGML_Q4_K) {
+      const size_t rb = (size_t)w->nb * 18u;
+      const uint8_t *src = (const uint8_t *)t->data;
+      for (uint32_t r = 0; r < w->rows; r++)
+        memcpy(q4k + (size_t)r * rb, src + (size_t)model_draft_tok(m, r) * rb, rb);
+    } else {
+      for (uint32_t r = 0; r < w->rows; r++) {
+        dequant(t, (uint64_t)model_draft_tok(m, r) * m->dim, m->dim, row);
+        quant_q4_k_bytes(row, m->dim, q4k + (size_t)r * w->nb * 18);
+      }
+    }
+    repack_q4k(w, q4k);
+    free(row), free(q4k);
+    if (ie_mat_sink) ie_mat_sink(w);
+    fprintf(stderr, "mtp: draft head Q4_K (%u rows, %.2f MB)\n", w->rows, (double)w->rows * w->nb * 18 / 1e6);
     return;
   }
   if (want_q == 8) {
@@ -4222,6 +4370,11 @@ static void df_build(gb *B, const model *m) {
     int qkv;
     if (L->wqkv.rows) {
       qkv = matvec(B, &L->wqkv, xc, xcq, "df_qkv", NULL, -1);
+    } else if (L->wkv.rows) {
+      qkv = new_buf(g, "df_qkv", (qd + 2 * kvd) * 4);
+      matvec_into(B, &L->wq, xc, xcq, qkv, 0, "df_q", NULL, -1);
+      matvec_into(B, &L->wkv, xc, xcq, qkv, qd * 4, "df_kv", NULL, -1);
+      use_last(B, xc), use_last(B, xcq);
     } else {
       qkv = new_buf(g, "df_qkv", (qd + 2 * kvd) * 4);
       matvec_into(B, &L->wq, xc, xcq, qkv, 0, "df_q", NULL, -1);

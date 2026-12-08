@@ -1020,9 +1020,9 @@ static void gen_scratch_free(void) {
 }
 
 static uint32_t df_draft(backend *b, const model *m, const graph *g, sampler *sp, uint32_t tP, uint32_t P, uint32_t n, uint32_t *d,
-                         float pmin, int skip_sel) {
+                         float pmin, int skip_sel, uint32_t K_req) {
   const dflash *df = m->df;
-  const uint32_t K = df->top_k, R = df->rank, B = n + 1;
+  const uint32_t K = (K_req >= 1u && K_req <= 64u) ? K_req : df->top_k, R = df->rank, B = n + 1;
   uint32_t bt[17];
   bt[0] = tP;
   for (uint32_t j = 1; j < B; j++) bt[j] = df->mask;
@@ -1618,6 +1618,19 @@ static uint32_t dd_tree_sel(const model *m, const float *uv, const uint32_t *ci,
   }
   return no;
 }
+/* Forward declarations of v3 calibrated Sequoia helpers (defined below dd_tree_cond). */
+static uint32_t dd_est_sequoia_gains_v3(const double *q, uint32_t n, float h_cum, float sig_scale,
+                                        float off_mult, int is_root, float sib_deep,
+                                        uint32_t max_b, float *gains, float *h_out);
+static uint32_t dd_row_dist(const float *ru, const uint32_t *rc, uint32_t K, uint32_t lim,
+                            uint32_t sk_cap, float inv_t, float top_p, mtp_qdist *q_out);
+static uint32_t dd_draw_row_children(const mtp_qdist *qd, uint32_t max_b, int stoch_env, uint64_t *drng,
+                                     uint32_t *ctok_out, float *cqself_out, uint32_t *cmode_out, uint8_t *stoch_avail);
+static uint32_t dd_v3_plan_bn(const mtp_qdist *row_q, uint32_t n_rows,
+                              int fix_z0, float z0_om, float z0_hc,
+                              uint32_t B, float pmin, const float *vc, float td,
+                              float sig_v3, float off_dec, float sib_deep, uint32_t max_b);
+
 /* Helper: run one extra conditioned DFlash2 block pass (sec == 3, nosel = 1) and fetch top-K over masked rows.
  * Safe with IE_DF_TRIM=1 (all callers use r0_topk >= 1, never reading row 0) and draft-vocab remapping. */
 static int dd_cond_run_pass(backend *b, const model *m, const graph *g,
@@ -1634,6 +1647,295 @@ static int dd_cond_run_pass(backend *b, const model *m, const graph *g,
   if (m->df_head.rows)
     for (uint32_t j = 0u; j < n_rows * K; j++) ci_out[j] = model_draft_tok(m, ci_out[j]);
   return 1;
+}
+
+/* Compute per-branch total lengths br_len[0..n_want-1] (anchor(s) + masked predictions) under the
+ * T <= 16 multi-branch budget, g->T, and context headroom. Identical for batched and sequential paths
+ * so IE_DF_COND_BATCH=1 vs 0 run identical branch shapes (e.g. {8, 8} for 2 br, {6, 5, 5} for 3 br). */
+static uint32_t dd_cond_plan_br_lens(uint32_t n_want, uint32_t cond_len, uint32_t B,
+                                     int inblk_br, uint32_t pos2, const graph *g,
+                                     uint32_t *br_len) {
+  if (n_want == 0u || B <= 1u || !g) return 0u;
+  if (n_want > 3u) n_want = 3u;
+  const uint32_t r0 = inblk_br ? 2u : 1u;
+  uint32_t want_m = cond_len;
+  if (want_m > B - 1u) want_m = B - 1u;
+  if (want_m > 14u) want_m = 14u;
+  if (want_m == 0u) return 0u;
+
+  uint32_t max_L = r0 + want_m;
+  const uint32_t cap_single = inblk_br ? 16u : 15u; /* Mode 1 sequential: pos2 + B2 <= P + 16 */
+  if (max_L > cap_single) max_L = cap_single;
+  if (max_L > g->T) max_L = g->T;
+  if (g->n_ctx <= pos2) return 0u;
+  const uint32_t ctx_L = g->n_ctx - pos2;
+  if (max_L > ctx_L) max_L = ctx_L;
+  if (max_L <= r0) return 0u;
+
+  if (n_want == 1u) {
+    br_len[0] = max_L;
+    return 1u;
+  }
+  const uint32_t T_cap = g->T < 16u ? g->T : 16u;
+  while (n_want > 1u && n_want * (r0 + 1u) > T_cap) n_want--;
+  if (n_want == 1u) {
+    br_len[0] = max_L;
+    return 1u;
+  }
+  uint32_t sum = 0u;
+  for (uint32_t br = 0u; br < n_want; br++) {
+    br_len[br] = max_L;
+    sum += br_len[br];
+  }
+  while (sum > T_cap) {
+    int trimmed = 0;
+    for (uint32_t br = n_want; br-- > 0u && sum > T_cap;) {
+      if (br_len[br] > r0 + 1u) {
+        br_len[br]--;
+        sum--;
+        trimmed = 1;
+      }
+    }
+    if (!trimmed) break;
+  }
+  return n_want;
+}
+
+/* Run n_br (>= 2) conditioned DFlash2 branches in ONE batched forward pass + ONE top-K readback.
+ * Branch br occupies bt_all[off .. off + br_len[br] - 1] with r0_br anchors followed by
+ * (br_len[br] - r0_br) masks (all sharing pos_pass; row-0 df_trim is disabled while batched).
+ * Returns 1 on success (populating uv_br/ci_br with remapped draft tokens), 0 to fall back sequentially. */
+static int dd_cond_run_batch(backend *b, const model *m, const graph *g,
+                             uint32_t n_br, const uint32_t *br_len, uint32_t r0_br,
+                             const uint32_t *bt_all, uint32_t T_all, uint32_t pos_pass,
+                             uint32_t K, float (*uv_br)[14u * 64u], uint32_t (*ci_br)[14u * 64u],
+                             uint32_t *br_rows_out) {
+  if (!b || !b->df_batch_cfg || !b->run || !b->topk || !m || !m->df || !g) return 0;
+  if (n_br < 2u || n_br > 3u || T_all < 4u || T_all > 16u || T_all > g->T) return 0;
+  if (r0_br == 0u || K == 0u || K > 64u) return 0;
+  uint32_t sum_len = 0u, max_len = 0u;
+  for (uint32_t br = 0u; br < n_br; br++) {
+    if (br_len[br] <= r0_br || br_len[br] - r0_br > 14u) return 0;
+    sum_len += br_len[br];
+    if (br_len[br] > max_len) max_len = br_len[br];
+  }
+  if (sum_len != T_all || pos_pass + max_len > g->n_ctx) return 0;
+  if (!b->df_batch_cfg(b, n_br, br_len, pos_pass)) return 0;
+  const uint32_t nv_df = m->df_head.rows ? m->df_head.rows : m->vocab;
+  b->run(b, 3, bt_all, T_all, pos_pass, 1, NULL, NULL);
+  const uint32_t n_fetch = T_all - r0_br;
+  float uv_tmp[16u * 64u];
+  uint32_t ci_tmp[16u * 64u];
+  if (!b->topk(b, g->df_logits, r0_br, n_fetch, nv_df, K, uv_tmp, ci_tmp))
+    ie_die("dd_tree_cond: batched top k on the GPU failed");
+  uint32_t off = 0u;
+  for (uint32_t br = 0u; br < n_br; br++) {
+    const uint32_t n_m = br_len[br] - r0_br;
+    /* Row (off + r0_br) in df_logits sits at index (off + r0_br - r0_br) == off in uv_tmp/ci_tmp. */
+    memcpy(uv_br[br], uv_tmp + (size_t)off * K, (size_t)n_m * K * sizeof(float));
+    memcpy(ci_br[br], ci_tmp + (size_t)off * K, (size_t)n_m * K * sizeof(uint32_t));
+    if (m->df_head.rows) {
+      for (uint32_t j = 0u; j < n_m * K; j++) ci_br[br][j] = model_draft_tok(m, ci_br[br][j]);
+    }
+    br_rows_out[br] = n_m;
+    off += br_len[br];
+  }
+  return 1;
+}
+
+/* Execute n_want conditioned branches either in ONE batched DFlash2 pass (when cond_batch_on && n_want >= 2)
+ * or sequentially with the exact same per-branch lengths br_len[0..n_eff-1]. */
+static uint32_t dd_cond_exec_branches(backend *b, const model *m, const graph *g,
+                                      uint32_t tP, uint32_t P, uint32_t B, int inblk_br,
+                                      uint32_t cond_len, int cond_batch_on, uint32_t K,
+                                      const uint32_t *cand_tok, uint32_t n_want,
+                                      float (*uv_br)[14u * 64u], uint32_t (*ci_br)[14u * 64u],
+                                      uint32_t *br_tok, uint32_t *br_rows,
+                                      uint32_t *n_extra_out, int *used_batch_out) {
+  *n_extra_out = 0u;
+  *used_batch_out = 0;
+  if (!m || !m->df || n_want == 0u) return 0u;
+  const dflash *df = m->df;
+  const uint32_t pos2 = inblk_br ? P : (P + 1u);
+  const uint32_t r0 = inblk_br ? 2u : 1u;
+  uint32_t br_len[3] = {0u, 0u, 0u};
+  const uint32_t n_eff = dd_cond_plan_br_lens(n_want, cond_len, B, inblk_br, pos2, g, br_len);
+  if (n_eff == 0u) return 0u;
+
+  if (cond_batch_on && n_eff >= 2u && b && b->df_batch_cfg) {
+    uint32_t bt_all[16], T_all = 0u;
+    for (uint32_t br = 0u; br < n_eff; br++) {
+      if (inblk_br) {
+        bt_all[T_all] = tP;
+        bt_all[T_all + 1u] = cand_tok[br];
+        for (uint32_t j = 2u; j < br_len[br]; j++) bt_all[T_all + j] = df->mask;
+      } else {
+        bt_all[T_all] = cand_tok[br];
+        for (uint32_t j = 1u; j < br_len[br]; j++) bt_all[T_all + j] = df->mask;
+      }
+      T_all += br_len[br];
+    }
+    if (dd_cond_run_batch(b, m, g, n_eff, br_len, r0, bt_all, T_all, pos2, K, uv_br, ci_br, br_rows)) {
+      for (uint32_t br = 0u; br < n_eff; br++) br_tok[br] = cand_tok[br];
+      *n_extra_out = 1u;
+      *used_batch_out = 1;
+      return n_eff;
+    }
+  }
+
+  uint32_t n_br = 0u;
+  for (uint32_t br = 0u; br < n_eff; br++) {
+    uint32_t bt2[16];
+    const uint32_t B2 = br_len[br];
+    const uint32_t n_m = B2 - r0;
+    if (inblk_br) {
+      bt2[0] = tP;
+      bt2[1] = cand_tok[br];
+      for (uint32_t j = 2u; j < B2; j++) bt2[j] = df->mask;
+    } else {
+      bt2[0] = cand_tok[br];
+      for (uint32_t j = 1u; j < B2; j++) bt2[j] = df->mask;
+    }
+    if (n_m > 0u && dd_cond_run_pass(b, m, g, bt2, B2, pos2, r0, n_m, K, uv_br[n_br], ci_br[n_br])) {
+      br_tok[n_br] = cand_tok[br];
+      br_rows[n_br] = n_m;
+      n_br++;
+      (*n_extra_out)++;
+    }
+  }
+  return n_br;
+}
+
+static uint32_t dd_cond_gains(const double *q, uint32_t n, float hc, float sig, float om,
+                              int is_root, float sib_deep, int use_v3_cal,
+                              uint32_t max_b, float *gains, float *h_out) {
+  if (use_v3_cal)
+    return dd_est_sequoia_gains_v3(q, n, hc, sig, om, is_root, sib_deep, max_b, gains, h_out);
+  return dd_est_sequoia_gains(q, n, hc, sig, max_b, gains, h_out);
+}
+
+/* Causal draw-independent target tree size bn_B >= 1 + n_commit for conditioned Sequoia sampling.
+ * Commits root slots 1..n_commit (which were already drawn causally before conditioned passes) and
+ * optimizes (1 + E[accepted]) / (td_eff + vc[i]) without inspecting any uncommitted draw. */
+static uint32_t dd_cond_plan_bn(const mtp_qdist *row_q, uint32_t n_rows, uint32_t n_commit,
+                                const int8_t *c_br_idx, const float *c_om, const float *c_hc,
+                                const mtp_qdist (*br_q)[14], const uint32_t *br_rows,
+                                const mtp_qdist *ext_q, uint32_t ext_rows, uint32_t ext_k_eff, int ext_active,
+                                uint32_t B, float pmin, const float *vc, float td_eff,
+                                int use_v3_cal, float sig_cal, float off_dec, float sib_deep, uint32_t max_b) {
+  typedef struct { float p; uint32_t par, dep, rank; } cpcand;
+  cpcand cq[64];
+  uint32_t nc = 0u, an = 1u;
+  uint32_t adep[16];
+  uint8_t aclen[16], aext[16];
+  int8_t abr[16];
+  float anp[16], ahc[16], aom[16], ah[16], ag[16][16];
+  memset(aclen, 0, sizeof aclen);
+  memset(aext, 0, sizeof aext);
+  memset(ah, 0, sizeof ah);
+
+  adep[0] = 0u; anp[0] = 1.0f; ahc[0] = 0.0f; aom[0] = 1.0f; abr[0] = -1; aext[0] = ext_active ? 1u : 0u;
+  aclen[0] = (uint8_t)dd_cond_gains(row_q[0].q, row_q[0].n, 0.0f, sig_cal, 1.0f, 1,
+                                    sib_deep, use_v3_cal, max_b, ag[0], &ah[0]);
+  if (aclen[0] == 0u) return 1u;
+  if (n_commit > aclen[0]) n_commit = aclen[0];
+  if (n_commit > B) n_commit = B;
+  if (n_commit > 3u) n_commit = 3u;
+
+  for (uint32_t r = 0u; r < n_commit; r++) {
+    const uint32_t u = an++;
+    anp[u] = ag[0][r];
+    adep[u] = 1u;
+    aom[u] = c_om[r];
+    ahc[u] = c_hc[r];
+    abr[u] = c_br_idx[r];
+    aext[u] = (ext_active && r == 0u) ? 1u : 0u;
+    const mtp_qdist *nq = NULL;
+    if (abr[u] >= 0) {
+      const uint32_t br = (uint32_t)abr[u];
+      if (br_rows[br] > 0u && br_q[br][0].n > 0u) nq = &br_q[br][0];
+    } else if (aext[u] && ext_rows > 0u && ext_k_eff == 1u && ext_q[0].n > 0u) {
+      nq = &ext_q[0];
+    } else if (n_rows > 1u && row_q[1].n > 0u) {
+      nq = &row_q[1];
+    }
+    if (nq) {
+      aclen[u] = (uint8_t)dd_cond_gains(nq->q, nq->n, ahc[u], sig_cal, aom[u], 0,
+                                        sib_deep, use_v3_cal, max_b, ag[u], &ah[u]);
+      if (aclen[u] > 0u && nc < 64u) cq[nc++] = (cpcand){anp[u] * ag[u][0], u, 2u, 0u};
+    }
+  }
+  if (aclen[0] > n_commit && nc < 64u)
+    cq[nc++] = (cpcand){ag[0][n_commit], 0u, 1u, n_commit};
+
+  while (nc > 0u && an <= B && an < 16u) {
+    uint32_t bi = 0u;
+    for (uint32_t i = 1u; i < nc; i++)
+      if (cq[i].p > cq[bi].p) bi = i;
+    const cpcand c = cq[bi];
+    cq[bi] = cq[--nc];
+    if (c.p < pmin) break;
+    anp[an] = c.p; adep[an] = c.dep; aclen[an] = 0u; ah[an] = 0.0f;
+    abr[an] = (c.par == 0u) ? -1 : abr[c.par];
+    aext[an] = (c.par != 0u && aext[c.par] && (c.dep > ext_k_eff || c.rank == 0u)) ? 1u : 0u;
+
+    if (aext[an] && ext_rows > 0u && c.dep == ext_k_eff) {
+      aom[an] = 1.0f;
+      ahc[an] = 0.0f;
+    } else {
+      const mtp_qdist *pq = NULL;
+      if (c.par == 0u) {
+        pq = &row_q[0];
+      } else if (abr[c.par] >= 0) {
+        const uint32_t pr = adep[c.par] - 1u;
+        if (pr < br_rows[abr[c.par]] && br_q[abr[c.par]][pr].n > 0u) pq = &br_q[abr[c.par]][pr];
+      } else if (aext[c.par] && ext_rows > 0u && adep[c.par] >= ext_k_eff) {
+        const uint32_t pr = adep[c.par] - ext_k_eff;
+        if (pr < ext_rows && ext_q[pr].n > 0u) pq = &ext_q[pr];
+      } else if (adep[c.par] < n_rows && row_q[adep[c.par]].n > 0u) {
+        pq = &row_q[adep[c.par]];
+      }
+      const float pm = pq ? (float)pq->q[0] : 0.5f;
+      float nom = aom[c.par] * (pm + (1.0f - pm) * off_dec);
+      if (nom < off_dec * 0.65f) nom = off_dec * 0.65f;
+      aom[an] = nom;
+      ahc[an] = ahc[c.par] + (use_v3_cal ? 0.50f : 1.0f) * ah[c.par];
+    }
+
+    if (c.rank + 1u < aclen[c.par] && nc < 64u)
+      cq[nc++] = (cpcand){anp[c.par] * ag[c.par][c.rank + 1u], c.par, c.dep, c.rank + 1u};
+
+    const mtp_qdist *nq = NULL;
+    if (c.dep < 15u) {
+      if (abr[an] >= 0) {
+        const uint32_t r = c.dep - 1u;
+        if (r < br_rows[abr[an]] && br_q[abr[an]][r].n > 0u) nq = &br_q[abr[an]][r];
+      } else if (aext[an] && ext_rows > 0u && c.dep >= ext_k_eff) {
+        const uint32_t r = c.dep - ext_k_eff;
+        if (r < ext_rows && ext_q[r].n > 0u) nq = &ext_q[r];
+      } else if (c.dep < n_rows && row_q[c.dep].n > 0u) {
+        nq = &row_q[c.dep];
+      }
+    }
+    if (nq) {
+      aclen[an] = (uint8_t)dd_cond_gains(nq->q, nq->n, ahc[an], sig_cal, aom[an], 0,
+                                         sib_deep, use_v3_cal, max_b, ag[an], &ah[an]);
+      if (aclen[an] > 0u && nc < 64u) cq[nc++] = (cpcand){anp[an] * ag[an][0], an, c.dep + 1u, 0u};
+    }
+    an++;
+  }
+
+  if (!vc || an <= 1u + n_commit) return an;
+  float e = 0.0f;
+  for (uint32_t j = 1u; j <= n_commit; j++) e += anp[j];
+  float best = (1.0f + e) / (td_eff + vc[n_commit]);
+  uint32_t bn = 1u + n_commit;
+  for (uint32_t i = n_commit + 1u; i < an; i++) {
+    e += anp[i];
+    const float r = (1.0f + e) / (td_eff + vc[i]);
+    if (r > best) best = r, bn = i + 1u;
+  }
+  return bn;
 }
 
 /* Compute exact filtered top-1 token and probability for a unary top-K row (matches EXPAND_FROM_ROW). */
@@ -1688,27 +1990,36 @@ static int dd_row_top1(const float *ru, const uint32_t *rc, uint32_t K, uint32_t
  *           shifted pos = P + k ([d_k, M..M], IE_DF_EXT_SHIFT=1), extending up to depth 15 inside
  *           the trained block_size=8 horizon.
  * - Mode 4: Adaptive Hybrid (Mode 1/2 when p0_top1 < cond_pmax; else Mode 3 when p_chain >= ext_pmin).
- * 100% lossless for both greedy and Sequoia without-replacement sampling (each conditioned branch
- * populates its own exact q_out[i] = q^(b)_{d-1} with zero target-logit peeking). */
+ * - Batched multi-branch (IE_DF_COND_BATCH=1 default): packs n_br in {2, 3} branches (e.g. {8, 8}
+ *   or {6, 5, 5}, sum <= 16) into ONE DFlash2 pass via b->df_batch_cfg + ONE top-K readback.
+ * 100% mathematically lossless for both greedy and Sequoia without-replacement sampling (causal
+ * zero-eviction planner guarantees each drawn child's inclusion is independent of its own draw,
+ * with exact per-branch normalized q_out[i] and zero target-logit peeking). */
 static uint32_t dd_tree_cond(backend *b, const model *m, const graph *g, uint32_t P,
                              const float *uv, const uint32_t *ci, uint32_t K, uint32_t rows,
                              uint32_t B, float pmin, uint32_t tP, uint32_t *tok, uint8_t *par,
                              const float *vc, float td, const sampler *sp, uint32_t V, int rej_on,
                              uint64_t *drng, mtp_qdist *q_out, float *ea_out) {
   static int cond_mode_env = -1, cond_br_env = -1, cond_len_env = -1, cond_inblk_env = -1;
-  static int ext_k_env = -1, ext_shift_env = -1;
+  static int cond_batch_env = -1, tree_cal_env = -2, ext_k_env = -1, ext_shift_env = -1;
   static int stoch_env = -1, maxb_env = -1, surp_env = -1, dbg_left = -1;
-  static float cond_pmax_env = -2.0f, cond_pmin_env = -2.0f, cond_td_env = -2.0f, ext_pmin_env = -2.0f;
-  static float utemp_env = -2.0f, stemp_env = -2.0f, tscale_env = -2.0f, sigma_env = -2.0f;
+  static float cond_pmax_env = -2.0f, cond_pmin_env = -2.0f, cond_rem3_env = -2.0f;
+  static float cond_td_env = -2.0f, ext_pmin_env = -2.0f;
+  static float utemp_env = -2.0f, stemp_env = -2.0f, tscale_env = -2.0f;
+  static float sigma_env = -2.0f, off_env = -2.0f, sib_env = -2.0f;
+  static int sigma_explicit = 0;
   {
     static uint64_t _ie_ep = 0;
     if (_ie_ep != ie_env_epoch) {
       _ie_ep = ie_env_epoch;
       cond_mode_env = -1; cond_br_env = -1; cond_len_env = -1; cond_inblk_env = -1;
-      ext_k_env = -1; ext_shift_env = -1;
+      cond_batch_env = -1; tree_cal_env = -2; ext_k_env = -1; ext_shift_env = -1;
       stoch_env = -1; maxb_env = -1; surp_env = -1; dbg_left = -1;
-      cond_pmax_env = -2.0f; cond_pmin_env = -2.0f; cond_td_env = -2.0f; ext_pmin_env = -2.0f;
-      utemp_env = -2.0f; stemp_env = -2.0f; tscale_env = -2.0f; sigma_env = -2.0f;
+      cond_pmax_env = -2.0f; cond_pmin_env = -2.0f; cond_rem3_env = -2.0f;
+      cond_td_env = -2.0f; ext_pmin_env = -2.0f;
+      utemp_env = -2.0f; stemp_env = -2.0f; tscale_env = -2.0f;
+      sigma_env = -2.0f; off_env = -2.0f; sib_env = -2.0f;
+      sigma_explicit = 0;
     }
   }
   if (cond_mode_env < 0) {
@@ -1716,6 +2027,15 @@ static uint32_t dd_tree_cond(backend *b, const model *m, const graph *g, uint32_
     cond_mode_env = (e && *e) ? atoi(e) : 0;
     if (cond_mode_env < 0 || cond_mode_env > 4) cond_mode_env = 0;
   }
+  if (cond_batch_env < 0) {
+    const char *e = getenv("IE_DF_COND_BATCH");
+    cond_batch_env = (e && *e) ? (atoi(e) != 0) : 1; /* default 1: batch n_br >= 2 into 1 DFlash2 pass */
+  }
+  if (tree_cal_env < -1) {
+    const char *e = getenv("IE_TREE_CAL");
+    tree_cal_env = (e && *e) ? (atoi(e) > 0 ? 1 : 0) : -1; /* default auto: 1 for Qwen4, 0 for other arches */
+  }
+  const int tree_cal_on = tree_cal_env >= 0 ? tree_cal_env : (m->arch == ARCH_QWEN4 ? 1 : 0);
   if (cond_br_env < 0) {
     const char *e = getenv("IE_DF_COND_BR");
     cond_br_env = (e && *e) ? atoi(e) : 2;
@@ -1744,7 +2064,8 @@ static uint32_t dd_tree_cond(backend *b, const model *m, const graph *g, uint32_
   }
   if (cond_pmax_env < -1.0f) {
     const char *e = getenv("IE_DF_COND_PMAX");
-    cond_pmax_env = (e && *e) ? (float)atof(e) : (cond_mode_env == 4 ? 0.75f : 0.90f);
+    /* Mode 4 default 0.85f (independent of IE_DF_COND_BATCH for clean batch/seq parity). */
+    cond_pmax_env = (e && *e) ? (float)atof(e) : (cond_mode_env == 4 ? 0.85f : 0.90f);
     if (cond_pmax_env < 0.0f) cond_pmax_env = 0.0f;
     if (cond_pmax_env > 1.01f) cond_pmax_env = 1.01f;
   }
@@ -1753,9 +2074,17 @@ static uint32_t dd_tree_cond(backend *b, const model *m, const graph *g, uint32_
     cond_pmin_env = (e && *e) ? (float)atof(e) : 0.08f;
     if (cond_pmin_env < 0.0f) cond_pmin_env = 0.0f;
   }
+  if (cond_rem3_env < -1.0f) {
+    const char *e = getenv("IE_DF_COND_REM3");
+    cond_rem3_env = (e && *e) ? (float)atof(e) : 0.18f;
+    if (cond_rem3_env < 0.0f) cond_rem3_env = 0.0f;
+  }
   if (cond_td_env < -1.0f) {
     const char *e = getenv("IE_DF_COND_TD");
-    cond_td_env = (e && *e) ? (float)atof(e) : 1.5f;
+    const int df_q4k = m && m->df && m->df->n_layer > 0u &&
+                       ((m->df->l[0].wqkv.rows ? m->df->l[0].wqkv.kind : m->df->l[0].wq.kind) == MAT_Q4K ||
+                        (m->df_head.rows && m->df_head.kind == MAT_Q4K));
+    cond_td_env = (e && *e) ? (float)atof(e) : (df_q4k ? 1.45f : 1.5f);
     if (cond_td_env < 0.0f) cond_td_env = 0.0f;
   }
   if (ext_pmin_env < -1.0f) {
@@ -1793,8 +2122,21 @@ static uint32_t dd_tree_cond(backend *b, const model *m, const graph *g, uint32_
   }
   if (sigma_env < -1.0f) {
     const char *sg = getenv("IE_TREE_SIGMA");
-    sigma_env = (sg && *sg) ? (float)atof(sg) : 0.85f;
+    sigma_explicit = (sg && *sg) ? 1 : 0;
+    sigma_env = sigma_explicit ? (float)atof(sg) : 0.85f;
     if (!(sigma_env > 0.0f)) sigma_env = 0.85f;
+  }
+  if (off_env < -1.0f) {
+    const char *e = getenv("IE_TREE_OFF_MULT");
+    off_env = (e && *e) ? (float)atof(e) : 0.38f;
+    if (off_env < 0.05f) off_env = 0.05f;
+    if (off_env > 1.0f) off_env = 1.0f;
+  }
+  if (sib_env < -1.0f) {
+    const char *e = getenv("IE_TREE_SIB_DEEP");
+    sib_env = (e && *e) ? (float)atof(e) : 0.40f;
+    if (sib_env < 0.0f) sib_env = 0.0f;
+    if (sib_env > 1.0f) sib_env = 1.0f;
   }
   if (dbg_left < 0) dbg_left = (getenv("IE_TREE_DEBUG") && getenv("IE_TREE_DEBUG")[0] != '0') ? 12 : 0;
 
@@ -1811,27 +2153,403 @@ static uint32_t dd_tree_cond(backend *b, const model *m, const graph *g, uint32_
   const uint32_t M_lim = K < 16u ? K : 16u;
   const uint32_t max_b = (uint32_t)maxb_env;
   const int use_stoch = (!greedy && rej_on && stoch_env > 0 && drng != NULL && q_out != NULL);
+  const int use_v3_cal = (use_stoch && tree_cal_on);
+  const float sig_cal = (use_v3_cal && !sigma_explicit) ? 1.0f : sigma_env;
   const float eff_temp = greedy
                              ? (utemp_env > 0.0f ? utemp_env : 1.0f)
                              : (stemp_env > 0.0f ? stemp_env : (sp->temp * tscale_env));
   const float inv_t = 1.0f / (eff_temp > 1e-4f ? eff_temp : 1e-4f);
   const float top_p_eff = (!greedy && sp) ? sp->top_p : 1.0f;
 
-  float cgain[16][16], cqself[16][16], ch_node[16] = {0.0f};
-  uint32_t ctok_u[16][16], cmode[16] = {0u};
+  /* ---- Provably 100% lossless causal path for Sequoia without-replacement sampling (temp > 0) ---- */
+  if (use_stoch) {
+    tok[0] = tP; par[0] = 0u;
+    const uint32_t n_rows = rows < 15u ? rows : 15u;
+    mtp_qdist row_q[16];
+    for (uint32_t j = 0u; j < n_rows; j++)
+      dd_row_dist(uv + (size_t)j * K, ci + (size_t)j * K, K, lim, sk_cap, inv_t, top_p_eff, &row_q[j]);
+    if (row_q[0].n == 0u) {
+      if (ea_out) *ea_out = 1.0f;
+      return 1u;
+    }
+    const float p0_top1 = (float)row_q[0].q[0];
+    const int want_branch = (cond_mode_env == 1 || cond_mode_env == 2 || cond_mode_env == 4) &&
+                            B > 1u && (p0_top1 < cond_pmax_env || rows <= 1u);
+    const int inblk_br = (cond_mode_env == 2) || (cond_mode_env == 4 && cond_inblk_env);
+
+    /* Phase A (draw-independent): check whether z_0 enters the tree before inspecting any draw. */
+    const float off_A = want_branch ? 1.0f : off_env;
+    const float td_A = want_branch ? (td + cond_td_env) : td;
+    const uint32_t bn_A = dd_v3_plan_bn(row_q, n_rows, 0, 1.0f, 0.0f,
+                                        B, pmin, vc, td_A, sig_cal, off_A, sib_env, max_b);
+    if (bn_A <= 1u) {
+      if (ea_out) *ea_out = 1.0f;
+      return 1u;
+    }
+
+    float cgain[16][16], cqself[16][16], ch_node[16] = {0.0f};
+    uint32_t ctok_u[16][16], cmode[16] = {0u};
+    uint8_t clen[16] = {0}, cstoch_avail[16] = {0};
+    mtp_qdist node_q[16];
+    memset(node_q, 0, sizeof node_q);
+
+    node_q[0] = row_q[0];
+    const uint32_t qn0 = node_q[0].n <= QDIST_MAX ? node_q[0].n : QDIST_MAX;
+    const uint32_t ng0 = dd_cond_gains(node_q[0].q, qn0, 0.0f, sig_cal, 1.0f, 1,
+                                       sib_env, use_v3_cal, max_b, cgain[0], &ch_node[0]);
+    if (ng0 == 0u) {
+      if (ea_out) *ea_out = 1.0f;
+      return 1u;
+    }
+
+    /* Phase B1: causal sequential without-replacement commitment of root children 0..n_commit-1.
+     * Every decision to commit slot r uses ONLY Pass 1 + already-committed draws z_0..z_{r-1}. */
+    double qw0[QDIST_MAX], qrem0 = 1.0;
+    for (uint32_t a = 0u; a < qn0; a++) qw0[a] = node_q[0].q[a];
+    cmode[0] = node_q[0].id[0];
+    const uint32_t mdraw0 = (stoch_env == 1) ? (qn0 < max_b ? qn0 : max_b) : 1u;
+
+    /* Draw z_0 (unconditionally committed since bn_A >= 2). */
+    const uint32_t pick0 = dd_q_draw_rem(qw0, qn0, qrem0, drng);
+    ctok_u[0][0] = node_q[0].id[pick0];
+    cqself[0][0] = (float)node_q[0].q[pick0];
+    qrem0 -= qw0[pick0];
+    qw0[pick0] = 0.0;
+    uint32_t m0 = 1u, st0 = 1u, n_commit = 1u;
+
+    float uv_br[3][14u * 64u];
+    uint32_t ci_br[3][14u * 64u];
+    mtp_qdist br_q[3][14];
+    uint32_t br_tok[3] = {0u, 0u, 0u}, br_rows[3] = {0u, 0u, 0u}, n_br = 0u;
+
+    float uv_ext[14u * 64u];
+    uint32_t ci_ext[14u * 64u];
+    mtp_qdist ext_q[14];
+    uint32_t d_ext[16] = {0u}, ext_k_eff = 0u, ext_rows = 0u;
+    float p_chain = 0.0f;
+    uint32_t n_extra = 0u;
+    int used_batch = 0;
+
+    if (want_branch) {
+      uint32_t br_cap = (uint32_t)cond_br_env;
+      if (br_cap > ng0) br_cap = ng0;
+      if (br_cap > qn0) br_cap = qn0;
+      if (br_cap > B) br_cap = B;
+      if (br_cap > 3u) br_cap = 3u;
+      /* Respect Pass-1 graph/context branch capacity before committing extra root branches. */
+      uint32_t tmp_bl[3];
+      const uint32_t pos2_chk = inblk_br ? P : (P + 1u);
+      const uint32_t fit_cap = dd_cond_plan_br_lens(br_cap, (uint32_t)cond_len_env, B, inblk_br, pos2_chk, g, tmp_bl);
+      if (fit_cap < br_cap) br_cap = fit_cap;
+
+      /* Causally commit branch 1 (if remaining mass >= cond_pmin_env) and branch 2 (>= cond_rem3_env). */
+      for (uint32_t r = 1u; r < br_cap && qrem0 > 1e-12; r++) {
+        const float rem_thr = (r == 1u) ? cond_pmin_env : cond_rem3_env;
+        if ((float)qrem0 < rem_thr) break;
+        uint32_t pick = 0u;
+        if (r < mdraw0) {
+          pick = dd_q_draw_rem(qw0, qn0, qrem0, drng);
+          st0++;
+        } else {
+          for (uint32_t a = 0u; a < qn0; a++)
+            if (qw0[a] > 0.0) { pick = a; break; }
+        }
+        ctok_u[0][m0] = node_q[0].id[pick];
+        cqself[0][m0] = (float)node_q[0].q[pick];
+        qrem0 -= qw0[pick];
+        qw0[pick] = 0.0;
+        m0++;
+        n_commit++;
+      }
+    }
+
+    /* Finish drawing remaining (uncommitted) root children for Phase C priority competition. */
+    while (m0 < mdraw0 && qrem0 > 1e-12) {
+      const uint32_t pick = dd_q_draw_rem(qw0, qn0, qrem0, drng);
+      ctok_u[0][m0] = node_q[0].id[pick];
+      cqself[0][m0] = (float)node_q[0].q[pick];
+      qrem0 -= qw0[pick];
+      qw0[pick] = 0.0;
+      m0++;
+      st0++;
+    }
+    cstoch_avail[0] = (uint8_t)st0;
+    for (uint32_t a = 0u; a < qn0 && m0 < max_b; a++) {
+      if (qw0[a] > 0.0) {
+        ctok_u[0][m0] = node_q[0].id[a];
+        cqself[0][m0] = (float)node_q[0].q[a];
+        m0++;
+      }
+    }
+    clen[0] = (uint8_t)(m0 < ng0 ? m0 : ng0);
+
+    /* Phase B2: Execute conditioned multi-branch pass (batched when n_commit >= 2) OR Mode 3 extension. */
+    if (want_branch && n_commit >= 1u) {
+      uint32_t cand_tok[3];
+      for (uint32_t r = 0u; r < n_commit; r++) cand_tok[r] = ctok_u[0][r];
+      n_br = dd_cond_exec_branches(b, m, g, tP, P, B, inblk_br, (uint32_t)cond_len_env, cond_batch_env,
+                                   K, cand_tok, n_commit, uv_br, ci_br, br_tok, br_rows, &n_extra, &used_batch);
+      for (uint32_t br = 0u; br < n_br; br++) {
+        for (uint32_t r = 0u; r < br_rows[br] && r < 14u; r++)
+          dd_row_dist(uv_br[br] + (size_t)r * K, ci_br[br] + (size_t)r * K, K, lim, sk_cap, inv_t, top_p_eff, &br_q[br][r]);
+      }
+    } else if ((cond_mode_env == 3 || cond_mode_env == 4) && B > 2u) {
+      uint32_t max_k = ext_k_env > 0 ? (uint32_t)ext_k_env : 7u;
+      if (max_k > n_rows) max_k = n_rows;
+      if (max_k > 10u) max_k = 10u;
+      float p_row[16];
+      uint32_t ok_k = 0u;
+      for (uint32_t j = 0u; j < max_k; j++) {
+        if (row_q[j].n == 0u) break;
+        d_ext[j + 1u] = row_q[j].id[0];
+        p_row[j] = (float)row_q[j].q[0];
+        ok_k = j + 1u;
+      }
+      /* Check alignment ONLY against already-committed z_0 (zero uncommitted draws inspected). */
+      if (ok_k >= 1u && ctok_u[0][0] == d_ext[1]) {
+        if (ext_k_env > 0) {
+          if (ok_k >= (uint32_t)ext_k_env && B > (uint32_t)ext_k_env) {
+            float pc = 1.0f;
+            for (uint32_t j = 0u; j < (uint32_t)ext_k_env; j++) pc *= p_row[j];
+            p_chain = pc;
+            if (pc >= ext_pmin_env) ext_k_eff = (uint32_t)ext_k_env;
+          }
+        } else {
+          float pc = 1.0f;
+          uint32_t best_k = 0u;
+          for (uint32_t j = 0u; j < ok_k && j < 7u; j++) {
+            pc *= p_row[j];
+            if (p_row[j] < 0.55f || pc < ext_pmin_env) break;
+            best_k = j + 1u;
+            p_chain = pc;
+          }
+          if (best_k >= 3u && B > best_k) ext_k_eff = best_k;
+        }
+      }
+      if (ext_k_eff > 0u && B > ext_k_eff) {
+        uint32_t want_ext = B - ext_k_eff;
+        if (want_ext > 7u) want_ext = 7u;
+        uint32_t bt2[16], pos2, B2, r0, n_ext;
+        if (ext_shift_env) {
+          pos2 = P + ext_k_eff;
+          B2 = 1u + want_ext;
+          if (ext_k_eff + B2 > 16u) B2 = 16u > ext_k_eff ? 16u - ext_k_eff : 0u;
+          if (B2 > g->T) B2 = g->T;
+          if (pos2 + B2 > g->n_ctx) B2 = g->n_ctx > pos2 ? g->n_ctx - pos2 : 0u;
+          r0 = 1u;
+          n_ext = B2 > 1u ? B2 - 1u : 0u;
+          bt2[0] = d_ext[ext_k_eff];
+          for (uint32_t j = 1u; j < B2; j++) bt2[j] = df->mask;
+        } else {
+          pos2 = P;
+          B2 = ext_k_eff + 1u + want_ext;
+          if (B2 > 16u) B2 = 16u;
+          if (B2 > g->T) B2 = g->T;
+          if (pos2 + B2 > g->n_ctx) B2 = g->n_ctx > pos2 ? g->n_ctx - pos2 : 0u;
+          r0 = ext_k_eff + 1u;
+          n_ext = B2 > r0 ? B2 - r0 : 0u;
+          bt2[0] = tP;
+          for (uint32_t j = 1u; j <= ext_k_eff; j++) bt2[j] = d_ext[j];
+          for (uint32_t j = r0; j < B2; j++) bt2[j] = df->mask;
+        }
+        if (n_ext > 0u && dd_cond_run_pass(b, m, g, bt2, B2, pos2, r0, n_ext, K, uv_ext, ci_ext)) {
+          ext_rows = n_ext;
+          n_extra = 1u;
+          for (uint32_t r = 0u; r < ext_rows && r < 14u; r++)
+            dd_row_dist(uv_ext + (size_t)r * K, ci_ext + (size_t)r * K, K, lim, sk_cap, inv_t, top_p_eff, &ext_q[r]);
+        }
+      }
+    }
+
+    /* Map branch index per committed root child (handles partial sequential failure cleanly). */
+    int8_t c_br_idx[3] = {-1, -1, -1};
+    float c_om[3], c_hc[3];
+    for (uint32_t r = 0u; r < n_commit; r++) {
+      for (uint32_t br = 0u; br < n_br; br++) {
+        if (br_tok[br] == ctok_u[0][r]) {
+          c_br_idx[r] = (int8_t)br;
+          break;
+        }
+      }
+      if (c_br_idx[r] >= 0) {
+        c_om[r] = 1.0f;
+        c_hc[r] = 0.0f;
+      } else {
+        const int on_m = (ctok_u[0][r] == cmode[0]);
+        const float qcl = cqself[0][r] > 0.02f ? cqself[0][r] : 0.02f;
+        c_om[r] = on_m ? 1.0f : off_env;
+        c_hc[r] = use_v3_cal ? (-logf(qcl) * (on_m ? 0.45f : 0.85f)) : ch_node[0];
+      }
+    }
+
+    /* Phase B3: causal target tree size bn_B >= 1 + n_commit (zero uncommitted draws inspected). */
+    const float td_eff = td + (float)n_extra * cond_td_env;
+    const int ext_active = (ext_rows > 0u && ctok_u[0][0] == d_ext[1]);
+    const uint32_t bn_B = dd_cond_plan_bn(row_q, n_rows, n_commit, c_br_idx, c_om, c_hc,
+                                          (const mtp_qdist (*)[14])br_q, br_rows,
+                                          ext_q, ext_rows, ext_k_eff, ext_active,
+                                          B, pmin, vc, td_eff, use_v3_cal, sig_cal, off_env, sib_env, max_b);
+
+    /* Phase C: causal best-first fill up to bn_B nodes (never evicting any committed/drawn node). */
+    typedef struct { float p; uint32_t par, dep, rank; uint32_t tok; } cscand;
+    cscand cq[64];
+    uint32_t nc = 0u, n = 1u + n_commit;
+    uint32_t ndep[16], nrank[16], npar[16], ntok[16];
+    uint8_t noff[16], on_ext[16];
+    int8_t nbranch[16];
+    float np[16], nhcum[16];
+
+    np[0] = 1.0f; nhcum[0] = 0.0f; ndep[0] = 0u; nrank[0] = 0u; npar[0] = 0u; ntok[0] = tP;
+    noff[0] = 0u; nbranch[0] = -1; on_ext[0] = ext_active ? 1u : 0u;
+
+    for (uint32_t r = 0u; r < n_commit; r++) {
+      const uint32_t u = 1u + r;
+      np[u] = cgain[0][r]; nhcum[u] = c_hc[r]; ndep[u] = 1u; nrank[u] = r; npar[u] = 0u; ntok[u] = ctok_u[0][r];
+      nbranch[u] = c_br_idx[r];
+      noff[u] = (nbranch[u] >= 0 || ntok[u] == cmode[0]) ? 0u : 1u;
+      on_ext[u] = (ext_active && r == 0u) ? 1u : 0u;
+
+      const mtp_qdist *nq = NULL;
+      if (nbranch[u] >= 0) {
+        const uint32_t br = (uint32_t)nbranch[u];
+        if (br_rows[br] > 0u && br_q[br][0].n > 0u) nq = &br_q[br][0];
+      } else if (on_ext[u] && ext_rows > 0u && ext_k_eff == 1u && ext_q[0].n > 0u) {
+        nq = &ext_q[0];
+      } else if (n_rows > 1u && row_q[1].n > 0u) {
+        nq = &row_q[1];
+      }
+      if (nq) {
+        node_q[u] = *nq;
+        const uint32_t mu = dd_draw_row_children(&node_q[u], max_b, stoch_env, drng,
+                                                 ctok_u[u], cqself[u], &cmode[u], &cstoch_avail[u]);
+        const uint32_t ngu = dd_cond_gains(node_q[u].q, node_q[u].n, nhcum[u], sig_cal, c_om[r], 0,
+                                           sib_env, use_v3_cal, max_b, cgain[u], &ch_node[u]);
+        clen[u] = (uint8_t)(mu < ngu ? mu : ngu);
+        if (clen[u] > 0u && nc < 64u)
+          cq[nc++] = (cscand){np[u] * cgain[u][0], u, 2u, 0u, ctok_u[u][0]};
+      }
+    }
+    if (clen[0] > n_commit && nc < 64u)
+      cq[nc++] = (cscand){np[0] * cgain[0][n_commit], 0u, 1u, n_commit, ctok_u[0][n_commit]};
+
+    while (nc > 0u && n < bn_B && n <= B && n < 16u) {
+      uint32_t bi = 0u;
+      for (uint32_t i = 1u; i < nc; i++)
+        if (cq[i].p > cq[bi].p) bi = i;
+      const cscand c = cq[bi];
+      cq[bi] = cq[--nc];
+      if (c.p < pmin) break;
+      np[n] = c.p; npar[n] = c.par; ndep[n] = c.dep; nrank[n] = c.rank; ntok[n] = c.tok;
+      nbranch[n] = (c.par == 0u) ? -1 : nbranch[c.par];
+      on_ext[n] = (c.par != 0u && on_ext[c.par] && (c.dep > ext_k_eff || c.tok == d_ext[c.dep])) ? 1u : 0u;
+
+      if (ext_rows > 0u && on_ext[n] && c.dep == ext_k_eff) {
+        noff[n] = 0u;
+        nhcum[n] = 0.0f;
+      } else {
+        const int on_m = (c.tok == cmode[c.par]);
+        noff[n] = (c.par == 0u && on_m) ? 0u : (on_m ? noff[c.par] : (uint8_t)(noff[c.par] + 1u));
+        if (use_v3_cal) {
+          const float qsv = cqself[c.par][c.rank] > 0.02f ? cqself[c.par][c.rank] : 0.02f;
+          nhcum[n] = nhcum[c.par] + (-logf(qsv) * (on_m ? 0.45f : 0.85f));
+        } else {
+          const int surp_eff = (surp_env == 3) ? ((sp && sp->temp >= 0.95f) ? 1 : 0) : surp_env;
+          if (surp_eff > 0) {
+            const float qsv = cqself[c.par][c.rank] > 0.02f ? cqself[c.par][c.rank] : 0.02f;
+            float s_add = -logf(qsv);
+            if (on_m) s_add *= 0.55f;
+            nhcum[n] = nhcum[c.par] + (surp_eff == 2 ? (0.35f * ch_node[c.par] + 0.65f * s_add) : s_add);
+          } else {
+            nhcum[n] = nhcum[c.par] + ch_node[c.par];
+          }
+        }
+      }
+
+      if (c.rank + 1u < clen[c.par] && nc < 64u) {
+        const uint32_t nr = c.rank + 1u;
+        cq[nc++] = (cscand){np[c.par] * cgain[c.par][nr], c.par, c.dep, nr, ctok_u[c.par][nr]};
+      }
+
+      const mtp_qdist *nq = NULL;
+      if (c.dep < 15u) {
+        if (nbranch[n] >= 0) {
+          const uint32_t br = (uint32_t)nbranch[n];
+          const uint32_t r = c.dep - 1u;
+          if (r < br_rows[br] && br_q[br][r].n > 0u) nq = &br_q[br][r];
+        } else if (ext_rows > 0u && on_ext[n] && c.dep >= ext_k_eff) {
+          const uint32_t r = c.dep - ext_k_eff;
+          if (r < ext_rows && ext_q[r].n > 0u) nq = &ext_q[r];
+        } else if (c.dep < n_rows && row_q[c.dep].n > 0u) {
+          nq = &row_q[c.dep];
+        }
+      }
+      if (nq) {
+        node_q[n] = *nq;
+        const float om = (noff[n] == 0u) ? 1.0f : (noff[n] == 1u ? off_env : off_env * 0.65f);
+        const uint32_t mn = dd_draw_row_children(&node_q[n], max_b, stoch_env, drng,
+                                                 ctok_u[n], cqself[n], &cmode[n], &cstoch_avail[n]);
+        const uint32_t ngn = dd_cond_gains(node_q[n].q, node_q[n].n, nhcum[n], sig_cal, om, 0,
+                                           sib_env, use_v3_cal, max_b, cgain[n], &ch_node[n]);
+        clen[n] = (uint8_t)(mn < ngn ? mn : ngn);
+        if (clen[n] > 0u && nc < 64u)
+          cq[nc++] = (cscand){np[n] * cgain[n][0], n, c.dep + 1u, 0u, ctok_u[n][0]};
+      }
+      n++;
+    }
+
+    /* Depth-first layout (rank-0 first -> exact ascending Sequoia without-replacement order). */
+    uint32_t order[16], no = 0u, stk[16], ns = 0u, idx[16];
+    stk[ns++] = 0u;
+    while (ns) {
+      const uint32_t x = stk[--ns];
+      idx[x] = no; order[no++] = x;
+      for (uint32_t r = 16u; r-- > 0u;)
+        for (uint32_t y = 1u; y < n; y++)
+          if (npar[y] == x && nrank[y] == r && ns < 16u) stk[ns++] = y;
+    }
+    uint8_t kept_ch[16] = {0};
+    for (uint32_t y = 1u; y < n; y++) kept_ch[npar[y]]++;
+    for (uint32_t i = 0u; i < no; i++) {
+      const uint32_t x = order[i];
+      tok[i] = ntok[x];
+      par[i] = (uint8_t)(x ? idx[npar[x]] : 0u);
+      if (node_q[x].n > 0u && kept_ch[x] > 0u && cstoch_avail[x] > 0u) {
+        q_out[i] = node_q[x];
+        const uint8_t ks = kept_ch[x] < cstoch_avail[x] ? kept_ch[x] : cstoch_avail[x];
+        q_out[i].n_stoch = ks;
+      }
+    }
+    float ea_tot = 1.0f;
+    for (uint32_t i = 1u; i < no; i++) ea_tot += np[order[i]];
+    if (ea_out) *ea_out = ea_tot;
+    if (dbg_left > 0) {
+      dbg_left--;
+      int ch = 1;
+      for (uint32_t i = 1u; i < no; i++)
+        if (par[i] != i - 1u) ch = 0;
+      fprintf(stderr, "dd_tree_cond: mode=%d batch=%d cal=%d extra=%u br=%u/%u ext=%u(k=%u) p0=%.2f pc=%.2f bn=%u/%u n=%u chain=%d stoch=%d T=%.2f E[AL]=%.2f nodes:",
+              cond_mode_env, used_batch, use_v3_cal, n_extra, n_br, n_commit, ext_rows, ext_k_eff,
+              p0_top1, p_chain, bn_A, bn_B, no, ch, stoch_env, eff_temp, ea_tot);
+      for (uint32_t i = 1u; i < no; i++)
+        fprintf(stderr, " [%u:p%u/d%u/b%d/%.2f]", i, par[i], ndep[order[i]], (int)nbranch[order[i]], np[order[i]]);
+      fprintf(stderr, "\n");
+    }
+    return no;
+  }
+
+  /* ---- Greedy / deterministic path (temp <= 0 or rej_on == 0 or stoch_env == 0) ---- */
+  float cgain[16][16], cqself[16][16];
+  uint32_t ctok_u[16][16];
   uint8_t clen[16] = {0};
-  uint8_t cstoch_avail[16] = {0};
-  mtp_qdist node_q[16];
-  memset(node_q, 0, sizeof node_q);
 
   typedef struct { float p; uint32_t par, dep, rank; uint32_t tok; } ccand;
   ccand cq[64];
   uint32_t nc = 0u, n = 1u;
   uint32_t ndep[16], nrank[16], npar[16], ntok[16];
-  float np[16], nhcum[16];
+  float np[16];
   int8_t nbranch[16];
   uint8_t on_ext[16];
-  np[0] = 1.0f; nhcum[0] = 0.0f; ndep[0] = 0u; nrank[0] = 0u; npar[0] = 0u; ntok[0] = tP;
+  np[0] = 1.0f; ndep[0] = 0u; nrank[0] = 0u; npar[0] = 0u; ntok[0] = tP;
   nbranch[0] = -1; on_ext[0] = 1u;
 
   double probs_d[64];
@@ -1879,47 +2597,13 @@ static uint32_t dd_tree_cond(backend *b, const model *m, const graph *g, uint32_
         if (_z > 0.0 && isfinite(_z)) { \
           const double _iz = 1.0 / _z; \
           for (uint32_t _a = 0u; _a < _keep; _a++) probs_d[_a] *= _iz; \
-          if (use_stoch) { \
-            const uint32_t _qn = _keep <= QDIST_MAX ? _keep : QDIST_MAX; \
-            double _qsum = 0.0; \
-            for (uint32_t _a = 0u; _a < _qn; _a++) _qsum += probs_d[_a]; \
-            const double _iq = _qsum > 0.0 ? 1.0 / _qsum : 0.0; \
-            node_q[_u].n = (uint8_t)_qn; \
-            node_q[_u].n_stoch = 0u; \
-            for (uint32_t _a = 0u; _a < _qn; _a++) { \
-              node_q[_u].id[_a] = _cj[_uord[_a]]; \
-              node_q[_u].q[_a] = probs_d[_a] * _iq; \
-            } \
-            double _qw[QDIST_MAX], _qrem = 1.0; \
-            for (uint32_t _a = 0u; _a < _qn; _a++) _qw[_a] = node_q[_u].q[_a]; \
-            const uint32_t _mdraw = (stoch_env == 1) ? (_qn < max_b ? _qn : max_b) : 1u; \
-            uint32_t _m = 0u; \
-            cmode[_u] = node_q[_u].id[0]; \
-            for (uint32_t _r = 0u; _r < _mdraw && _qrem > 1e-12; _r++) { \
-              const uint32_t _pick = dd_q_draw_rem(_qw, _qn, _qrem, drng); \
-              cqself[_u][_m] = (float)node_q[_u].q[_pick]; \
-              ctok_u[_u][_m++] = node_q[_u].id[_pick]; \
-              _qrem -= _qw[_pick]; \
-              _qw[_pick] = 0.0; \
-            } \
-            cstoch_avail[_u] = (uint8_t)_m; \
-            for (uint32_t _a = 0u; _a < _qn && _m < max_b; _a++) { \
-              const uint32_t _tid = node_q[_u].id[_a]; \
-              int _dup = 0; \
-              for (uint32_t _d = 0u; _d < _m; _d++) if (ctok_u[_u][_d] == _tid) { _dup = 1; break; } \
-              if (!_dup) { cqself[_u][_m] = (float)node_q[_u].q[_a]; ctok_u[_u][_m++] = _tid; } \
-            } \
-            const uint32_t _ng = dd_est_sequoia_gains(node_q[_u].q, _qn, nhcum[_u], sigma_env, max_b, cgain[_u], &ch_node[_u]); \
-            clen[_u] = (uint8_t)(_m < _ng ? _m : _ng); \
-          } else { \
-            const uint32_t _m = _keep < M_lim ? _keep : M_lim; \
-            for (uint32_t _a = 0u; _a < _m; _a++) { \
-              ctok_u[_u][_a] = _cj[_uord[_a]]; \
-              cgain[_u][_a] = (float)probs_d[_a]; \
-              cqself[_u][_a] = (float)probs_d[_a]; \
-            } \
-            clen[_u] = (uint8_t)_m; \
+          const uint32_t _m = _keep < M_lim ? _keep : M_lim; \
+          for (uint32_t _a = 0u; _a < _m; _a++) { \
+            ctok_u[_u][_a] = _cj[_uord[_a]]; \
+            cgain[_u][_a] = (float)probs_d[_a]; \
+            cqself[_u][_a] = (float)probs_d[_a]; \
           } \
+          clen[_u] = (uint8_t)_m; \
           if (clen[_u] > 0u && nc < 64u) { \
             cq[nc++] = (ccand){np[_u] * cgain[_u][0], _u, _j + 1u, 0u, ctok_u[_u][0]}; \
           } \
@@ -1936,9 +2620,9 @@ static uint32_t dd_tree_cond(backend *b, const model *m, const graph *g, uint32_
     if (ea_out) *ea_out = 1.0f;
     return 1u;
   }
-  const float p0_top1 = use_stoch ? (float)node_q[0].q[0] : cgain[0][0];
+  const float p0_top1 = cgain[0][0];
 
-  /* Step 2: Conditioned extra DFlash2 passes (Branch Rollout OR 2-Stage Deep Extension) */
+  /* Step 2: Conditioned extra DFlash2 passes (Batched Branch Rollout OR 2-Stage Deep Extension) */
   float uv_br[3][14u * 64u];
   uint32_t ci_br[3][14u * 64u];
   uint32_t br_tok[3] = {0u, 0u, 0u}, br_rows[3] = {0u, 0u, 0u}, n_br = 0u;
@@ -1948,50 +2632,22 @@ static uint32_t dd_tree_cond(backend *b, const model *m, const graph *g, uint32_
   uint32_t d_ext[16] = {0u}, ext_k_eff = 0u, ext_rows = 0u;
   float p_chain = 0.0f;
   uint32_t n_extra = 0u;
+  int used_batch = 0;
 
   const int want_branch = (cond_mode_env == 1 || cond_mode_env == 2 || cond_mode_env == 4) &&
                           B > 1u && (p0_top1 < cond_pmax_env || rows <= 1u);
   const int inblk_br = (cond_mode_env == 2) || (cond_mode_env == 4 && cond_inblk_env);
 
   if (want_branch) {
-    for (uint32_t bi = 0u; bi < clen[0] && n_br < (uint32_t)cond_br_env; bi++) {
-      const uint32_t c_tok = ctok_u[0][bi];
+    uint32_t cand_tok[3], n_want = 0u;
+    for (uint32_t bi = 0u; bi < clen[0] && n_want < (uint32_t)cond_br_env; bi++) {
       const float q_c = cqself[0][bi];
       if (!(bi == 0u && rows <= 1u) && q_c < cond_pmin_env) continue;
-      uint32_t want_m = (n_br == 0u) ? (uint32_t)cond_len_env
-                                     : ((cond_len_env > 5) ? 5u : (uint32_t)cond_len_env);
-      if (want_m > B - 1u) want_m = B - 1u;
-      if (want_m > 14u) want_m = 14u;
-      uint32_t bt2[16];
-      uint32_t pos2, B2, r0, n_m;
-      if (inblk_br) {
-        pos2 = P;
-        B2 = 2u + want_m;
-        if (B2 > 16u) B2 = 16u;
-        if (B2 > g->T) B2 = g->T;
-        if (pos2 + B2 > g->n_ctx) B2 = g->n_ctx > pos2 ? g->n_ctx - pos2 : 0u;
-        r0 = 2u;
-        n_m = B2 > 2u ? B2 - 2u : 0u;
-        bt2[0] = tP;
-        bt2[1] = c_tok;
-        for (uint32_t j = 2u; j < B2; j++) bt2[j] = df->mask;
-      } else {
-        pos2 = P + 1u;
-        B2 = 1u + want_m;
-        if (B2 > 15u) B2 = 15u; /* guarantees pos2 + B2 <= P + 16 <= df_ring headroom */
-        if (B2 > g->T) B2 = g->T;
-        if (pos2 + B2 > g->n_ctx) B2 = g->n_ctx > pos2 ? g->n_ctx - pos2 : 0u;
-        r0 = 1u;
-        n_m = B2 > 1u ? B2 - 1u : 0u;
-        bt2[0] = c_tok;
-        for (uint32_t j = 1u; j < B2; j++) bt2[j] = df->mask;
-      }
-      if (n_m > 0u && dd_cond_run_pass(b, m, g, bt2, B2, pos2, r0, n_m, K, uv_br[n_br], ci_br[n_br])) {
-        br_tok[n_br] = c_tok;
-        br_rows[n_br] = n_m;
-        n_br++;
-        n_extra++;
-      }
+      cand_tok[n_want++] = ctok_u[0][bi];
+    }
+    if (n_want > 0u) {
+      n_br = dd_cond_exec_branches(b, m, g, tP, P, B, inblk_br, (uint32_t)cond_len_env, cond_batch_env,
+                                   K, cand_tok, n_want, uv_br, ci_br, br_tok, br_rows, &n_extra, &used_batch);
     }
   } else if ((cond_mode_env == 3 || cond_mode_env == 4) && B > 2u) {
     /* Evaluate Pass 1 deterministic top-1 chain for Stage 2 deep extension */
@@ -2006,31 +2662,27 @@ static uint32_t dd_tree_cond(backend *b, const model *m, const graph *g, uint32_
         break;
       ok_k = j + 1u;
     }
-    const int root_aligned = !use_stoch || (ok_k >= 1u && ctok_u[0][0] == d_ext[1]);
-    if (root_aligned) {
-      if (ext_k_env > 0) {
-        if (ok_k >= (uint32_t)ext_k_env && B > (uint32_t)ext_k_env) {
-          float pc = 1.0f;
-          for (uint32_t j = 0u; j < (uint32_t)ext_k_env; j++) pc *= p_row[j];
-          p_chain = pc;
-          if (pc >= ext_pmin_env) ext_k_eff = (uint32_t)ext_k_env;
-        }
-      } else {
-        /* Adaptive IE_DF_EXT_K=0: longest confident prefix k in [3..min(7, ok_k)] */
+    if (ext_k_env > 0) {
+      if (ok_k >= (uint32_t)ext_k_env && B > (uint32_t)ext_k_env) {
         float pc = 1.0f;
-        uint32_t best_k = 0u;
-        for (uint32_t j = 0u; j < ok_k && j < 7u; j++) {
-          pc *= p_row[j];
-          if (p_row[j] < 0.55f || pc < ext_pmin_env) break;
-          best_k = j + 1u;
-          p_chain = pc;
-        }
-        if (best_k >= 3u && B > best_k) ext_k_eff = best_k;
+        for (uint32_t j = 0u; j < (uint32_t)ext_k_env; j++) pc *= p_row[j];
+        p_chain = pc;
+        if (pc >= ext_pmin_env) ext_k_eff = (uint32_t)ext_k_env;
       }
+    } else {
+      float pc = 1.0f;
+      uint32_t best_k = 0u;
+      for (uint32_t j = 0u; j < ok_k && j < 7u; j++) {
+        pc *= p_row[j];
+        if (p_row[j] < 0.55f || pc < ext_pmin_env) break;
+        best_k = j + 1u;
+        p_chain = pc;
+      }
+      if (best_k >= 3u && B > best_k) ext_k_eff = best_k;
     }
     if (ext_k_eff > 0u && B > ext_k_eff) {
       uint32_t want_ext = B - ext_k_eff;
-      if (want_ext > 7u) want_ext = 7u; /* stay 100% inside trained block_size=8 */
+      if (want_ext > 7u) want_ext = 7u;
       uint32_t bt2[16];
       uint32_t pos2, B2, r0, n_ext;
       if (ext_shift_env) {
@@ -2082,20 +2734,6 @@ static uint32_t dd_tree_cond(backend *b, const model *m, const graph *g, uint32_
       on_ext[n] = (on_ext[c.par] && (c.dep > ext_k_eff || c.tok == d_ext[c.dep])) ? 1u : 0u;
     }
 
-    if ((c.par == 0u && nbranch[n] >= 0) || (ext_rows > 0u && on_ext[n] && c.dep == ext_k_eff)) {
-      nhcum[n] = 0.0f; /* ancestor uncertainty resolved by neural conditioning pass */
-    } else {
-      const int surp_eff = (surp_env == 3) ? ((sp && sp->temp >= 0.95f) ? 1 : 0) : surp_env;
-      if (use_stoch && surp_eff > 0) {
-        const float qsv = cqself[c.par][c.rank] > 0.02f ? cqself[c.par][c.rank] : 0.02f;
-        float s_add = -logf(qsv);
-        if (c.tok == cmode[c.par]) s_add *= 0.55f;
-        nhcum[n] = nhcum[c.par] + (surp_eff == 2 ? (0.35f * ch_node[c.par] + 0.65f * s_add) : s_add);
-      } else {
-        nhcum[n] = nhcum[c.par] + ch_node[c.par];
-      }
-    }
-
     if (c.rank + 1u < clen[c.par] && nc < 64u) {
       const uint32_t nr = c.rank + 1u;
       cq[nc++] = (ccand){np[c.par] * cgain[c.par][nr], c.par, c.dep, nr, ctok_u[c.par][nr]};
@@ -2138,7 +2776,402 @@ static uint32_t dd_tree_cond(backend *b, const model *m, const graph *g, uint32_
     n = bn;
   }
 
-  /* Step 5: Depth-first layout (rank-0 first -> exact ascending Sequoia order) */
+  /* Step 5: Depth-first layout (rank-0 first) */
+  uint32_t order[16], no = 0u, stk[16], ns = 0u, idx[16];
+  stk[ns++] = 0u;
+  while (ns) {
+    const uint32_t x = stk[--ns];
+    idx[x] = no; order[no++] = x;
+    for (uint32_t r = 16u; r-- > 0u;)
+      for (uint32_t y = 1u; y < n; y++)
+        if (npar[y] == x && nrank[y] == r && ns < 16u) stk[ns++] = y;
+  }
+  for (uint32_t i = 0u; i < no; i++) {
+    const uint32_t x = order[i];
+    tok[i] = ntok[x];
+    par[i] = (uint8_t)(x ? idx[npar[x]] : 0u);
+  }
+  float ea_tot = 1.0f;
+  for (uint32_t i = 1u; i < no; i++) ea_tot += np[order[i]];
+  if (ea_out) *ea_out = ea_tot;
+  if (dbg_left > 0) {
+    dbg_left--;
+    int ch = 1;
+    for (uint32_t i = 1u; i < no; i++)
+      if (par[i] != i - 1u) ch = 0;
+    fprintf(stderr, "dd_tree_cond: mode=%d batch=%d cal=0 extra=%u br=%u ext=%u(k=%u) p0=%.2f pc=%.2f n=%u chain=%d stoch=0 T=%.2f E[AL]=%.2f nodes:",
+            cond_mode_env, used_batch, n_extra, n_br, ext_rows, ext_k_eff, p0_top1, p_chain, no, ch,
+            eff_temp, ea_tot);
+    for (uint32_t i = 1u; i < no; i++)
+      fprintf(stderr, " [%u:p%u/d%u/b%d/%.2f]", i, par[i], ndep[order[i]], (int)nbranch[order[i]], np[order[i]]);
+    fprintf(stderr, "\n");
+  }
+  return no;
+}
+
+/* Empirically calibrated Sequoia without-replacement marginal acceptance gains (gfx1151 Qwen4 DFlash2):
+ * - Fits measured silicon acceptance a0(H) = 0.95 * exp(-0.55 * sig * H) across all H bins (0.0..2.8).
+ * - Applies off-mode decay (off_mult) for unconditioned descendants of off-mode draws (3x measured collapse).
+ * - Discounts unconditioned depth >= 1 sibling stages (measured 5.8% vs 25% at root). */
+static uint32_t dd_est_sequoia_gains_v3(const double *q, uint32_t n, float h_cum, float sig_scale,
+                                        float off_mult, int is_root, float sib_deep,
+                                        uint32_t max_b, float *gains, float *h_out) {
+  double H = 0.0, pmax = 0.0;
+  uint32_t nz = 0u;
+  for (uint32_t i = 0u; i < n; i++) {
+    if (q[i] > 1e-12) {
+      H -= q[i] * log(q[i]);
+      if (q[i] > pmax) pmax = q[i];
+      nz++;
+    }
+  }
+  if (h_out) *h_out = (float)H;
+  if (!nz) return 0u;
+  const double hc = (double)h_cum;
+  const double om = (double)off_mult;
+  double a0 = 0.95 * exp(-0.55 * (double)sig_scale * H - 0.06 * hc) * om;
+  const double pfloor = 0.72 * pmax * om * exp(-0.15 * hc);
+  if (a0 < pfloor) a0 = pfloor;
+  if (a0 < 0.05) a0 = 0.05;
+  if (a0 > 0.96) a0 = 0.96;
+  gains[0] = (float)a0;
+  const double sib_base = is_root ? 1.0 : (double)sib_deep;
+  double rem = (1.0 - a0) * exp(-0.10 * hc) * sib_base * (om < 1.0 ? (0.5 + 0.5 * om) : 1.0);
+  const uint32_t lim = nz < max_b ? nz : max_b;
+  for (uint32_t r = 1u; r < lim; r++) {
+    const double frac = 1.0 / (1.20 + 1.50 * H + 0.90 * (double)r);
+    const double g = rem * frac;
+    gains[r] = (float)g;
+    rem -= g > rem ? rem : g;
+  }
+  return lim;
+}
+
+/* Build normalized filtered draft distribution q_out (sorted descending, deduplicated, top_k/top_p applied). */
+static uint32_t dd_row_dist(const float *ru, const uint32_t *rc, uint32_t K, uint32_t lim,
+                            uint32_t sk_cap, float inv_t, float top_p, mtp_qdist *q_out) {
+  memset(q_out, 0, sizeof *q_out);
+  uint32_t ord[64], nv = 0u;
+  for (uint32_t c = 0u; c < K; c++)
+    if (rc[c] < lim && isfinite(ru[c])) ord[nv++] = c;
+  if (!nv) return 0u;
+  for (uint32_t a = 1u; a < nv; a++) {
+    const uint32_t ci_a = ord[a];
+    const float sv = ru[ci_a];
+    uint32_t bi = a;
+    while (bi && ru[ord[bi - 1u]] < sv) ord[bi] = ord[bi - 1u], bi--;
+    ord[bi] = ci_a;
+  }
+  uint32_t uord[64], nu = 0u;
+  const uint32_t kmax = sk_cap < nv ? sk_cap : nv;
+  for (uint32_t a = 0u; a < nv && nu < kmax; a++) {
+    const uint32_t tid = rc[ord[a]];
+    int dup = 0;
+    for (uint32_t d = 0u; d < nu; d++)
+      if (rc[uord[d]] == tid) { dup = 1; break; }
+    if (!dup) uord[nu++] = ord[a];
+  }
+  if (!nu) return 0u;
+  const float mx = ru[uord[0]];
+  double pd[64], z = 0.0;
+  for (uint32_t a = 0u; a < nu; a++) {
+    const double w = exp((double)(ru[uord[a]] - mx) * (double)inv_t);
+    pd[a] = isfinite(w) ? w : 0.0;
+    z += pd[a];
+  }
+  uint32_t keep = nu;
+  if (top_p < 1.0f && nu > 1u && z > 0.0) {
+    double cum = 0.0;
+    uint32_t kp = 0u;
+    while (kp < nu && cum < (double)top_p * z) cum += pd[kp++];
+    if (!kp) kp = 1u, cum = pd[0];
+    keep = kp, z = cum;
+  }
+  if (!(z > 0.0) || !isfinite(z)) return 0u;
+  const uint32_t qn = keep <= QDIST_MAX ? keep : QDIST_MAX;
+  double qsum = 0.0;
+  for (uint32_t a = 0u; a < qn; a++) qsum += pd[a];
+  if (!(qsum > 0.0) || !isfinite(qsum)) return 0u;
+  const double iq = 1.0 / qsum;
+  q_out->n = (uint8_t)qn;
+  q_out->n_stoch = 0u;
+  for (uint32_t a = 0u; a < qn; a++) {
+    q_out->id[a] = rc[uord[a]];
+    q_out->q[a] = pd[a] * iq;
+  }
+  return qn;
+}
+
+/* Draw without-replacement child sequence from qd using drng (exact Sequoia order). */
+static uint32_t dd_draw_row_children(const mtp_qdist *qd, uint32_t max_b, int stoch_env, uint64_t *drng,
+                                     uint32_t *ctok_out, float *cqself_out, uint32_t *cmode_out, uint8_t *stoch_avail) {
+  const uint32_t qn = qd->n <= QDIST_MAX ? qd->n : QDIST_MAX;
+  if (!qn) { *stoch_avail = 0u; return 0u; }
+  double qw[QDIST_MAX], qrem = 1.0;
+  for (uint32_t a = 0u; a < qn; a++) qw[a] = qd->q[a];
+  const uint32_t mdraw = (stoch_env == 1) ? (qn < max_b ? qn : max_b) : 1u;
+  uint32_t m = 0u;
+  *cmode_out = qd->id[0];
+  for (uint32_t r = 0u; r < mdraw && qrem > 1e-12; r++) {
+    const uint32_t pick = dd_q_draw_rem(qw, qn, qrem, drng);
+    cqself_out[m] = (float)qd->q[pick];
+    ctok_out[m++] = qd->id[pick];
+    qrem -= qw[pick];
+    qw[pick] = 0.0;
+  }
+  *stoch_avail = (uint8_t)m;
+  for (uint32_t a = 0u; a < qn && m < max_b; a++) {
+    const uint32_t tid = qd->id[a];
+    int dup = 0;
+    for (uint32_t d = 0u; d < m; d++)
+      if (ctok_out[d] == tid) { dup = 1; break; }
+    if (!dup) { cqself_out[m] = (float)qd->q[a]; ctok_out[m++] = tid; }
+  }
+  return m;
+}
+
+/* Dry-run optimal verify batch size bn without inspecting any uncommitted draws.
+ * When fix_z0 != 0, node 1 (z_0) is pre-committed with (z0_om, z0_hc) and all uncommitted nodes >= 2
+ * use draw-independent expected off-mode decay E[off_mult]. */
+static uint32_t dd_v3_plan_bn(const mtp_qdist *row_q, uint32_t n_rows,
+                              int fix_z0, float z0_om, float z0_hc,
+                              uint32_t B, float pmin, const float *vc, float td,
+                              float sig_v3, float off_dec, float sib_deep, uint32_t max_b) {
+  typedef struct { float p; uint32_t par, dep, rank; } dcand;
+  dcand cq[64];
+  uint32_t nc = 0u, an = 1u;
+  uint32_t adep[16];
+  uint8_t aclen[16];
+  float anp[16], ahc[16], aom[16], ah[16], ag[16][16];
+  adep[0] = 0u; anp[0] = 1.0f; ahc[0] = 0.0f; aom[0] = 1.0f;
+  aclen[0] = (uint8_t)dd_est_sequoia_gains_v3(row_q[0].q, row_q[0].n, 0.0f, sig_v3, 1.0f, 1,
+                                              sib_deep, max_b, ag[0], &ah[0]);
+  if (!aclen[0]) return 1u;
+
+  if (fix_z0) {
+    anp[1] = ag[0][0]; adep[1] = 1u; aom[1] = z0_om; ahc[1] = z0_hc; aclen[1] = 0u; ah[1] = 0.0f;
+    an = 2u;
+    if (aclen[0] > 1u) cq[nc++] = (dcand){ag[0][1], 0u, 1u, 1u};
+    if (n_rows > 1u && row_q[1].n > 0u) {
+      aclen[1] = (uint8_t)dd_est_sequoia_gains_v3(row_q[1].q, row_q[1].n, ahc[1], sig_v3, aom[1], 0,
+                                                  sib_deep, max_b, ag[1], &ah[1]);
+      if (aclen[1] > 0u && nc < 64u) cq[nc++] = (dcand){anp[1] * ag[1][0], 1u, 2u, 0u};
+    }
+  } else {
+    cq[nc++] = (dcand){ag[0][0], 0u, 1u, 0u};
+  }
+
+  while (nc > 0u && an <= B && an < 16u) {
+    uint32_t bi = 0u;
+    for (uint32_t i = 1u; i < nc; i++)
+      if (cq[i].p > cq[bi].p) bi = i;
+    const dcand c = cq[bi];
+    cq[bi] = cq[--nc];
+    if (c.p < pmin) break;
+    anp[an] = c.p; adep[an] = c.dep; aclen[an] = 0u; ah[an] = 0.0f;
+    const float pm = (adep[c.par] < n_rows && row_q[adep[c.par]].n > 0u) ? (float)row_q[adep[c.par]].q[0] : 0.5f;
+    float nom = aom[c.par] * (pm + (1.0f - pm) * off_dec);
+    if (nom < off_dec * 0.65f) nom = off_dec * 0.65f;
+    aom[an] = nom;
+    ahc[an] = ahc[c.par] + 0.50f * ah[c.par];
+    if (c.rank + 1u < aclen[c.par] && nc < 64u)
+      cq[nc++] = (dcand){anp[c.par] * ag[c.par][c.rank + 1u], c.par, c.dep, c.rank + 1u};
+    if (c.dep < n_rows && row_q[c.dep].n > 0u) {
+      aclen[an] = (uint8_t)dd_est_sequoia_gains_v3(row_q[c.dep].q, row_q[c.dep].n, ahc[an], sig_v3, aom[an], 0,
+                                                   sib_deep, max_b, ag[an], &ah[an]);
+      if (aclen[an] > 0u && nc < 64u) cq[nc++] = (dcand){anp[an] * ag[an][0], an, c.dep + 1u, 0u};
+    }
+    an++;
+  }
+
+  if (!vc || an <= 1u) return an;
+  const uint32_t i_start = fix_z0 ? 1u : 0u;
+  float e = fix_z0 ? anp[1] : 0.0f;
+  float best = (1.0f + e) / (td + vc[i_start]);
+  uint32_t bn = i_start + 1u;
+  for (uint32_t i = i_start + 1u; i < an; i++) {
+    e += anp[i];
+    const float r = (1.0f + e) / (td + vc[i]);
+    if (r > best) best = r, bn = i + 1u;
+  }
+  return bn;
+}
+
+/* Provably 100% lossless calibrated 1-pass DDTree v3 for stochastic sampling (temp > 0, rej_on = 1):
+ * - Phase A chooses bn_A from Pass 1 q only (zero draws inspected -> I(z_0 kept) independent of z_0).
+ * - Commits z_0 (if bn_A >= 2) and chooses bn_B >= 2 from (q, z_0) without inspecting any >= 2 draw.
+ * - Phase C fills up to bn_B nodes in causal priority order (never retroactively evicts a drawn token). */
+static uint32_t dd_tree_v3(const float *uv, const uint32_t *ci, uint32_t K, uint32_t rows,
+                           uint32_t B, float pmin, uint32_t tP, uint32_t *tok, uint8_t *par,
+                           const float *vc, float td, const sampler *sp, uint32_t V,
+                           uint64_t *drng, mtp_qdist *q_out, float *ea_out) {
+  static int stoch_env = -1, maxb_env = -1, dbg_left = -1;
+  static float stemp_env = -2.0f, tscale_env = -2.0f, sig_env = -2.0f, off_env = -2.0f, sib_env = -2.0f;
+  {
+    static uint64_t _ie_ep = 0;
+    if (_ie_ep != ie_env_epoch) {
+      _ie_ep = ie_env_epoch;
+      stoch_env = -1; maxb_env = -1; dbg_left = -1;
+      stemp_env = -2.0f; tscale_env = -2.0f; sig_env = -2.0f; off_env = -2.0f; sib_env = -2.0f;
+    }
+  }
+  if (stoch_env < 0) {
+    const char *e = getenv("IE_TREE_STOCH");
+    stoch_env = (e && *e) ? atoi(e) : 1;
+  }
+  if (maxb_env < 0) {
+    const char *e = getenv("IE_TREE_MAX_BRANCH");
+    maxb_env = (e && *e && atoi(e) > 0) ? atoi(e) : 6;
+    if (maxb_env > 16) maxb_env = 16;
+  }
+  if (stemp_env < -1.0f) {
+    const char *e = getenv("IE_TREE_SAMP_TEMP");
+    stemp_env = (e && *e) ? (float)atof(e) : 0.0f;
+    if (stemp_env < 0.0f) stemp_env = 0.0f;
+  }
+  if (tscale_env < -1.0f) {
+    const char *e = getenv("IE_TREE_TEMP_SCALE");
+    tscale_env = (e && *e) ? (float)atof(e) : 1.0f;
+    if (!(tscale_env > 0.0f)) tscale_env = 1.0f;
+  }
+  if (sig_env < -1.0f) {
+    const char *e = getenv("IE_TREE_SIGMA");
+    sig_env = (e && *e) ? (float)atof(e) : 1.0f;
+    if (!(sig_env > 0.0f)) sig_env = 1.0f;
+  }
+  if (off_env < -1.0f) {
+    const char *e = getenv("IE_TREE_OFF_MULT");
+    off_env = (e && *e) ? (float)atof(e) : 0.38f;
+    if (off_env < 0.05f) off_env = 0.05f;
+    if (off_env > 1.0f) off_env = 1.0f;
+  }
+  if (sib_env < -1.0f) {
+    const char *e = getenv("IE_TREE_SIB_DEEP");
+    sib_env = (e && *e) ? (float)atof(e) : 0.40f;
+    if (sib_env < 0.0f) sib_env = 0.0f;
+    if (sib_env > 1.0f) sib_env = 1.0f;
+  }
+  if (dbg_left < 0) dbg_left = (getenv("IE_TREE_DEBUG") && getenv("IE_TREE_DEBUG")[0] != '0') ? 10 : 0;
+
+  if (q_out) memset(q_out, 0, 16u * sizeof *q_out);
+  tok[0] = tP; par[0] = 0u;
+  if (!rows || K == 0u || K > 64u || !sp || !drng || !q_out) {
+    if (ea_out) *ea_out = 1.0f;
+    return 1u;
+  }
+
+  const uint32_t lim = sp->vocab ? sp->vocab : (V ? V : 0xFFFFFFFFu);
+  const uint32_t sk_cap = V ? sample_k(sp, V) : K;
+  const uint32_t max_b = (uint32_t)maxb_env;
+  const float eff_temp = stemp_env > 0.0f ? stemp_env : (sp->temp * tscale_env);
+  const float inv_t = 1.0f / (eff_temp > 1e-4f ? eff_temp : 1e-4f);
+  const float top_p_eff = sp->top_p;
+
+  const uint32_t n_rows = rows < 15u ? rows : 15u;
+  mtp_qdist row_q[16];
+  for (uint32_t j = 0u; j < n_rows; j++)
+    dd_row_dist(uv + (size_t)j * K, ci + (size_t)j * K, K, lim, sk_cap, inv_t, top_p_eff, &row_q[j]);
+  if (row_q[0].n == 0u) {
+    if (ea_out) *ea_out = 1.0f;
+    return 1u;
+  }
+
+  /* Phase A: draw-independent check for bn_A (decides whether z_0 enters the tree). */
+  const uint32_t bn_A = dd_v3_plan_bn(row_q, n_rows, 0, 1.0f, 0.0f,
+                                      B, pmin, vc, td, sig_env, off_env, sib_env, max_b);
+  if (bn_A <= 1u) {
+    if (ea_out) *ea_out = 1.0f;
+    return 1u;
+  }
+
+  /* Commit root gains & draw without-replacement sequence; z_0 is guaranteed to stay in slot 1. */
+  float cgain[16][16], cqself[16][16], ch_node[16] = {0.0f};
+  uint32_t ctok_u[16][16], cmode[16] = {0u};
+  uint8_t clen[16] = {0}, cstoch_avail[16] = {0};
+  mtp_qdist node_q[16];
+  memset(node_q, 0, sizeof node_q);
+
+  node_q[0] = row_q[0];
+  const uint32_t m0 = dd_draw_row_children(&node_q[0], max_b, stoch_env, drng,
+                                           ctok_u[0], cqself[0], &cmode[0], &cstoch_avail[0]);
+  const uint32_t ng0 = dd_est_sequoia_gains_v3(node_q[0].q, node_q[0].n, 0.0f, sig_env, 1.0f, 1,
+                                               sib_env, max_b, cgain[0], &ch_node[0]);
+  clen[0] = (uint8_t)(m0 < ng0 ? m0 : ng0);
+  if (clen[0] == 0u) {
+    if (ea_out) *ea_out = 1.0f;
+    return 1u;
+  }
+
+  const uint32_t z0_tok = ctok_u[0][0];
+  const float z0_q = cqself[0][0];
+  const int z0_on_mode = (z0_tok == cmode[0]);
+  const float q0_cl = z0_q > 0.02f ? z0_q : 0.02f;
+  const float z0_hc = -logf(q0_cl) * (z0_on_mode ? 0.45f : 0.85f);
+  const float z0_om = z0_on_mode ? 1.0f : off_env;
+
+  /* Phase B: compute causal target tree size bn_B >= 2 given committed z_0, without inspecting >= 2 draws. */
+  const uint32_t bn_B = dd_v3_plan_bn(row_q, n_rows, 1, z0_om, z0_hc,
+                                      B, pmin, vc, td, sig_env, off_env, sib_env, max_b);
+
+  /* Phase C: causal best-first tree fill up to bn_B nodes (no post-hoc eviction of drawn tokens). */
+  typedef struct { float p; uint32_t par, dep, rank; uint32_t tok; } v3cand;
+  v3cand cq[64];
+  uint32_t nc = 0u, n = 2u;
+  uint32_t ndep[16], nrank[16], npar[16], ntok[16];
+  uint8_t noff[16];
+  float np[16], nhcum[16];
+
+  np[0] = 1.0f; nhcum[0] = 0.0f; ndep[0] = 0u; nrank[0] = 0u; npar[0] = 0u; ntok[0] = tP; noff[0] = 0u;
+  np[1] = cgain[0][0]; nhcum[1] = z0_hc; ndep[1] = 1u; nrank[1] = 0u; npar[1] = 0u; ntok[1] = z0_tok;
+  noff[1] = z0_on_mode ? 0u : 1u;
+
+  if (clen[0] > 1u && nc < 64u)
+    cq[nc++] = (v3cand){np[0] * cgain[0][1], 0u, 1u, 1u, ctok_u[0][1]};
+
+  if (n_rows > 1u && row_q[1].n > 0u) {
+    node_q[1] = row_q[1];
+    const uint32_t m1 = dd_draw_row_children(&node_q[1], max_b, stoch_env, drng,
+                                             ctok_u[1], cqself[1], &cmode[1], &cstoch_avail[1]);
+    const uint32_t ng1 = dd_est_sequoia_gains_v3(node_q[1].q, node_q[1].n, nhcum[1], sig_env, z0_om, 0,
+                                                 sib_env, max_b, cgain[1], &ch_node[1]);
+    clen[1] = (uint8_t)(m1 < ng1 ? m1 : ng1);
+    if (clen[1] > 0u && nc < 64u)
+      cq[nc++] = (v3cand){np[1] * cgain[1][0], 1u, 2u, 0u, ctok_u[1][0]};
+  }
+
+  while (nc > 0u && n < bn_B && n <= B && n < 16u) {
+    uint32_t bi = 0u;
+    for (uint32_t i = 1u; i < nc; i++)
+      if (cq[i].p > cq[bi].p) bi = i;
+    const v3cand c = cq[bi];
+    cq[bi] = cq[--nc];
+    if (c.p < pmin) break;
+    np[n] = c.p; npar[n] = c.par; ndep[n] = c.dep; nrank[n] = c.rank; ntok[n] = c.tok;
+    const int on_m = (c.tok == cmode[c.par]);
+    noff[n] = (c.par == 0u && on_m) ? 0u : (on_m ? noff[c.par] : (uint8_t)(noff[c.par] + 1u));
+    const float qsv = cqself[c.par][c.rank] > 0.02f ? cqself[c.par][c.rank] : 0.02f;
+    nhcum[n] = nhcum[c.par] + (-logf(qsv) * (on_m ? 0.45f : 0.85f));
+
+    if (c.rank + 1u < clen[c.par] && nc < 64u) {
+      const uint32_t nr = c.rank + 1u;
+      cq[nc++] = (v3cand){np[c.par] * cgain[c.par][nr], c.par, c.dep, nr, ctok_u[c.par][nr]};
+    }
+
+    if (c.dep < n_rows && c.dep < 15u && row_q[c.dep].n > 0u) {
+      node_q[n] = row_q[c.dep];
+      const float om = (noff[n] == 0u) ? 1.0f : (noff[n] == 1u ? off_env : off_env * 0.65f);
+      const uint32_t mn = dd_draw_row_children(&node_q[n], max_b, stoch_env, drng,
+                                               ctok_u[n], cqself[n], &cmode[n], &cstoch_avail[n]);
+      const uint32_t ngn = dd_est_sequoia_gains_v3(node_q[n].q, node_q[n].n, nhcum[n], sig_env, om, 0,
+                                                   sib_env, max_b, cgain[n], &ch_node[n]);
+      clen[n] = (uint8_t)(mn < ngn ? mn : ngn);
+      if (clen[n] > 0u && nc < 64u)
+        cq[nc++] = (v3cand){np[n] * cgain[n][0], n, c.dep + 1u, 0u, ctok_u[n][0]};
+    }
+    n++;
+  }
+
+  /* Depth-first layout (rank-0 first -> exact ascending Sequoia order) */
   uint32_t order[16], no = 0u, stk[16], ns = 0u, idx[16];
   stk[ns++] = 0u;
   while (ns) {
@@ -2154,7 +3187,7 @@ static uint32_t dd_tree_cond(backend *b, const model *m, const graph *g, uint32_
     const uint32_t x = order[i];
     tok[i] = ntok[x];
     par[i] = (uint8_t)(x ? idx[npar[x]] : 0u);
-    if (q_out && use_stoch && node_q[x].n > 0u && kept_ch[x] > 0u && cstoch_avail[x] > 0u) {
+    if (node_q[x].n > 0u && kept_ch[x] > 0u && cstoch_avail[x] > 0u) {
       q_out[i] = node_q[x];
       const uint8_t ks = kept_ch[x] < cstoch_avail[x] ? kept_ch[x] : cstoch_avail[x];
       q_out[i].n_stoch = ks;
@@ -2168,11 +3201,10 @@ static uint32_t dd_tree_cond(backend *b, const model *m, const graph *g, uint32_
     int ch = 1;
     for (uint32_t i = 1u; i < no; i++)
       if (par[i] != i - 1u) ch = 0;
-    fprintf(stderr, "dd_tree_cond: mode=%d extra=%u br=%u ext=%u(k=%u) p0=%.2f pc=%.2f n=%u chain=%d stoch=%d T=%.2f E[AL]=%.2f nodes:",
-            cond_mode_env, n_extra, n_br, ext_rows, ext_k_eff, p0_top1, p_chain, no, ch,
-            use_stoch ? stoch_env : 0, eff_temp, ea_tot);
+    fprintf(stderr, "dd_tree_v3: H0=%.2f z0m=%d bn=%u/%u n=%u ch=%d E[AL]=%.2f nodes:",
+            ch_node[0], z0_on_mode, bn_A, bn_B, no, ch, ea_tot);
     for (uint32_t i = 1u; i < no; i++)
-      fprintf(stderr, " [%u:p%u/d%u/b%d/%.2f]", i, par[i], ndep[order[i]], (int)nbranch[order[i]], np[order[i]]);
+      fprintf(stderr, " [%u:p%u/d%u/o%u/%.2f]", i, par[i], ndep[order[i]], (unsigned)noff[order[i]], np[order[i]]);
     fprintf(stderr, "\n");
   }
   return no;
@@ -3093,10 +4125,53 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
                                      38.6f, 40.4f, 41.7f, 43.0f, 44.3f, 45.5f, 46.6f, 47.7f};
   static const float tr_vc_q4_v2[16] = {18.47f, 23.91f, 26.62f, 28.21f, 30.15f, 32.75f, 35.30f, 37.20f,
                                         38.80f, 41.59f, 42.87f, 44.60f, 46.17f, 47.64f, 48.78f, 50.10f};
-  const int vc_v2 = !(getenv("IE_TREE_VC_V2") && getenv("IE_TREE_VC_V2")[0] == '0');
+  /* Live gfx1151 Qwen4-35B-A3B silicon verify latency (vbench_4k, TEXT=1, ms) for sampling DDTree v3 */
+  static const float tr_vc_q4_v3[16] = {19.70f, 25.17f, 27.94f, 29.81f, 30.64f, 32.68f, 35.14f, 37.15f,
+                                        38.80f, 41.65f, 42.87f, 44.57f, 46.18f, 47.60f, 48.78f, 50.16f};
+  static int tree_cal_env = -2, df_samp_k_env = -2, df_samp_n_env = -2;
+  static int df_cond_env = -1, df_cond_p1n_env = -1, df_ext_k_env = -1;
+  {
+    static uint64_t _ie_ep = 0;
+    if (_ie_ep != ie_env_epoch) {
+      _ie_ep = ie_env_epoch;
+      tree_cal_env = -2; df_samp_k_env = -2; df_samp_n_env = -2;
+      df_cond_env = -1; df_cond_p1n_env = -1; df_ext_k_env = -1;
+    }
+  }
+  if (tree_cal_env < -1) {
+    const char *e = getenv("IE_TREE_CAL");
+    tree_cal_env = (e && *e) ? (atoi(e) > 0 ? 1 : 0) : -1; /* default auto: 1 for Qwen4, 0 for other arches */
+  }
+  const int tree_cal_on = tree_cal_env >= 0 ? tree_cal_env : (m->arch == ARCH_QWEN4 ? 1 : 0);
+  if (df_samp_k_env < -1) {
+    const char *e = getenv("IE_DF_SAMP_K");
+    df_samp_k_env = (e && *e) ? atoi(e) : -1; /* -1: auto align to min(QDIST_MAX, max(df->top_k, sample_k)) */
+  }
+  if (df_samp_n_env < -1) {
+    const char *e = getenv("IE_DFLASH_SAMP_N");
+    df_samp_n_env = (e && *e) ? atoi(e) : -1; /* -1: auto cap to 7 (trained block=8 tile) on Qwen4 sampling */
+  }
+  if (df_cond_env < 0) {
+    const char *ce = getenv("IE_DF_COND_TREE");
+    df_cond_env = (ce && *ce) ? atoi(ce) : 0;
+    if (df_cond_env < 0 || df_cond_env > 4) df_cond_env = 0;
+    const char *p1e = getenv("IE_DF_COND_P1N");
+    df_cond_p1n_env = (p1e && *p1e) ? atoi(p1e) : 0;
+    const char *eke = getenv("IE_DF_EXT_K");
+    df_ext_k_env = (eke && *eke) ? atoi(eke) : 7;
+    if (df_ext_k_env < 0) df_ext_k_env = 0;
+    if (df_ext_k_env > 10) df_ext_k_env = 10;
+  }
+  const char *reje = getenv("IE_SPEC_REJ");
+  const int rej_on = do_samp && !(reje && reje[0] == '0') && sample_k(sp, V) <= 1024u;
+  const int cal_on = (tr_on && do_samp && rej_on && tree_cal_on);
+  const int df_cond_eff = (tr_on && df_cond_env > 0) ? df_cond_env : 0;
+  const int use_v3 = (cal_on && df_cond_eff == 0);
+  const char *vce = getenv("IE_TREE_VC_V2");
+  const int vc_ver = (vce && *vce) ? atoi(vce) : (cal_on ? 2 : 1);
   const float *tr_vc = getenv("IE_TREE_COST") && getenv("IE_TREE_COST")[0] == '0'
                            ? NULL
-                           : (m->arch == ARCH_QWEN4 ? (vc_v2 ? tr_vc_q4_v2 : tr_vc_q4) : tr_vc_ms);
+                           : (m->arch == ARCH_QWEN4 ? (vc_ver >= 2 ? tr_vc_q4_v3 : (vc_ver == 1 ? tr_vc_q4_v2 : tr_vc_q4)) : tr_vc_ms);
   /* IE_TREE_VC=t1,t2,..,t16: another model's verify times (IE_VERIFY_BENCH=1 prints them), e.g. a dense 8B */
   static float tr_vc_env[16];
   if (tr_vc && getenv("IE_TREE_VC")) {
@@ -3111,12 +4186,17 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
     if (i == 16u) tr_vc = tr_vc_env;
     else fprintf(stderr, "IE_TREE_VC: 16 comma separated times needed; the built-in ones are used\n");
   }
-  const float tr_td = getenv("IE_TREE_TD") ? (float)atof(getenv("IE_TREE_TD")) : (m->arch == ARCH_QWEN4 ? (vc_v2 ? 2.9f : 2.4f) : 4.9f);
+  const int df_q4k = dfm && m->df && m->df->n_layer > 0u &&
+                     ((m->df->l[0].wqkv.rows ? m->df->l[0].wqkv.kind : m->df->l[0].wq.kind) == MAT_Q4K ||
+                      (m->df_head.rows && m->df_head.kind == MAT_Q4K));
+  const float tr_td = getenv("IE_TREE_TD")
+                          ? (float)atof(getenv("IE_TREE_TD"))
+                          : (m->arch == ARCH_QWEN4
+                                 ? (df_q4k ? 1.45f : (vc_ver >= 2 ? 2.38f : (vc_ver == 1 ? 2.9f : 2.4f)))
+                                 : 4.9f);
   uint32_t tree_n = 0, tr_steps = 0;
   uint8_t tpar[16], tpath[16];
   mtp_qdist qnode[16];
-  const char *reje = getenv("IE_SPEC_REJ");
-  const int rej_on = do_samp && !(reje && reje[0] == '0') && sample_k(sp, V) <= 1024u;
   uint64_t drng = (sp->rng ^ 0x9E3779B97F4A7C15ull) | 1ull;
   /* IE_TREE_DUMP=FILE (debug, with --dflash and IE_DFLASH_AUTO=0): each step also runs the whole MTP chain (D drafts,
    * no pmin cut) and writes both drafters' candidates: "S P tP", "M d p ..." (the MTP chain and its probabilities),
@@ -3658,35 +4738,39 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
         const char *se_dd = getenv("IE_DDTREE_SEL");
         df_ddsel_chk = (se_dd && *se_dd) ? atoi(se_dd) : 0;
       }
-      static int df_cond_env = -1, df_cond_p1n_env = -1, df_ext_k_env = -1;
-      { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; df_cond_env = -1; df_cond_p1n_env = -1; df_ext_k_env = -1; } }
-      if (df_cond_env < 0) {
-        const char *ce = getenv("IE_DF_COND_TREE");
-        df_cond_env = (ce && *ce) ? atoi(ce) : 0;
-        if (df_cond_env < 0 || df_cond_env > 4) df_cond_env = 0;
-        const char *p1e = getenv("IE_DF_COND_P1N");
-        df_cond_p1n_env = (p1e && *p1e) ? atoi(p1e) : 0;
-        const char *eke = getenv("IE_DF_EXT_K");
-        df_ext_k_env = (eke && *eke) ? atoi(eke) : 7;
-        if (df_ext_k_env < 0) df_ext_k_env = 0;
-        if (df_ext_k_env > 10) df_ext_k_env = 10;
-      }
       uint32_t df_n_eff = df_n;
-      if (tr_on && df_cond_env > 0) {
+      if (tr_on && do_samp && df_samp_n_env != 0) {
+        const uint32_t sn = (df_samp_n_env > 0) ? (uint32_t)df_samp_n_env
+                                                : ((cal_on || df_cond_eff > 0) && m->arch == ARCH_QWEN4 && m->df->block <= 8u ? 7u : 0u);
+        if (sn > 0u && df_n_eff > sn) df_n_eff = sn;
+      }
+      if (tr_on && df_cond_eff > 0) {
         if (df_cond_p1n_env > 0) {
           df_n_eff = (uint32_t)df_cond_p1n_env;
-        } else if (df_cond_env == 3 || df_cond_env == 4) {
+        } else if (df_cond_eff == 3 || df_cond_eff == 4) {
           const uint32_t ek_p1 = df_ext_k_env > 0 ? (uint32_t)df_ext_k_env : 7u;
           if (df_n_eff > ek_p1) df_n_eff = ek_p1;
         }
-        if (df_n_eff < 1u) df_n_eff = 1u;
-        if (df_n_eff > 15u) df_n_eff = 15u;
-        if (df_n_eff > spec_verify_max() - 1u) df_n_eff = spec_verify_max() - 1u;
-        if (b->verify_max && df_n_eff > b->verify_max - 1u) df_n_eff = b->verify_max - 1u;
-        if (df_n_eff + 1u > g->T) df_n_eff = g->T > 1u ? g->T - 1u : 1u;
       }
-      const int df_skip_sel = (tr_on && df_skip_sel_env && (df_cond_env > 0 || df_ddsel_chk <= 0) && !getenv("IE_DF_DUMP_DIR"));
-      nd = df_draft(b, m, g, sp, tP, P, df_n_eff, d, df_pmin, df_skip_sel);
+      if (df_n_eff < 1u) df_n_eff = 1u;
+      if (df_n_eff > 15u) df_n_eff = 15u;
+      if (df_n_eff > spec_verify_max() - 1u) df_n_eff = spec_verify_max() - 1u;
+      if (b->verify_max && df_n_eff > b->verify_max - 1u) df_n_eff = b->verify_max - 1u;
+      if (df_n_eff + 1u > g->T) df_n_eff = g->T > 1u ? g->T - 1u : 1u;
+      const int df_skip_sel = (tr_on && df_skip_sel_env && (df_cond_eff > 0 || use_v3 || df_ddsel_chk <= 0) && !getenv("IE_DF_DUMP_DIR"));
+      uint32_t df_k_eff = m->df->top_k;
+      if (tr_on && do_samp && df_skip_sel && df_samp_k_env != 0) {
+        if (df_samp_k_env > 0) {
+          df_k_eff = (uint32_t)df_samp_k_env;
+        } else if (cal_on || df_cond_eff > 0) {
+          const uint32_t sk = sample_k(sp, V);
+          const uint32_t ka = sk < QDIST_MAX ? sk : QDIST_MAX;
+          if (ka > df_k_eff) df_k_eff = ka;
+        }
+        if (df_k_eff < 1u) df_k_eff = 1u;
+        if (df_k_eff > 64u) df_k_eff = 64u;
+      }
+      nd = df_draft(b, m, g, sp, tP, P, df_n_eff, d, df_pmin, df_skip_sel, df_k_eff);
       const uint32_t lk0 = lk_n;
       if (tdump) {
         if (getenv("IE_DF_RAW") && getenv("IE_DF_RAW")[0]) { /* debug: the drafter's full logits, rows 1 .. df_n */
@@ -3703,10 +4787,10 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
           free(rw);
           fflush(fr);
         }
-        for (uint32_t j = 0; j < df_n; j++) {
+        for (uint32_t j = 0; j < df_n_eff; j++) {
           fprintf(tdump, "F %u", j + 1);
-          for (uint32_t c = 0; c < m->df->top_k; c++)
-            fprintf(tdump, " %u %.6g", sp->ci[j * m->df->top_k + c], sp->cv[j * m->df->top_k + c]);
+          for (uint32_t c = 0; c < df_k_eff; c++)
+            fprintf(tdump, " %u %.6g", sp->ci[j * df_k_eff + c], sp->cv[j * df_k_eff + c]);
           fprintf(tdump, "\n");
         }
       }
@@ -3722,9 +4806,10 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
           }
         }
       }
-      if (tr_on && lk_n == lk0) { /* Unified DDTree v2 (clean unary default + lossless Sequoia sampling) + SAM graft */
+      if (tr_on && lk_n == lk0) { /* Unified DDTree (v3 calibrated / batched conditioned / v2) + SAM graft */
         const uint32_t room = g->n_ctx > P + 1u ? g->n_ctx - P - 1u : 0u;
-        const uint32_t B_eff = tr_B < room ? tr_B : room;
+        uint32_t B_eff = tr_B < room ? tr_B : room;
+        while (B_eff > 1u && b->tree_ok && !b->tree_ok(b, P, B_eff + 1u)) B_eff--;
         if (B_eff > 0u) {
           static float kv_ms_per_tok = -1.0f;
           { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; kv_ms_per_tok = -1.0f; } }
@@ -3744,12 +4829,15 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
           mtp_qdist tq[16];
           const uint32_t sel_ss = g->df_sel >= 0 ? g->bufs[g->df_sel].stride / 4u : 0u;
           float base_ea = 1.0f;
-          uint32_t tn = (df_cond_env > 0)
-                            ? dd_tree_cond(b, m, g, P, sp->cv, sp->ci, m->df->top_k, df_n_eff, B_eff, tr_pmin,
-                                           tP, ttok, tpar, vc_use, tr_td, sp, V, rej_on, &drng, tq, &base_ea)
-                            : dd_tree_sel(m, sp->cv, sp->ci, m->df->has_sel ? g_df_hp : NULL, sel_ss,
-                                          m->df->top_k, df_n_eff, B_eff, tr_pmin, tP, ttok, tpar, vc_use, tr_td,
-                                          sp, V, rej_on, &drng, tq, &base_ea);
+          uint32_t tn = use_v3
+                            ? dd_tree_v3(sp->cv, sp->ci, df_k_eff, df_n_eff, B_eff, tr_pmin,
+                                         tP, ttok, tpar, vc_use, tr_td, sp, V, &drng, tq, &base_ea)
+                            : (df_cond_eff > 0
+                                   ? dd_tree_cond(b, m, g, P, sp->cv, sp->ci, df_k_eff, df_n_eff, B_eff, tr_pmin,
+                                                  tP, ttok, tpar, vc_use, tr_td, sp, V, rej_on, &drng, tq, &base_ea)
+                                   : dd_tree_sel(m, sp->cv, sp->ci, m->df->has_sel ? g_df_hp : NULL, sel_ss,
+                                                 df_k_eff, df_n_eff, B_eff, tr_pmin, tP, ttok, tpar, vc_use, tr_td,
+                                                 sp, V, rej_on, &drng, tq, &base_ea));
           if (df_sam_nl >= 2u && tn >= 1u && tn <= B_eff) {
             const uint32_t tn0 = tn;
             dd_tree_graft_sam(ttok, tpar, &tn, B_eff, df_sam_ld, df_sam_nl, df_sam_ml, vc_use, tr_td, base_ea);
@@ -3760,14 +4848,14 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
             for (uint32_t j = 1u; j < tn; j++)
               if (tpar[j] != j - 1u) { is_chain = 0; break; }
             if (is_chain) {
-              if (tr_vc || df_cond_env > 0 || tn >= nd + 1u) {
+              if (tr_vc || use_v3 || df_cond_eff > 0 || tn >= nd + 1u) {
                 tree_n = 0u;
                 nd = tn - 1u;
                 for (uint32_t j = 1u; j <= nd; j++) d[j] = ttok[j];
                 memcpy(qnode, tq, sizeof qnode);
               }
             } else if (b->tree_ok(b, P, tn)) {
-              if (tr_vc || df_cond_env > 0 || m->df->has_sel || tn > nd + 1u) {
+              if (tr_vc || use_v3 || df_cond_eff > 0 || m->df->has_sel || tn > nd + 1u) {
                 tree_n = tn;
                 for (uint32_t j = 0u; j < tn; j++) tk[j] = ttok[j];
                 memcpy(qnode, tq, sizeof qnode);
