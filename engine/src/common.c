@@ -3,6 +3,9 @@
 #include <stdarg.h>
 #include <string.h>
 
+uint64_t ie_env_epoch = 1;
+int ie_suite_mode = 0;
+
 void ie_die(const char *fmt, ...) {
   va_list ap;
   va_start(ap, fmt);

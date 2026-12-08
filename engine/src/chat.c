@@ -62,12 +62,12 @@ static unsigned cp_at(const unsigned char *s, size_t n, size_t *len) {
   *len = k;
   return cp;
 }
-/* Jinja's |trim (Python's str.strip()) */
-static void py_trim(const char **s, size_t *n) {
+/* Python's str.strip() (Jinja's |trim), or only its left (lstrip) or right (rstrip) half */
+static void py_strip(const char **s, size_t *n, int left, int right) {
   const unsigned char *p = (const unsigned char *)*s;
   size_t a = 0, e = *n, len;
-  while (a < e && py_space(cp_at(p + a, e - a, &len))) a += len;
-  while (e > a) { /* back up to the start of the last code point */
+  while (left && a < e && py_space(cp_at(p + a, e - a, &len))) a += len;
+  while (right && e > a) { /* back up to the start of the last code point */
     size_t b = e - 1;
     while (b > a && (p[b] & 0xC0) == 0x80 && e - b < 4) b--;
     if (!py_space(cp_at(p + b, e - b, &len)) || b + len != e) break;
@@ -75,10 +75,11 @@ static void py_trim(const char **s, size_t *n) {
   }
   *s += a, *n = e - a;
 }
+static void py_trim(const char **s, size_t *n) { py_strip(s, n, 1, 1); }
 
 static void seg_push(chat_prompt *p, int kind, size_t off, size_t n) {
   if (kind == SEG_TEXT && !n) return;
-  if (kind == SEG_TEXT && p->n_seg && p->seg[p->n_seg - 1].kind == SEG_TEXT &&
+  if (kind == SEG_TEXT && !p->exact && p->n_seg && p->seg[p->n_seg - 1].kind == SEG_TEXT &&
       p->seg[p->n_seg - 1].off + p->seg[p->n_seg - 1].n == off) { /* join adjacent text */
     p->seg[p->n_seg - 1].n += n;
     return;
@@ -234,6 +235,12 @@ static int extract_image_url(const jval *p, const char **url, size_t *len) {
   }
   const jval *im = json_get(p, "image");
   if (im && im->t == J_STR) { *url = im->str, *len = im->slen; return 1; }
+  const jval *ty = json_get(p, "type");
+  if (ty && ty->t == J_STR && (!strcmp(ty->str, "image") || !strcmp(ty->str, "image_url"))) {
+    const jval *u = json_get(p, "url");
+    if (u && u->t == J_STR) { *url = u->str, *len = u->slen; return 1; }
+    return -1;
+  }
   return 0;
 }
 
@@ -1141,4 +1148,347 @@ int chat_parse_inkling2_tool(const char *s, size_t n, sbuf *name_out, sbuf *args
   else py_json_opts(args_out, args, 1, 0);
   json_free(v);
   return 1;
+}
+
+/* ---- Qwen4 (qwen4exp): encoding_qwen4.py, Qwen4ChatEncoder.encode ---- */
+
+static void Q4C(chat_prompt *p, const char *s) { /* scaffolding (_sp): control tokens recognized */
+  const size_t off = p->text.n, n = strlen(s);
+  sb_add(&p->text, s, n);
+  seg_push(p, SEG_CTRL, off, n);
+}
+static void Q4D(chat_prompt *p, const char *s, size_t n) { /* data (_dt): never control tokens; empty parts are left out */
+  if (!n) return;
+  const size_t off = p->text.n;
+  sb_add(&p->text, s, n);
+  seg_push(p, SEG_TEXT, off, n);
+}
+
+const char *chat_qwen4_effort(int think, const char *e) {
+  if (!think) return "off";
+  if (!e) return "high";
+  if (!strcmp(e, "xhigh") || !strcmp(e, "max")) return "xhigh";
+  if (!strcmp(e, "low") || !strcmp(e, "minimal")) return "low";
+  if (!strcmp(e, "off") || !strcmp(e, "none")) return "off";
+  return "high";
+}
+
+/* Python's str(v) for an id: a string as it is, anything else as JSON */
+static void q4_id(sbuf *b, const jval *v) {
+  if (v->t == J_STR) sb_add(b, v->str, v->slen);
+  else py_json(b, v);
+}
+/* _reorder_tool_results: the 1-based position of tool message m's call in calls (the previous assistant's
+ * tool_calls), matched by tool_call_id (else id) == tool_calls[].id, the first such call; 0 if none */
+static unsigned q4_call_pos(const jval *calls, const jval *m) {
+  const jval *cid = json_get(m, "tool_call_id");
+  if (!cid) cid = json_get(m, "id");
+  if (!cid || cid->t == J_NULL || !calls || calls->t != J_ARR) return 0;
+  sbuf want = {0};
+  q4_id(&want, cid);
+  unsigned pos = 0, found = 0;
+  for (const jval *c = calls->kid; c && !found; c = c->next) {
+    pos++;
+    const jval *id = c->t == J_OBJ ? json_get(c, "id") : NULL;
+    if (!id || id->t == J_NULL) continue;
+    sbuf got = {0};
+    q4_id(&got, id);
+    if (got.n == want.n && !memcmp(got.p ? got.p : "", want.p ? want.p : "", want.n)) found = pos;
+    sb_free(&got);
+  }
+  sb_free(&want);
+  return found;
+}
+
+/* _render_content: a string, or text/image parts (encoding_qwen4.py); any other value as JSON */
+static int q4_content(chat_prompt *p, const jval *c, int allow_images, char *err, size_t errn) {
+  if (!c || c->t == J_NULL) return 1;
+  if (c->t == J_STR) {
+    Q4D(p, c->str, c->slen);
+    return 1;
+  }
+  if (c->t == J_ARR) {
+    for (const jval *x = c->kid; x; x = x->next) {
+      if (x->t == J_STR) {
+        Q4D(p, x->str, x->slen);
+        continue;
+      }
+      if (x->t != J_OBJ) {
+        snprintf(err, errn, "unsupported content part");
+        return 0;
+      }
+      const char *url = NULL;
+      size_t ulen = 0;
+      const int is_img = extract_image_url(x, &url, &ulen);
+      if (is_img < 0) {
+        snprintf(err, errn, "malformed image content part");
+        return 0;
+      }
+      if (is_img > 0) {
+        if (!allow_images) {
+          snprintf(err, errn, "only text content is supported (pass --mmproj to enable images; images allowed in user/tool turns only)");
+          return 0;
+        }
+        IMG(p, url, ulen);
+        continue;
+      }
+      const jval *ty = json_get(x, "type");
+      if (!ty || ty->t != J_STR || strcmp(ty->str, "text")) {
+        snprintf(err, errn, "%s", allow_images ? "unsupported multimodal content part (expected text or image_url)"
+                                               : "only text content is supported (pass --mmproj to enable images)");
+        return 0;
+      }
+      const jval *tx = json_get(x, "text");
+      if (tx && tx->t == J_STR) Q4D(p, tx->str, tx->slen);
+    }
+    return 1;
+  }
+  sbuf j = {0};
+  py_json(&j, c);
+  Q4D(p, j.p, j.n);
+  sb_free(&j);
+  return 1;
+}
+
+/* _reasoning_to_text */
+static void q4_reasoning(sbuf *b, const jval *r) {
+  if (!r || r->t == J_NULL) return;
+  if (r->t == J_STR) {
+    sb_add(b, r->str, r->slen);
+    return;
+  }
+  if (r->t != J_ARR) {
+    py_json(b, r);
+    return;
+  }
+  for (const jval *x = r->kid; x; x = x->next) {
+    const jval *ty = x->t == J_OBJ ? json_get(x, "type") : NULL;
+    if (x->t == J_STR) sb_add(b, x->str, x->slen);
+    else if (x->t == J_OBJ && (!ty || ty->t == J_NULL || (ty->t == J_STR && !strcmp(ty->str, "text")))) {
+      const jval *tx = json_get(x, "text");
+      if (tx && tx->t == J_STR) sb_add(b, tx->str, tx->slen);
+    } else py_json(b, x);
+  }
+}
+
+/* one <parameter=K>\nV\n</parameter>\n of a tool call body (_as_text: strings as they are, the rest as JSON) */
+static void q4_param(sbuf *b, const char *k, const jval *v) {
+  sb_puts(b, "<parameter="), sb_puts(b, k), sb_puts(b, ">\n");
+  if (v->t == J_STR) sb_add(b, v->str, v->slen);
+  else py_json(b, v);
+  sb_puts(b, "\n</parameter>\n");
+}
+/* _tool_call_segments: <tool_call>\n, the body as one data part, </tool_call> */
+static int q4_call(chat_prompt *p, const jval *tc, char *err, size_t errn) {
+  const jval *fn = json_get(tc, "function");
+  const jval *src = fn && fn->t == J_OBJ ? fn : tc;
+  const jval *name = json_get(src, "name"), *args = json_get(src, "arguments");
+  jval *parsed = NULL;
+  if (args && args->t == J_STR) { /* OpenAI sends the arguments as a JSON string */
+    const char *s = args->str;
+    size_t n = args->slen;
+    py_trim(&s, &n);
+    args = NULL;
+    if (n) {
+      char e2[128];
+      if (!(parsed = json_parse(s, n, e2, sizeof e2))) {
+        snprintf(err, errn, "the arguments of a tool call are not valid JSON");
+        return 0;
+      }
+      args = parsed;
+    }
+  }
+  sbuf b = {0};
+  sb_puts(&b, "<function=");
+  if (name && name->t == J_STR) sb_add(&b, name->str, name->slen);
+  sb_puts(&b, ">\n");
+  int ok = 1;
+  if (args && args->t == J_OBJ) {
+    for (const jval *a = args->kid; a; a = a->next) q4_param(&b, a->key, a);
+  } else if (args && args->t == J_ARR) { /* a list of objects: each one's items in order */
+    for (const jval *it = args->kid; it && ok; it = it->next)
+      if (it->t != J_OBJ) ok = 0;
+      else
+        for (const jval *a = it->kid; a; a = a->next) q4_param(&b, a->key, a);
+  } else if (args && args->t != J_NULL) ok = 0;
+  if (!ok) snprintf(err, errn, "the arguments of a tool call must be a JSON object");
+  else {
+    sb_puts(&b, "</function>\n");
+    Q4C(p, "<tool_call>\n"), Q4D(p, b.p, b.n), Q4C(p, "</tool_call>");
+  }
+  sb_free(&b);
+  json_free(parsed);
+  return ok;
+}
+
+/* _render_tools_block */
+static int q4_tools(chat_prompt *p, const jval *tools, char *err, size_t errn) {
+  Q4C(p, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+         "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+  for (const jval *t = tools->kid; t; t = t->next) {
+    if (t->t != J_OBJ) {
+      snprintf(err, errn, "a tool must be a JSON object");
+      return 0;
+    }
+    const jval *ty = json_get(t, "type"), *fn = json_get(t, "function");
+    sbuf j = {0};
+    if (fn && ty && ty->t == J_STR && !strcmp(ty->str, "function")) py_json(&j, t);
+    else { /* _normalize_tools: {"type": "function", "function": ...} around a bare schema */
+      sb_puts(&j, "{\"type\": \"function\", \"function\": ");
+      py_json(&j, fn ? fn : t);
+      sb_puts(&j, "}");
+    }
+    Q4D(p, j.p, j.n);
+    sb_free(&j);
+    p->tools_end = p->text.n;
+    Q4C(p, "\n");
+  }
+  Q4C(p, "</tools>\n\nIf you choose to call a function, use exactly this format:\n");
+  Q4C(p, "<tool_call>\n");
+  static const char ex[] = "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n";
+  Q4D(p, ex, sizeof ex - 1);
+  Q4C(p, "</tool_call>");
+  return 1;
+}
+
+/* _render_assistant: <think>R</think>, the content with its outer white space stripped, the tool calls */
+static int q4_assistant(chat_prompt *p, const jval *m, char *err, size_t errn) {
+  Q4C(p, "<|im_start|>assistant\n");
+  const jval *rc = json_get(m, "reasoning_content");
+  if (!rc) rc = json_get(m, "reasoning");
+  sbuf r = {0};
+  q4_reasoning(&r, rc);
+  const char *rt = r.p ? r.p : "";
+  size_t rn = r.n;
+  py_trim(&rt, &rn);
+  Q4C(p, "<think>"), Q4D(p, rt, rn), Q4C(p, "</think>");
+  sb_free(&r);
+  /* the content parts (all data: images are not supported), stripped at the outer boundaries */
+  const jval *c = json_get(m, "content");
+  size_t np = 0, k;
+  const char *ps[64];
+  size_t pn[64];
+  sbuf js = {0};
+  if (c && c->t == J_STR) {
+    if (c->slen) ps[np] = c->str, pn[np++] = c->slen;
+  } else if (c && c->t == J_ARR) {
+    for (const jval *x = c->kid; x; x = x->next) {
+      const jval *tx = x->t == J_STR ? x : NULL;
+      if (!tx) {
+        const jval *ty = x->t == J_OBJ ? json_get(x, "type") : NULL;
+        if (!ty || ty->t != J_STR || strcmp(ty->str, "text")) {
+          snprintf(err, errn, "only text content is supported");
+          return 0;
+        }
+        tx = json_get(x, "text");
+      }
+      if (!tx || tx->t != J_STR || !tx->slen) continue;
+      if (np == 64) {
+        snprintf(err, errn, "an assistant message has more than 64 content parts");
+        return 0;
+      }
+      ps[np] = tx->str, pn[np++] = tx->slen;
+    }
+  } else if (c && c->t != J_NULL) {
+    py_json(&js, c);
+    if (js.n) ps[np] = js.p, pn[np++] = js.n;
+  }
+  for (k = 0; k < np; k++) { /* lstrip the first parts until one keeps text */
+    py_strip(&ps[k], &pn[k], 1, 0);
+    if (pn[k]) break;
+  }
+  for (k = np; k-- > 0;) {
+    py_strip(&ps[k], &pn[k], 0, 1);
+    if (pn[k]) break;
+  }
+  for (k = 0; k < np; k++) Q4D(p, ps[k], pn[k]);
+  sb_free(&js);
+  const jval *tcs = json_get(m, "tool_calls");
+  if (tcs && tcs->t == J_ARR)
+    for (const jval *tc = tcs->kid; tc; tc = tc->next)
+      if (!q4_call(p, tc, err, errn)) return 0;
+  Q4C(p, "<|im_end|>"), Q4C(p, "\n");
+  return 1;
+}
+
+int chat_render_qwen4_vis(const jval *msgs, const jval *tools, const char *effort, int allow_images, chat_prompt *p, char *err, size_t errn) {
+  memset(p, 0, sizeof *p);
+  p->exact = 1;
+  if (!msgs || msgs->t != J_ARR || !msgs->kid) {
+    snprintf(err, errn, "\"messages\" must be a non-empty array");
+    return 0;
+  }
+  if (tools && (tools->t != J_ARR || !tools->kid)) tools = NULL;
+  size_t n_msg = 0;
+  for (const jval *m = msgs->kid; m; m = m->next, n_msg++) {
+    const char *r = role_of(m);
+    if (!r || (strcmp(r, "system") && strcmp(r, "user") && strcmp(r, "assistant") && strcmp(r, "tool"))) {
+      snprintf(err, errn, "a message's role must be system, developer, user, assistant or tool");
+      return 0;
+    }
+  }
+  /* the messages in rendering order: a run of tool results sorted by the position of its call (stable), when every
+   * one of them matches a call of the assistant message before it */
+  const jval **ms = malloc(n_msg * sizeof *ms);
+  unsigned *pos = malloc(n_msg * sizeof *pos);
+  if (!ms || !pos) abort();
+  const jval *calls = NULL;
+  size_t no = 0;
+  for (const jval *m = msgs->kid; m;) {
+    const char *r = role_of(m);
+    if (strcmp(r, "tool")) {
+      if (!strcmp(r, "assistant")) calls = json_get(m, "tool_calls");
+      ms[no++] = m, m = m->next;
+      continue;
+    }
+    const size_t r0 = no;
+    int unresolved = 0;
+    for (; m && !strcmp(role_of(m), "tool"); m = m->next) {
+      ms[no] = m, pos[no] = q4_call_pos(calls, m);
+      unresolved |= !pos[no++];
+    }
+    if (!unresolved)
+      for (size_t a = r0 + 1; a < no; a++) /* insertion sort: stable */
+        for (size_t b = a; b > r0 && pos[b - 1] > pos[b]; b--) {
+          const jval *tm = ms[b];
+          const unsigned tp = pos[b];
+          ms[b] = ms[b - 1], pos[b] = pos[b - 1], ms[b - 1] = tm, pos[b - 1] = tp;
+        }
+  }
+  int ok = 0;
+  char eff[64];
+  snprintf(eff, sizeof eff, "Reasoning effort is set to %s.", effort);
+  Q4C(p, "<|im_start|>system\n"), Q4D(p, eff, strlen(eff));
+  if (tools) {
+    Q4C(p, "\n\n");
+    if (!q4_tools(p, tools, err, errn)) goto done;
+  }
+  Q4C(p, "<|im_end|>\n");
+  for (size_t i = 0; i < no; i++) {
+    const char *r = role_of(ms[i]);
+    const jval *c = json_get(ms[i], "content");
+    if (!strcmp(r, "assistant")) {
+      if (!q4_assistant(p, ms[i], err, errn)) goto done;
+    } else if (!strcmp(r, "tool")) {
+      Q4C(p, "<|im_start|>tool\n");
+      if (!q4_content(p, c, allow_images, err, errn)) goto done;
+      Q4C(p, "\n<|im_end|>\n");
+    } else {
+      const int is_sys = !strcmp(r, "system");
+      Q4C(p, is_sys ? "<|im_start|>system\n" : "<|im_start|>user\n");
+      if (!q4_content(p, c, is_sys ? 0 : allow_images, err, errn)) goto done;
+      Q4C(p, "<|im_end|>\n");
+    }
+  }
+  Q4C(p, "<|im_start|>assistant\n"), Q4C(p, "<think>");
+  if (!strcmp(effort, "off")) Q4C(p, "</think>");
+  ok = 1;
+done:
+  free(ms), free(pos);
+  if (!ok) chat_prompt_free(p);
+  return ok;
+}
+
+int chat_render_qwen4(const jval *msgs, const jval *tools, const char *effort, chat_prompt *p, char *err, size_t errn) {
+  return chat_render_qwen4_vis(msgs, tools, effort, 0, p, err, errn);
 }

@@ -560,14 +560,14 @@ static inline __attribute__((always_inline)) void rqc_math_half(const u32 type, 
     if (rq_split16(type)) {
 #pragma unroll
       for (u32 j = 0; j < wj; j++) {
-        c0[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a0[j], 1, dc.w0, z, 0);
-        c1[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1[j], 1, dc.w1, z, 0);
+        c0[j] = IE_WMMA_IU8(1, a0[j], 1, dc.w0, z, 0);
+        c1[j] = IE_WMMA_IU8(1, a1[j], 1, dc.w1, z, 0);
       }
     } else {
 #pragma unroll
       for (u32 j = 0; j < wj; j++) {
-        c0[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a0[j], 1, dc.w0, z, 0);
-        c0[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1[j], 1, dc.w1, c0[j], 0);
+        c0[j] = IE_WMMA_IU8(1, a0[j], 1, dc.w0, z, 0);
+        c0[j] = IE_WMMA_IU8(1, a1[j], 1, dc.w1, c0[j], 0);
       }
     }
 #pragma unroll
@@ -934,14 +934,14 @@ static inline __attribute__((always_inline)) void rq_swg_step(const u32 type, co
   if (rq_split16(type)) {
 #pragma unroll
     for (u32 j = 0; j < SWG_WJ; j++) {
-      c0[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a0[j], 1, dc->w0, z, 0);
-      c1[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1[j], 1, dc->w1, z, 0);
+      c0[j] = IE_WMMA_IU8(1, a0[j], 1, dc->w0, z, 0);
+      c1[j] = IE_WMMA_IU8(1, a1[j], 1, dc->w1, z, 0);
     }
   } else {
 #pragma unroll
     for (u32 j = 0; j < SWG_WJ; j++) {
-      c0[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a0[j], 1, dc->w0, z, 0);
-      c0[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1[j], 1, dc->w1, c0[j], 0);
+      c0[j] = IE_WMMA_IU8(1, a0[j], 1, dc->w0, z, 0);
+      c0[j] = IE_WMMA_IU8(1, a1[j], 1, dc->w1, c0[j], 0);
     }
   }
 #pragma unroll
@@ -1507,11 +1507,11 @@ static inline __attribute__((always_inline)) void rp_math(const u32 type, const 
         fa0[k] = *(const LDSP v2i *)pa, fa1[k] = *(const LDSP v2i *)(pa + 16);
       }
 #pragma unroll
-      for (u32 k = 0; k < 4u; k++) c0[k] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, fa0[k], 1, dc[k].w0, z, 0);
+      for (u32 k = 0; k < 4u; k++) c0[k] = IE_WMMA_IU8(1, fa0[k], 1, dc[k].w0, z, 0);
 #pragma unroll
       for (u32 k = 0; k < 4u; k++) {
-        if (rq_split16(type)) c1[k] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, fa1[k], 1, dc[k].w1, z, 0);
-        else c0[k] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, fa1[k], 1, dc[k].w1, c0[k], 0);
+        if (rq_split16(type)) c1[k] = IE_WMMA_IU8(1, fa1[k], 1, dc[k].w1, z, 0);
+        else c0[k] = IE_WMMA_IU8(1, fa1[k], 1, dc[k].w1, c0[k], 0);
       }
 #pragma unroll
       for (u32 k = 0; k < 4u; k++) {
@@ -1527,15 +1527,15 @@ static inline __attribute__((always_inline)) void rp_math(const u32 type, const 
       const LDSP u8 *pa = lx + (16u * j + (l & 15u)) * RI_LS + (4u * hb + k) * 32u + 8u * h;
       const v2i a0 = *(const LDSP v2i *)pa, a1 = *(const LDSP v2i *)(pa + 16);
       if (type == IE_RQ_Q2_K) {
-        ai[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a0, 1, dc[k].w0, ai[j], 0);
-        ai[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1, 1, dc[k].w1, ai[j], 0);
+        ai[j] = IE_WMMA_IU8(1, a0, 1, dc[k].w0, ai[j], 0);
+        ai[j] = IE_WMMA_IU8(1, a1, 1, dc[k].w1, ai[j], 0);
       } else if (rq_split16(type)) {
-        const v8i c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a0, 1, dc[k].w0, z, 0);
-        const v8i c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1, 1, dc[k].w1, z, 0);
+        const v8i c0 = IE_WMMA_IU8(1, a0, 1, dc[k].w0, z, 0);
+        const v8i c1 = IE_WMMA_IU8(1, a1, 1, dc[k].w1, z, 0);
         ai[j] += mul24v(c0, (v8i)(dc[k].i0)) + mul24v(c1, (v8i)(dc[k].i1));
       } else {
-        v8i c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a0, 1, dc[k].w0, z, 0);
-        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1, 1, dc[k].w1, c, 0);
+        v8i c = IE_WMMA_IU8(1, a0, 1, dc[k].w0, z, 0);
+        c = IE_WMMA_IU8(1, a1, 1, dc[k].w1, c, 0);
         ai[j] += mul24v(c, (v8i)(dc[k].i0));
       }
       __asm__ volatile("" : "+v"(ai[j]));
@@ -1644,8 +1644,8 @@ static inline __attribute__((always_inline)) void gemm_ri(const u32 type, const 
       for (u32 j = 0; j < RI_WJ; j++) {
         const v2i ah = *(const LDSP v2i *)(ri_sh[bf] + (16u * j + (l & 15u)) * 16u + 8u * h);
         const v2i al = *(const LDSP v2i *)(ri_sl[bf] + (16u * j + (l & 15u)) * 16u + 8u * h);
-        const v8i rh = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, ah, 1, nbv, z, 0);
-        const v8i rl = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, al, 1, nbv, z, 0);
+        const v8i rh = IE_WMMA_IU8(1, ah, 1, nbv, z, 0);
+        const v8i rl = IE_WMMA_IU8(1, al, 1, nbv, z, 0);
         am[j] = (rh << 4) + rl;
       }
     }

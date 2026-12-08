@@ -1,7 +1,7 @@
 """The loops of one kernel in a hsaco (llvm-objdump): each backward branch's body with its instruction count by kind
 (dot4, other VALU, LDS, global loads, scalar, waits). Lists the loops, longest first.
 usage: python tools/kernel_isa.py FILE.hsaco KERNEL [--dump N] (--dump: print loop N's instructions)
-The LLVM tools come from $LLVM_BIN, or from the .rocm-venv next to engine/ (as in the build scripts)."""
+The LLVM tools come from $LLVM_BIN, or from the .rocm-venv next to engine/ (as in the build scripts); IE_MCPU=gfx1151 for RDNA3.5."""
 import collections
 import os
 import re
@@ -10,7 +10,7 @@ import sys
 
 llvm_bin = os.environ.get('LLVM_BIN') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '.rocm-venv',
                                                       'Lib', 'site-packages', '_rocm_sdk_core', 'lib', 'llvm', 'bin')
-llvm = os.path.join(llvm_bin, 'llvm-objdump.exe')
+llvm = os.path.join(llvm_bin, 'llvm-objdump.exe' if os.name == 'nt' else 'llvm-objdump')
 args = sys.argv[1:]
 dump = None
 if '--dump' in args:
@@ -18,7 +18,7 @@ if '--dump' in args:
     dump = int(args[i + 1])
     del args[i:i + 2]
 hs, kern = args[0], args[1]
-t = subprocess.run([llvm, '-d', '--mcpu=gfx1201', '--disassemble-symbols=' + kern, hs], capture_output=True, text=True,
+t = subprocess.run([llvm, '-d', '--mcpu=' + os.environ.get('IE_MCPU', 'gfx1201'), '--disassemble-symbols=' + kern, hs], capture_output=True, text=True,
                    errors='replace').stdout
 ins = []  # (addr, mnemonic, text)
 for line in t.splitlines():

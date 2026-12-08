@@ -91,7 +91,10 @@ uint32_t prefill_at(backend *b, const graph *g, uint32_t vocab, const uint32_t *
 uint32_t spec_verify_max(void);
 /* The most MTP drafts per step (before the backend is made): the verify room holds 1 + D tokens. */
 void spec_set_draft(uint32_t D);
+uint32_t spec_draft_max(void);
 uint32_t spec_room(uint32_t draft);
+/* DFlash/MTP auto-switch default: 0 on Qwen4 (opt-in via IE_DFLASH_AUTO=1), 1 on other arches (opt-out =0). */
+int gen_dflash_auto(const model *m, const graph *g);
 uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out, uint32_t n_prompt, uint32_t total, uint32_t D,
                        int64_t eos, int stop, uint32_t first, uint32_t hrow, sampler *sp, uint32_t V, double *gen_ms,
                        uint32_t *n_steps, uint32_t *n_acc, float pmin, uint32_t *n_drafted, gen_emit emit, void *ectx,
@@ -115,6 +118,12 @@ typedef struct {
   uint64_t hash;     /* content hash for in-memory KV cache matching */
   const float *embd; /* [n_tok * m->dim] f32 embeddings */
 } gen_img;
+
+uint32_t prefill_at_vis(backend *b, const graph *g, uint32_t vocab, const uint32_t *toks, uint32_t n, uint32_t pos0,
+                        uint32_t chunk, int mtp, ppl_acc *pa, uint32_t *hrow,
+                        const gen_img *imgs, uint32_t n_imgs, uint32_t dim);
+uint32_t gen_apply_mrope(backend *b, const model *m, const graph *g,
+                         const gen_img *imgs, uint32_t n_imgs, uint32_t n_prompt, uint32_t n_rope);
 
 typedef struct {
   float temp, top_p; /* temp <= 0: greedy */

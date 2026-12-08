@@ -12,7 +12,7 @@ if [ "$#" -gt 0 ]; then shift; fi
 mkdir -p "$(dirname "$OUT")"
 "$CLANG" -x c -std=c11 -Wall -Wextra --target=amdgcn-amd-amdhsa -mcpu=gfx1201 -nogpulib -O3 -Ibuild "$@" \
   -S -emit-llvm -o "$OUT.ll.tmp" kernels/ie_vision_kernels.c
-sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' \
+sed -E '/amdgpu-flat-work-group-size/! { /^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/; }' \
   "$OUT.ll.tmp" > "$OUT.ll"
 "$CLANG" -nogpulib --target=amdgcn-amd-amdhsa -mcpu=gfx1201 -O3 -c -o "$OUT.o" "$OUT.ll"
 "$LINK" -shared -o "$OUT" "$OUT.o"
