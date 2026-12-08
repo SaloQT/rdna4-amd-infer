@@ -21,9 +21,12 @@ import sys
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROCM_BIN = os.path.join(HERE, "..", "..", "..", ".rocm-venv", "Lib", "site-packages", "_rocm_sdk_libraries", "bin")
-os.add_dll_directory(os.path.abspath(ROCM_BIN))
-H = C.CDLL("amdhip64_7.dll")
+if os.name == "nt":
+    ROCM_BIN = os.path.join(HERE, "..", "..", "..", ".rocm-venv", "Lib", "site-packages", "_rocm_sdk_libraries", "bin")
+    os.add_dll_directory(os.path.abspath(ROCM_BIN))
+    H = C.CDLL("amdhip64_7.dll")
+else:
+    H = C.CDLL("libamdhip64.so")
 
 PAD = 1 << 20  # bytes of padding after every buffer (filled with a NaN pattern)
 

@@ -8,7 +8,7 @@
 
 #include "gguf.h"
 
-enum { ARCH_LLAMA = 0, ARCH_QWEN2 = 1, ARCH_QWEN35 = 2, ARCH_FLINT = 3, ARCH_RICURSIVE = 4, ARCH_INKLING2 = 5 };
+enum { ARCH_LLAMA = 0, ARCH_QWEN2 = 1, ARCH_QWEN35 = 2, ARCH_FLINT = 3, ARCH_RICURSIVE = 4, ARCH_INKLING2 = 5, ARCH_QWEN4 = 6 };
 enum { ROPE_NORM = 0, ROPE_NEOX = 1 }; /* NORM: pairs (2i, 2i+1); NEOX: (i, i + hd/2) */
 
 /* A weight matrix: rows x cols, y = W x. */
@@ -48,6 +48,8 @@ typedef struct {
   /* 1: the streaming load puts d0, d1 in pinned host memory the device reads
    * (the token embedding: one row per token, 1.3 GB of VRAM saved) */
   int host;
+  /* MAT_Q8 experts on the GPU: d0, d1 in the tiled layout (ie_q8t_blk), the kernels' kind IE_KIND_Q8T */
+  int tiled;
   struct mat_lora *lora;
   /* A Hadamard-folded weight (prism.hadamard): 0 none, else 1 + the index in model.had_sign of the sign vector of
    * width cols. Its GEMV reads the Q8 of OP_HADQ (the rotated f32 input), never the producer's Q8 copy (matvec_into).
@@ -120,6 +122,18 @@ typedef struct {
   vec q_clip, rel_clip, rel_bias;
   vec attn_res_q, ffn_res_q;
   ink_loop_ctrl loop[4]; /* 0: q/attn, 1: k, 2: v, 3: mlp */
+  /* qwen4 (qwen4exp): gated shared expert, Hyper-Connections (HC), and Engram/PLE */
+  vec shexp_gate;
+  vec hc_anorm, hc_fnorm;
+  mat hc_adown, hc_aup, hc_fdown, hc_fup;
+  int has_ple;
+  uint32_t pli;
+  mat ple_key, ple_val;
+  vec ple_conv, ple_nkey, ple_nqry, ple_nconv;
+  /* qwen4 QSA/DSA sparse indexer (opt-in IE_DSA=1): wqk = [q_proj (4*128); k_proj (128)] x dim in BF16 */
+  uint32_t idx_kpool;
+  uint16_t *idx_wqk;
+  vec idx_q_norm, idx_k_norm;
 } layer;
 
 /* DFlash 2 drafter (z-lab/dflash, a separate GGUF, architecture "dflash"):
@@ -133,13 +147,13 @@ typedef struct {
 typedef struct {
   vec attn_norm, ffn_norm, q_norm, k_norm;
   vec aconv_base, fconv_base; /* [2][kernel][dim]: [0] before, [1] after the sublayer */
-  mat wq, wk, wv, wo, wgate, wup, wdown, wgu, aconv, fconv; /* aconv, fconv: dim -> 2*kernel*groups */
+  mat wq, wk, wv, wqkv, wkv, wo, wgate, wup, wdown, wgu, aconv, fconv; /* aconv, fconv: dim -> 2*kernel*groups */
 } df_layer;
 typedef struct {
   uint32_t n_layer, dim, ffn, n_head, n_kv, hd, block, window, mask, top_k, rank, kernel, group;
   /* DFlash2: the two-tap convolutions and the selector; DFlash v1 (z-lab Qwen3.5 drafters) has
    * neither: plain pre-norm layers, the top candidate of each position */
-  int has_conv, has_sel;
+  int has_conv, has_sel, is_causal;
   uint32_t n_tl, tl[8]; /* target layers (0-based): their outputs, concatenated, are fc's input */
   float eps, rope_base;
   vec enc_norm, out_norm;
@@ -180,9 +194,23 @@ typedef struct {
    * values), conv window; conv_dim = 2 * n_kh * sd + n_vh * sd. */
   uint32_t n_kh, n_vh, sd, d_conv, conv_dim;
   /* flint MoE: experts, experts per token, expert FFN, shared expert FFN;
-   * the routing weights are normalized and scaled by escale */
+   * the routing weights are normalized and scaled by escale.
+   * moe_softmax: 1 for softmax routing (qwen4), 0 for sigmoid (flint/inkling2).
+   * gdn_sigmoid: 1 for sigmoid(z) GDN output gate (qwen4), 0 for silu(z) (qwen35). */
   uint32_t n_exp, n_used, eff, sff;
   float escale;
+  int moe_softmax, gdn_sigmoid;
+  /* qwen4 Hyper-Connections (HC) and Engram/PLE */
+  uint32_t hc_count, hc_lr, hc_dim;
+  vec out_hc_norm;
+  mat out_hc_down, out_hc_up;
+  uint32_t n_ple, ple_ngram, ple_hpn, ple_n_heads, ple_hd, ple_dim, ple_conv_k, ple_eos, ple_img;
+  uint64_t ple_mult[8], ple_head_off[32], ple_head_vocab[32];
+  const uint8_t *ple_data; /* host-mmap'd per_layer_token_embd.weight (0 VRAM) */
+  uint32_t ple_type, ple_row_bytes;
+  uint64_t ple_rows;
+  /* qwen4 QSA/DSA sparse indexer metadata (loaded when IE_DSA=1) */
+  uint32_t idx_nh, idx_hd, idx_topk, n_idx_layers;
   /* ricursive: the embedding row scale (0: none, a folded checkpoint) and the
    * FFN clamp bound (0: none) */
   float emb_scale, swiglu_clamp;
@@ -205,7 +233,9 @@ typedef struct {
    * rmsnorm(.) * head_norm (this is also the h of the next draft) and the
    * output matrix. */
   int has_mtp;
-  mat eh;
+  mat eh, eh_h;
+  vec mtp_hc_norm;
+  mat mtp_hc_down, mtp_hc_up;
   /* IE_MTP_EMBED=1: the MTP head reads its input token from the head file's own token_embd (Q8_0 or Q4_0, in host
    * memory) instead of tok; rows == 0: tok */
   mat mtp_tok;
@@ -316,6 +346,12 @@ extern void (*ie_mat_sink)(mat *w);
 void model_load(model *m, gguf_file *g);
 void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter);
 void model_free(model *m);
+/* Host-side Engram/PLE hash + gather from host-mmap'd per_layer_token_embd.weight (0 VRAM). */
+void model_ple_gather(const model *m, const uint32_t *toks, uint32_t pos, uint32_t T, float *out, uint32_t out_stride_f);
+void model_ple_gather_tree(const model *m, const uint32_t *hist, const uint32_t *tree_toks, const unsigned char *tr_tab, uint32_t pos, uint32_t T, float *out, uint32_t out_stride_f);
+/* After a backend copied the weights to the device: the main file's pages first in line for reclaim, and (Qwen4) the
+ * PLE table read into the page cache in the background. */
+void model_weights_uploaded(const model *m);
 /* Repack GGUF Q4_0 bytes (w->rows, w->cols, w->nb set) into w->qw, w->qs. */
 void repack_q4(mat *w, const uint8_t *src);
 /* A matrix of rows x cols from GGUF bytes of type ttype, as model_load
@@ -435,6 +471,25 @@ enum {
    *      (escale = ie_hadq_scale(hbs), set by the graph).
    * Tokens: as OP_QUANT, token t reads a + t * bufs[a].stride and writes b + t * bufs[b].stride. */
   OP_HADQ,
+  /* qwen4 Hyper-Connections (HC) and Engram/PLE ops:
+   *  OP_HC_INIT:    b[s * n + d] = a[d] for s < nh, d < n.
+   *  OP_GRMSNORM:   nh independent groups of n floats: b[s*n + d] = rmsnorm(a[s*n..], eps) * v[s*n + d]; optional Q8 in qo.
+   *  OP_HC_SILU:    b[i] = silu(a[i] * escale) for i < n; optional Q8 in qo.
+   *  OP_HC_MIX:     b[d] = escale * sum_{s < nh} a[s*n + d] * sigmoid(c[s*n + d]) for d < n; optional Q8 in qo.
+   *  OP_HC_COMBINE: w[s] = 2 * sigmoid(gt[gtoff/4 + s] * escale); b[s*n + d] = a[s*n + d] + c[d] * w[s].
+   *  OP_SHEXP_GATE: sg = sigmoid(dot(c[0..n-1], v[0..n-1])); b[i] = a[i] * sg for i < n.
+   *  OP_PLE_GATE:   per-stream dot_s = dot(a[s], c[s]) / sqrt(n); g_s = sigmoid(sgn(dot_s)*sqrt(max(|dot_s|, 1e-6))); b[s,d] = gt[d] * g_s.
+   *  OP_PLE_CONV:   dilated causal depthwise conv1d (kern=4, dilation=nh, ring slot scoff) + SiLU + res + c -> b. */
+  OP_HC_INIT,
+  OP_GRMSNORM,
+  OP_HC_SILU,
+  OP_HC_MIX,
+  OP_HC_COMBINE,
+  OP_SHEXP_GATE,
+  OP_PLE_GATE,
+  OP_PLE_CONV,
+  OP_HC_MEAN,
+  OP_QSA_INDEX, /* qwen4 QSA/DSA indexer: BF16 q/k proj + k_raw/k_pool update + q_rot (a = attn_in) */
 };
 
 typedef struct {
@@ -568,6 +623,7 @@ typedef struct {
   uint32_t n_mtp, i_dfc, i_dfb;
   int df_feat, df_logits, df_sel;
   int ds_feat; /* DSpark: 4 target layer hidden states [4 * dim] per token (-1: none) */
+  int ple_emb; /* qwen4: host-gathered PLE embeddings [ple_dim] per token (-1: none) */
   uint32_t visit_start[64]; /* R35 inkling2: op index where logical visit il (0..n_visits_rec-1) begins */
   uint32_t n_visits_rec;
   /* IE_DF_CAPTURE only (else -1): the drafter's context input for every
@@ -661,6 +717,8 @@ void graph_cap_logits(graph *g);
 /* Before plan_arena (GPU only): when Inkling-2 R6 fused prefill IQ3_XXS+SITU (bit 57) is active, cap exp_gu to 16 rows
  * (36 MiB -> 1.125 MiB at C512) while keeping T=1..16 unfused/verify intact. */
 void graph_cap_exp_gu(graph *g, const model *m);
+/* Populate g->rope_cos / g->rope_sin lazily if graph_build deferred them for GPU on-the-fly RoPE. */
+void graph_ensure_rope(graph *g, const model *m);
 void graph_free(graph *gr);
 /* The ring of a sliding window layer: the smallest power of two >= win +
  * max(IE_KV_SLACK, graph T) (room for the tokens of one run), at most n_ctx. */

@@ -390,12 +390,12 @@ static inline __attribute__((always_inline)) void t16_step1(const u32 type, cons
   const v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
   f8 t;
   if (rq_split16(type)) {
-    const v8i c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a0, 1, dc->w0, z, 0);
-    const v8i c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1, 1, dc->w1, z, 0);
+    const v8i c0 = IE_WMMA_IU8(1, a0, 1, dc->w0, z, 0);
+    const v8i c1 = IE_WMMA_IU8(1, a1, 1, dc->w1, z, 0);
     t = __builtin_convertvector(c0, f8) * dc->s0 + __builtin_convertvector(c1, f8) * dc->s1;
   } else {
-    v8i c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a0, 1, dc->w0, z, 0);
-    c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1, 1, dc->w1, c0, 0);
+    v8i c0 = IE_WMMA_IU8(1, a0, 1, dc->w0, z, 0);
+    c0 = IE_WMMA_IU8(1, a1, 1, dc->w1, c0, 0);
     t = __builtin_convertvector(c0, f8) * dc->s0;
     if (type == IE_RQ_Q2_K) {
       const f8 sa0 = *(const LDSP f8 *)(lsa_k + 8u * h);
@@ -571,8 +571,8 @@ static inline __attribute__((always_inline)) void t16_run_q8(const G u8 *qw, con
       const LDSP u8 *pa = lx + (l & 15u) * RQ_LS + k * 32u + 8u * h;
       const v2i a0 = *(const LDSP v2i *)pa, a1 = *(const LDSP v2i *)(pa + 16u);
       const f8 dx = *(const LDSP f8 *)(lsx + k * T16_T + 8u * h);
-      v8i c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a0, 1, cur.w0[k], z, 0);
-      c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1, 1, cur.w1[k], c0, 0);
+      v8i c0 = IE_WMMA_IU8(1, a0, 1, cur.w0[k], z, 0);
+      c0 = IE_WMMA_IU8(1, a1, 1, cur.w1[k], c0, 0);
       acc += __builtin_convertvector(c0, f8) * (cur.sw[k] * dx);
       __asm__ volatile("" : "+v"(acc));
     }

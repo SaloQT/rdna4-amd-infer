@@ -87,10 +87,10 @@ static inline void nf_rmsnorm_slice_f32(const G float *x, const G float *w, G fl
     if (y) *(G f32x4 *)(y + base) = y4;
     if (q) {
       *(LDSP f32x4 *)&nf_sh[wv][l * 4u] = y4;
-      __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+      __asm__ volatile(IE_ASM_WAIT_DS ::: "memory");
 #pragma unroll
       for (u32 m = 0; m < 4u; m++) quant_wave(nf_sh[wv][32u * m + l], q_blk_off + b0 + m, q, nb_tot);
-      __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+      __asm__ volatile(IE_ASM_WAIT_DS ::: "memory");
     }
   } else {
     for (u32 m = 0; m < 4u; m++) {
@@ -192,10 +192,10 @@ KERNEL ie_rmsnorm_res_mt(const G float *x, const G float *res, G float *x_out, c
     if (y) *(G f32x4 *)(y + base) = y4;
     if (q) {
       *(LDSP f32x4 *)&nf_sh[wv][l * 4u] = y4;
-      __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+      __asm__ volatile(IE_ASM_WAIT_DS ::: "memory");
 #pragma unroll
       for (u32 m = 0; m < 4u; m++) quant_wave(nf_sh[wv][32u * m + l], b0 + m, q, nb);
-      __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+      __asm__ volatile(IE_ASM_WAIT_DS ::: "memory");
     }
   } else {
     for (u32 m = 0; m < 4u; m++) {

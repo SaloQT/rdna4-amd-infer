@@ -196,6 +196,10 @@ IE_FN(u32, ie_q8_src_qbyte, (u32 r, u32 b, u32 k, u32 nb)) { return (r * nb + b)
  * of the source bytes). The f16 scales are a separate array (r * nb + b). */
 IE_FN(u32, ie_q8_dst_word, (u32 r, u32 b, u32 w, u32 nb)) { return (r * nb + b) * 8u + w; }
 IE_FN(u32, ie_q8_dst_scale, (u32 r, u32 b, u32 nb)) { return r * nb + b; }
+/* The tiled Q8_0 layout of GPU expert matrices (mat.tiled, rows % 16 == 0): the 16 rows of a tile block by block, so
+ * a 16-row tile streams from one contiguous range. Block b of row r: words ie_q8t_blk * 8 .., scale ie_q8t_blk. */
+IE_FN(u32, ie_q8t_blk, (u32 r, u32 b, u32 nb)) { return ((r >> 4) * nb + b) * 16u + (r & 15u); }
+#define IE_KIND_Q8T 9u /* the kernels' kind argument for a tiled MAT_Q8 matrix (MAT_Q8 = 2: row-major) */
 
 /* The inverse of ie_q8_dst_word. */
 IE_FN(u32, ie_q8_word_row, (u32 i, u32 nb)) { return (i / 8u) / nb; }

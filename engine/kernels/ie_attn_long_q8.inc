@@ -76,10 +76,10 @@ static inline __attribute__((always_inline)) v8f al_q8_kqt_blocks(const u32x4 kq
     const h8 ql1 = *(const LDSP h8 *)(ql + qoff + 8u);
     const h8 kb0 = al_i8_to_h8(kq[blk][0], kq[blk][1]);
     const h8 kb1 = al_i8_to_h8(kq[blk][2], kq[blk][3]);
-    v8f t = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kb0, qh0, zero);
-    t = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kb0, ql0, t);
-    t = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kb1, qh1, t);
-    t = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kb1, ql1, t);
+    v8f t = IE_WMMA_F16(kb0, qh0, zero);
+    t = IE_WMMA_F16(kb0, ql0, t);
+    t = IE_WMMA_F16(kb1, qh1, t);
+    t = IE_WMMA_F16(kb1, ql1, t);
     const u32 kw = ksc4[blk >> 1];
     const float my_ks = (float)__builtin_bit_cast(f16, (u16)((blk & 1u) ? (kw >> 16) : kw));
 #pragma unroll
@@ -129,7 +129,7 @@ static inline __attribute__((always_inline)) void al_q8_pv_step(u32x4 vrk, f16 v
     sc[(16u * hl + 8u + e) * AL_SS + rl] = vh1[e];
   }
   if (hl == 0u) al_q8_vs[w][rl] = (float)vsck * inv_w;
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_ASM_WAIT_DS ::: "memory");
   const h8 b0 = *(const LDSP h8 *)(sc + rl * AL_SS + 8u * hl);
   const h8 b1 = *(const LDSP h8 *)(sc + (16u + rl) * AL_SS + 8u * hl);
   const h8 ah = *(const LDSP h8 *)(pp + rl * AL_PS + 16u * kt + 8u * hl);
@@ -143,18 +143,18 @@ static inline __attribute__((always_inline)) void al_q8_pv_step(u32x4 vrk, f16 v
     ahs[e] = hv;
     als[e] = (f16)(p_sc - (float)hv);
   }
-  v8f t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ahs, b0, zero);
-  v8f t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ahs, b1, zero);
+  v8f t0 = IE_WMMA_F16(ahs, b0, zero);
+  v8f t1 = IE_WMMA_F16(ahs, b1, zero);
   if (!(AL_DBG & 16)) {
-    t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(als, b0, t0);
-    t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(als, b1, t1);
+    t0 = IE_WMMA_F16(als, b0, t0);
+    t1 = IE_WMMA_F16(als, b1, t1);
   }
 #pragma unroll
   for (u32 v = 0; v < 8u; v++) {
     (*acc0)[v] = __builtin_fmaf(t0[v], w_sc, (*acc0)[v]);
     (*acc1)[v] = __builtin_fmaf(t1[v], w_sc, (*acc1)[v]);
   }
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_ASM_WAIT_DS ::: "memory");
 }
 
 static inline __attribute__((always_inline)) void al_q8_pv_tile(const G kvt *vc, u32x4 vrk, f16 vsck,

@@ -12,7 +12,7 @@
 #endif
 
 /* GGML tensor types that the engine reads. */
-enum { GGML_F32 = 0, GGML_F16 = 1, GGML_Q4_0 = 2, GGML_Q8_0 = 8, GGML_Q2_K = 10, GGML_Q4_K = 12, GGML_Q5_K = 13, GGML_Q6_K = 14,
+enum { GGML_F32 = 0, GGML_F16 = 1, GGML_Q4_0 = 2, GGML_Q5_0 = 6, GGML_Q5_1 = 7, GGML_Q8_0 = 8, GGML_Q2_K = 10, GGML_Q4_K = 12, GGML_Q5_K = 13, GGML_Q6_K = 14,
        GGML_IQ2_XXS = 16, GGML_IQ2_XS = 17, GGML_IQ3_XXS = 18, GGML_IQ1_S = 19, GGML_IQ4_NL = 20, GGML_IQ3_S = 21, GGML_IQ2_S = 22, GGML_IQ4_XS = 23,
        GGML_IQ1_M = 29, GGML_BF16 = 30, GGML_Q2_0 = 42 };
 /* The MAT_RAWQ tag (mat.sub) of GGML_Q2_0: the raw kernels select types with 32-bit masks, so type 42 is stored
@@ -35,5 +35,9 @@ uint16_t ie_f32_to_f16(float f);
  *   bytes [32 nb, 36 nb)    : the float scale d of each block
  *   bytes [36 nb, 40 nb)    : the u32 sum of the 32 int8 values (asum)   */
 static inline size_t q8_bytes(uint32_t nb) { return (size_t)nb * 40u; }
+
+/* Suite-mode epoch (bumped per --suite case so static getenv() caches reload) and active flag. */
+extern uint64_t ie_env_epoch;
+extern int ie_suite_mode;
 
 #endif

@@ -26,15 +26,25 @@ all: $(B)/ie-run $(B)/ie-serve $(B)/smp_demo $(B)/smp_demo.hsaco $(B)/ie_kernels
 $(B):
 	mkdir -p $(B)
 
-$(B)/ie-run: $(SRC) $(HDR) | $(B)
-	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDLIBS)
+# Image input on Linux uses bundled public-domain stb_image.h by default (zero
+# external -lpng/-ljpeg deps). SYSTEM_IMAGE=1 switches to system libpng/libjpeg;
+# NO_IMAGE=1 builds without image decoding (image input answers with an error).
+ifeq ($(NO_IMAGE),1)
+SERVE_IMG = -DIE_NO_IMAGE
+else ifeq ($(SYSTEM_IMAGE),1)
+SERVE_IMG = -DIE_SYSTEM_IMAGE -lpng -ljpeg
+else
+SERVE_IMG =
+endif
 
-# ie-serve: the OpenAI-compatible HTTP server (SERVE.md). Image input decodes
-# PNG and JPEG with libpng/libjpeg outside Windows.
+$(B)/ie-run: $(SRC) src/vision.c $(HDR) src/vision.h src/stb_image.h | $(B)
+	$(CC) $(CFLAGS) -DIE_RUN_VISION -o $@ $(SRC) src/vision.c $(LDLIBS) -lpthread $(SERVE_IMG)
+
+# ie-serve: the OpenAI-compatible HTTP server (SERVE.md).
 SERVE_SRC = $(ENGINE_SRC) src/tok.c src/json.c src/chat.c src/vision.c src/serve.c
-SERVE_HDR = $(HDR) src/tok.h src/tok_unicode.h src/json.h src/chat.h src/vision.h
+SERVE_HDR = $(HDR) src/tok.h src/tok_unicode.h src/json.h src/chat.h src/vision.h src/stb_image.h
 $(B)/ie-serve: $(SERVE_SRC) $(SERVE_HDR) | $(B)
-	$(CC) $(CFLAGS) -o $@ $(SERVE_SRC) $(LDLIBS) -lpthread -lpng -ljpeg
+	$(CC) $(CFLAGS) -o $@ $(SERVE_SRC) $(LDLIBS) -lpthread $(SERVE_IMG)
 
 # The prompt cache of gen_run (also in make test, on the CPU)
 $(B)/cache_check: tools/cache_check.c $(ENGINE_SRC) $(HDR) | $(B)
@@ -61,9 +71,9 @@ tokcheck: $(B)/tok_check
 # GPU kernels: C -> LLVM IR. clang 18 does not accept the attribute
 # amdgpu_flat_work_group_size in C, so the IR gets
 # "amdgpu-flat-work-group-size"="256,256" (all kernels run with 256 threads).
-$(B)/ie_kernels.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) core/ie_core.h | $(B)
+$(B)/ie_kernels.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) $(wildcard kernels/rsi/*.inc) $(wildcard kernels/*.h) core/ie_core.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -S -emit-llvm -o $@.tmp $<
-	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
+	sed -E '/amdgpu-flat-work-group-size/! { /^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/; }' $@.tmp > $@
 	rm -f $@.tmp
 
 $(B)/ie_kernels.o: $(B)/ie_kernels.ll
@@ -72,29 +82,29 @@ $(B)/ie_kernels.o: $(B)/ie_kernels.ll
 $(B)/ie_kernels.hsaco: $(B)/ie_kernels.o
 	$(GPU_LD) -shared -o $@ $<
 
-$(B)/ie_kernels_q8.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) core/ie_core.h | $(B)
+$(B)/ie_kernels_q8.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) $(wildcard kernels/rsi/*.inc) $(wildcard kernels/*.h) core/ie_core.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -DIE_KV_Q8 -I$(B) -S -emit-llvm -o $@.tmp $<
-	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
+	sed -E '/amdgpu-flat-work-group-size/! { /^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/; }' $@.tmp > $@
 	rm -f $@.tmp
 
-$(B)/ie_kernels_q4.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) core/ie_core.h | $(B)
+$(B)/ie_kernels_q4.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) $(wildcard kernels/rsi/*.inc) $(wildcard kernels/*.h) core/ie_core.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -DIE_KV_Q4 -I$(B) -S -emit-llvm -o $@.tmp $<
-	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
+	sed -E '/amdgpu-flat-work-group-size/! { /^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/; }' $@.tmp > $@
 	rm -f $@.tmp
 
 $(B)/ie_inkling_kernels.ll: kernels/ie_inkling_kernels.c $(wildcard kernels/ie_inkling_*.inc) core/ie_core.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -I$(B) -S -emit-llvm -o $@.tmp $<
-	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
+	sed -E '/amdgpu-flat-work-group-size/! { /^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/; }' $@.tmp > $@
 	rm -f $@.tmp
 
 $(B)/ie_saluki_kernels.ll: kernels/ie_saluki_kernels.c $(wildcard kernels/*.inc) core/ie_core.h | $(B)
 	$(GPU_CC) -x c -std=c11 --target=amdgcn-amd-amdhsa -mcpu=$(GPU_ARCH) -nogpulib -O3 -I$(B) -S -emit-llvm -o $@.tmp $<
-	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
+	sed -E '/amdgpu-flat-work-group-size/! { /^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/; }' $@.tmp > $@
 	rm -f $@.tmp
 
-$(B)/ie_vision_kernels.ll: kernels/ie_vision_kernels.c $(wildcard kernels/ie_vision_*.inc) core/ie_core.h | $(B)
+$(B)/ie_vision_kernels.ll: kernels/ie_vision_kernels.c $(wildcard kernels/ie_vision_*.inc) $(wildcard kernels/*.h) core/ie_core.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -I$(B) -S -emit-llvm -o $@.tmp $<
-	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
+	sed -E '/amdgpu-flat-work-group-size/! { /^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/; }' $@.tmp > $@
 	rm -f $@.tmp
 
 $(B)/ie_kernels_q8.o $(B)/ie_kernels_q4.o $(B)/ie_inkling_kernels.o $(B)/ie_saluki_kernels.o $(B)/ie_vision_kernels.o: $(B)/%.o: $(B)/%.ll
@@ -161,8 +171,10 @@ $(B)/ext_test: tests/ext_test.c core/ie_ext.h $(TEST_SRC) $(HDR) | $(B)
 	$(CC) $(CFLAGS) -o $@ tests/ext_test.c $(TEST_SRC) $(LDLIBS)
 $(B)/vocab_shortlist_test: tests/vocab_shortlist_test.c $(TEST_SRC) $(HDR) | $(B)
 	$(CC) $(CFLAGS) -o $@ tests/vocab_shortlist_test.c $(TEST_SRC) $(LDLIBS)
-$(B)/vision_cache_test: tests/vision_cache_test.c src/vision.c src/vision.h | $(B)
-	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -o $@ tests/vision_cache_test.c $(LDLIBS) -lpthread -lpng -ljpeg -Wl,--gc-sections
+$(B)/vision_cache_test: tests/vision_cache_test.c src/vision.c src/vision.h src/stb_image.h | $(B)
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -o $@ tests/vision_cache_test.c $(LDLIBS) -lpthread $(SERVE_IMG) -Wl,--gc-sections
+$(B)/vision_test: tests/vision_test.c $(ENGINE_SRC) src/vision.c $(HDR) src/vision.h src/stb_image.h | $(B)
+	$(CC) $(CFLAGS) -o $@ tests/vision_test.c $(ENGINE_SRC) src/vision.c $(LDLIBS) -lpthread $(SERVE_IMG)
 $(B)/mrope_restore_test: tests/mrope_restore_test.c src/gen.c src/gen.h src/common.c | $(B)
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -o $@ tests/mrope_restore_test.c src/common.c $(LDLIBS) -lpthread -Wl,--gc-sections
 

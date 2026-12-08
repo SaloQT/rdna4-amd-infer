@@ -37,14 +37,23 @@ typedef struct {
    * (ring[slot][conv_dim], slot = pos % 4) and S[head][i (key)][j (value)] */
   float *ring, *st;
   float *sc_ring; /* inkling2 sconv ring state: sc_tot * 4 floats ((scoff + ch) * 4 + (pos & 3)) */
+  float *ple_ring; /* qwen4 PLE dilated conv ring: n_ple * 16 * hc_dim floats */
+  uint32_t *ple_toks; /* qwen4 token history [n_ctx] for PLE n-gram hashing */
   float *snap_ring[IE_SNAP_MAX], *snap_st[IE_SNAP_MAX]; /* the prompt cache snapshots (cpu_snap) */
-  float *snap_sc[IE_SNAP_MAX];
+  float *snap_sc[IE_SNAP_MAX], *snap_ple[IE_SNAP_MAX];
   float *snap_kv[IE_SNAP_MAX];                /* and the KV rings of the sliding window layers (flint) */
   float *hq; /* OP_HADQ: the rotated f32 input before its Q8 (the largest n of the graph's OP_HADQ ops) */
+  float *dfk, *dfv;       /* DFlash committed KV ring: [n_layer][df_ring][n_kv * hd] */
+  float *dfk_br, *dfv_br; /* DFlash batched per-branch scratch KV: [n_layer][16][n_kv * hd] */
+  u32 df_ring;
+  u32 df_batch_n_br, df_batch_kv_end;
+  u32 df_batch_len[4];
   int dump; /* IE_DUMP_OPS=1: print every op's output (debug only) */
 } cpu_backend;
 
 #define BUF(b, id) ((void *)((b)->arena + (b)->g->bufs[id].off))
+static inline u32 cpu_buf_row(const buf *bf, u32 t) { return bf->rows && t >= bf->rows ? bf->rows - 1u : t; }
+#define BUF_T(b, id, t) ((void *)((b)->arena + (b)->g->bufs[id].off + (size_t)cpu_buf_row(&(b)->g->bufs[id], (t)) * (b)->g->bufs[id].stride))
 
 /* ---------------------------------------------------------------- kernels */
 
@@ -413,12 +422,21 @@ static void qk_head(const model *m, const float *src, const float *w, const floa
   if (!norope) rope(dst, 1, m->hd, m->n_rot, 1, cs, sn);
 }
 
-/* flint routing: top K of sigmoid(logit) + bias (ties: the smaller index),
- * weights = sigmoid / (their sum + 1e-20) * scale. out: [K ids | K weights]. */
-static void moe_route(const float *lg, u32 n, u32 K, const float *bias, float scale, u32 *out) {
+/* MoE routing: sigmoid (flint/inkling2) or softmax (qwen4), top K (ties: smaller index),
+ * weights normalized to sum * scale. out: [K ids | K weights]. */
+static void moe_route(const float *lg, u32 n, u32 K, const float *bias, float scale, int softmax, u32 *out) {
   float sg[1024], wsel[16];
   if (n > 1024 || K > 16) ie_die("moe_route: too many experts");
-  for (u32 e = 0; e < n; e++) sg[e] = 1.0f / (1.0f + expf(-lg[e]));
+  if (softmax) {
+    float mx = -INFINITY;
+    for (u32 e = 0; e < n; e++) if (lg[e] > mx) mx = lg[e];
+    float z = 0.0f;
+    for (u32 e = 0; e < n; e++) z += (sg[e] = expf(lg[e] - mx));
+    const float iz = 1.0f / z;
+    for (u32 e = 0; e < n; e++) sg[e] *= iz;
+  } else {
+    for (u32 e = 0; e < n; e++) sg[e] = 1.0f / (1.0f + expf(-lg[e]));
+  }
   uint8_t used[1024] = {0};
   float sum = 0.0f;
   for (u32 k = 0; k < K; k++) {
@@ -489,11 +507,15 @@ static void gdn(const model *m, const layer *L, const float *in, float *out, flo
       }
       o[j] = acc * scale;
     }
-    /* gated RMSNorm: rmsnorm(o) * ssm_norm * silu(z) */
+    /* gated RMSNorm: rmsnorm(o) * ssm_norm * (sigmoid(z) for qwen4 else silu(z)) */
     float ss = 0.0f;
     for (u32 j = 0; j < sd; j++) ss += o[j] * o[j];
     const float r = 1.0f / sqrtf(ss / (float)sd + m->eps);
-    for (u32 j = 0; j < sd; j++) out[h * sd + j] = o[j] * r * L->ssm_norm.f[j] * silu(in[cd + h * sd + j]);
+    for (u32 j = 0; j < sd; j++) {
+      const float z = in[cd + h * sd + j];
+      const float zg = m->gdn_sigmoid ? (1.0f / (1.0f + expf(-z))) : silu(z);
+      out[h * sd + j] = o[j] * r * L->ssm_norm.f[j] * zg;
+    }
   }
   free(cv), free(o), free(delta);
 }
@@ -503,18 +525,111 @@ static void gdn(const model *m, const layer *L, const float *in, float *out, flo
 static uint32_t cpu_step(backend *bk, uint32_t tok, uint32_t pos, float *logits, double *ms);
 static void cpu_close(backend *bk);
 
+static int cpu_df_cond_batch_on(void) {
+  static int on = -1;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; on = -1; } }
+  if (on < 0) {
+    const char *e = getenv("IE_DF_COND_BATCH");
+    on = (e && *e) ? (atoi(e) != 0) : 1;
+  }
+  return on;
+}
+
+static int cpu_df_batch_cfg(backend *bk, uint32_t n_br, const uint32_t *br_len, uint32_t kv_end_pos) {
+  cpu_backend *b = (cpu_backend *)bk;
+  b->df_batch_n_br = 0u;
+  b->df_batch_kv_end = 0u;
+  if (!b->m->df || !b->dfk || !b->dfk_br || n_br < 2u || n_br > 4u || !br_len || !cpu_df_cond_batch_on()) return 0;
+  u32 tot = 0u;
+  for (u32 br = 0u; br < n_br; br++) {
+    if (br_len[br] == 0u) return 0;
+    tot += br_len[br];
+    b->df_batch_len[br] = br_len[br];
+  }
+  if (tot < 2u || tot > 16u || tot > b->g->T) return 0;
+  b->df_batch_n_br = n_br;
+  b->df_batch_kv_end = kv_end_pos;
+  return 1;
+}
+
+static void cpu_read_rows(backend *bk, int id, uint32_t r0, uint32_t n, float *dst) {
+  cpu_backend *b = (cpu_backend *)bk;
+  const buf *bf = &b->g->bufs[id];
+  char *out = (char *)dst;
+  for (u32 k = 0u; k < n; k++)
+    memcpy(out + (size_t)k * bf->stride, BUF_T(b, id, r0 + k), bf->stride);
+}
+
+void cpu_write_rows(backend *bk, int id, uint32_t r0, uint32_t n, const float *src) {
+  cpu_backend *b = (cpu_backend *)bk;
+  const buf *bf = &b->g->bufs[id];
+  const char *in = (const char *)src;
+  for (u32 k = 0u; k < n; k++)
+    memcpy(BUF_T(b, id, r0 + k), in + (size_t)k * bf->stride, bf->stride);
+}
+
+static void cpu_copy_rows(backend *bk, int dst, uint32_t d0, int src, uint32_t r0, uint32_t n) {
+  cpu_backend *b = (cpu_backend *)bk;
+  const buf *bd = &b->g->bufs[dst];
+  for (u32 k = 0u; k < n; k++) {
+    void *dp = BUF_T(b, dst, d0 + k);
+    if (src < 0) memset(dp, 0, bd->stride);
+    else memcpy(dp, BUF_T(b, src, r0 + k), bd->stride);
+  }
+}
+
+static int cpu_topk(backend *bk, int id, uint32_t r0, uint32_t n, uint32_t nv, uint32_t K, float *val, uint32_t *idx) {
+  cpu_backend *b = (cpu_backend *)bk;
+  if (!K || K > 64u || !nv) return 0;
+  for (u32 row = 0u; row < n; row++) {
+    const float *x = (const float *)BUF_T(b, id, r0 + row);
+    float *ov = val + (size_t)row * K;
+    uint32_t *oi = idx + (size_t)row * K;
+    u32 cnt = 0u;
+    for (u32 j = 0u; j < nv; j++) {
+      const float v = x[j];
+      if (cnt < K) {
+        u32 p = cnt++;
+        while (p > 0u && (v > ov[p - 1u] || (v == ov[p - 1u] && j < oi[p - 1u]))) {
+          ov[p] = ov[p - 1u];
+          oi[p] = oi[p - 1u];
+          p--;
+        }
+        ov[p] = v;
+        oi[p] = j;
+      } else if (v > ov[K - 1u] || (v == ov[K - 1u] && j < oi[K - 1u])) {
+        u32 p = K - 1u;
+        while (p > 0u && (v > ov[p - 1u] || (v == ov[p - 1u] && j < oi[p - 1u]))) {
+          ov[p] = ov[p - 1u];
+          oi[p] = oi[p - 1u];
+          p--;
+        }
+        ov[p] = v;
+        oi[p] = j;
+      }
+    }
+    while (cnt < K) ov[cnt] = -INFINITY, oi[cnt] = 0u, cnt++;
+  }
+  return 1;
+}
+
 /* The prompt cache snapshot (backend.snap): the linear attention state and the conv ring. */
 static void cpu_snap(backend *bk, int save, int k, int hbuf, uint32_t pos) {
   cpu_backend *b = (cpu_backend *)bk;
   const model *m = b->m;
   const size_t rb = (size_t)m->n_rec * 4 * m->conv_dim * 4, sb = (size_t)m->n_rec * m->n_vh * m->sd * m->sd * 4;
   const size_t scb = (size_t)m->sc_tot * 4u * 4u;
+  const size_t plb = (size_t)m->n_ple * 16u * m->hc_dim * 4u;
   (void)hbuf; /* no MTP on the CPU */
   (void)pos;
-  if (!b->snap_ring[k]) b->snap_ring[k] = ie_alloc(rb + 4), b->snap_st[k] = ie_alloc(sb + 4), b->snap_sc[k] = ie_alloc(scb + 4);
+  if (!b->snap_ring[k]) {
+    b->snap_ring[k] = ie_alloc(rb + 4), b->snap_st[k] = ie_alloc(sb + 4), b->snap_sc[k] = ie_alloc(scb + 4);
+    b->snap_ple[k] = ie_alloc(plb + 4);
+  }
   memcpy(save ? b->snap_ring[k] : b->ring, save ? b->ring : b->snap_ring[k], rb);
   memcpy(save ? b->snap_st[k] : b->st, save ? b->st : b->snap_st[k], sb);
   memcpy(save ? b->snap_sc[k] : b->sc_ring, save ? b->sc_ring : b->snap_sc[k], scb);
+  if (plb) memcpy(save ? b->snap_ple[k] : b->ple_ring, save ? b->ple_ring : b->snap_ple[k], plb);
   /* a ring slot is reused by a later position: keep the rings (K and V) */
   const graph *g = b->g;
   const size_t kvd = (size_t)m->n_kv * m->hd;
@@ -598,14 +713,56 @@ static void cpu_set_rope(backend *bk, uint32_t pos0, uint32_t n, const float *co
   memcpy(b->g->rope_sin + (size_t)pos0 * h2, sin_tab, (size_t)n * h2 * 4u);
 }
 
+static void cpu_suite_reset(backend *bk, uint32_t synth_pos) {
+  cpu_backend *b = (cpu_backend *)bk;
+  const model *m = b->m;
+  const graph *g = b->g;
+  (void)synth_pos;
+  b->base.all_logits = 0;
+  b->base.sample_k = 0;
+  b->base.tree_par = NULL;
+  b->base.ext_rows = NULL;
+  b->base.ds_samp = NULL;
+  {
+    const char *dv = getenv("IE_DUMP_OPS");
+    b->dump = dv && *dv && strcmp(dv, "0") != 0;
+  }
+  const size_t kv = (size_t)g->kv_total * m->n_kv * m->hd;
+  if (b->kc) memset(b->kc, 0, kv * 4u);
+  if (b->vc) memset(b->vc, 0, kv * 4u);
+  if (b->ring && m->n_rec) memset(b->ring, 0, (size_t)m->n_rec * 4u * m->conv_dim * 4u);
+  if (b->st && m->n_rec) memset(b->st, 0, (size_t)m->n_rec * m->n_vh * m->sd * m->sd * 4u);
+  if (b->sc_ring && m->sc_tot) memset(b->sc_ring, 0, (size_t)m->sc_tot * 4u * 4u);
+  if (b->ple_ring && m->n_ple) memset(b->ple_ring, 0, (size_t)m->n_ple * 32u * m->hc_dim * 4u);
+  if (b->ple_toks) memset(b->ple_toks, 0, (size_t)g->n_ctx * 4u + 4u);
+  if (b->dfk && b->dfv && m->df) {
+    const size_t dkv = (size_t)m->df->n_layer * b->df_ring * m->df->n_kv * m->df->hd * 4u;
+    memset(b->dfk, 0, dkv);
+    memset(b->dfv, 0, dkv);
+  }
+  if (b->dfk_br && b->dfv_br && m->df) {
+    const size_t bkv = (size_t)m->df->n_layer * 16u * m->df->n_kv * m->df->hd * 4u;
+    memset(b->dfk_br, 0, bkv);
+    memset(b->dfv_br, 0, bkv);
+  }
+  b->df_batch_n_br = 0u;
+  b->df_batch_kv_end = 0u;
+}
+
 backend *cpu_open(const model *m, const graph *g) {
+  graph_ensure_rope((graph *)(uintptr_t)g, m);
   cpu_backend *b = calloc(1, sizeof *b);
   b->base.step = cpu_step;
   b->base.close = cpu_close;
+  b->base.read_rows = cpu_read_rows;
+  b->base.copy_rows = cpu_copy_rows;
+  b->base.topk = cpu_topk;
+  b->base.df_batch_cfg = cpu_df_batch_cfg;
   b->base.snap = cpu_snap;
   b->base.snap_io = cpu_snap_io;
   b->base.kv_io = cpu_kv_io;
   b->base.set_rope = cpu_set_rope;
+  b->base.suite_reset = cpu_suite_reset;
   b->base.snap_f32b = (size_t)m->n_rec * m->n_vh * m->sd * m->sd * 4;
   b->base.host_alloc = cpu_host_alloc;
   b->base.host_free = cpu_host_free;
@@ -623,10 +780,21 @@ backend *cpu_open(const model *m, const graph *g) {
   b->ring = ie_alloc((size_t)m->n_rec * 4 * m->conv_dim * 4 + 4);
   b->st = ie_alloc((size_t)m->n_rec * m->n_vh * m->sd * m->sd * 4 + 4);
   b->sc_ring = ie_alloc((size_t)m->sc_tot * 4u * 4u + 4u);
+  b->ple_ring = ie_alloc((size_t)m->n_ple * 32u * m->hc_dim * 4u + 4u);
+  b->ple_toks = m->n_ple ? ie_alloc((size_t)g->n_ctx * 4u + 4u) : NULL;
   u32 hq_n = 0;
   for (u32 i = 0; i < g->n_ops; i++)
     if (g->ops[i].kind == OP_HADQ && g->ops[i].n > hq_n) hq_n = g->ops[i].n;
   b->hq = hq_n ? ie_alloc((size_t)hq_n * 4u) : NULL;
+  if (g->df_feat >= 0 && m->df) {
+    b->df_ring = m->df->window + 32u < g->n_ctx + 16u ? m->df->window + 32u : g->n_ctx + 16u;
+    const size_t dkv = (size_t)m->df->n_layer * b->df_ring * m->df->n_kv * m->df->hd * 4u;
+    const size_t bkv = (size_t)m->df->n_layer * 16u * m->df->n_kv * m->df->hd * 4u;
+    b->dfk = ie_alloc(dkv);
+    b->dfv = ie_alloc(dkv);
+    b->dfk_br = ie_alloc(bkv);
+    b->dfv_br = ie_alloc(bkv);
+  }
   return &b->base;
 }
 
@@ -638,8 +806,14 @@ static void cpu_close(backend *bk) {
   free(b->ring);
   free(b->st);
   free(b->sc_ring);
+  free(b->ple_ring);
+  free(b->ple_toks);
   free(b->hq);
-  for (int k = 0; k < IE_SNAP_MAX; k++) free(b->snap_ring[k]), free(b->snap_st[k]), free(b->snap_sc[k]), free(b->snap_kv[k]);
+  free(b->dfk);
+  free(b->dfv);
+  free(b->dfk_br);
+  free(b->dfv_br);
+  for (int k = 0; k < IE_SNAP_MAX; k++) free(b->snap_ring[k]), free(b->snap_st[k]), free(b->snap_sc[k]), free(b->snap_ple[k]), free(b->snap_kv[k]);
   free(b);
 }
 
@@ -652,7 +826,13 @@ static uint32_t cpu_step(backend *bk, uint32_t tok, uint32_t pos, float *logits,
   const u32 h2 = m->n_rot / 2, kvd = m->n_kv * m->hd;
   if (tok >= m->vocab) ie_die("token %u >= vocab %u", tok, m->vocab);
   if (pos >= g->n_ctx) ie_die("position %u >= context %u", pos, g->n_ctx);
-  for (u32 i = 0; i < g->n_ops; i++) {
+  if (m->n_ple && g->ple_emb >= 0) {
+    const uint32_t ple_img = m->ple_img ? m->ple_img : m->ple_eos;
+    B->ple_toks[pos] = (B->base.ext_rows && B->base.ext_rows[0]) ? ple_img : tok;
+    model_ple_gather(m, B->ple_toks, pos, 1, (float *)BUF(B, g->ple_emb), m->ple_dim);
+  }
+  const u32 main_ops = g->n_main ? g->n_main : g->n_ops;
+  for (u32 i = 0; i < main_ops; i++) {
     const op *o = &g->ops[i];
     float *a = o->a >= 0 ? (float *)((char *)BUF(B, o->a) + o->aoff) : NULL;
     float *bb = o->b >= 0 ? (float *)((char *)BUF(B, o->b) + o->boff) : NULL;
@@ -878,7 +1058,7 @@ static uint32_t cpu_step(backend *bk, uint32_t tok, uint32_t pos, float *logits,
         if (qo) cpu_quant_q8(bb, qo, o->n / 32);
         break;
       }
-      case OP_MOE_ROUTE: moe_route(a, o->n, o->nh, o->v ? o->v->f : NULL, m->escale, (u32 *)bb); break;
+      case OP_MOE_ROUTE: moe_route(a, o->n, o->nh, o->v ? o->v->f : NULL, m->escale, m->moe_softmax, (u32 *)bb); break;
       case OP_GEMV_EXP: {
         const u32 *ids = (const u32 *)cc;
         for (u32 sl = 0; sl < o->nh; sl++) {
@@ -919,6 +1099,82 @@ static uint32_t cpu_step(backend *bk, uint32_t tok, uint32_t pos, float *logits,
         for (u32 j = 0; j < o->nh; j++) bb[j] = o->clamp > 0.0f ? o->clamp * tanhf(a[j] / o->clamp) : a[j];
         for (u32 j = o->nh; j < o->n; j++) bb[j] = -1e30f;
         break;
+      case OP_QSA_INDEX:
+        ie_die("IE_DSA=1 (OP_QSA_INDEX) requires the GPU backend");
+        break;
+      case OP_HC_INIT:
+        for (u32 s = 0; s < o->nh; s++) memcpy(bb + (size_t)s * o->n, a, (size_t)o->n * 4u);
+        break;
+      case OP_GRMSNORM:
+        for (u32 s = 0; s < o->nh; s++)
+          rmsnorm(a + (size_t)s * o->n, o->v->f + (size_t)s * o->n, bb + (size_t)s * o->n, o->n, m->eps);
+        if (qo) cpu_quant_q8(bb, qo, (o->nh * o->n) / 32u);
+        break;
+      case OP_HC_SILU:
+        for (u32 j = 0; j < o->n; j++) bb[j] = silu(a[j] * o->escale);
+        if (qo) cpu_quant_q8(bb, qo, o->n / 32u);
+        break;
+      case OP_HC_MIX:
+        for (u32 d = 0; d < o->n; d++) {
+          float acc = 0.0f;
+          for (u32 s = 0; s < o->nh; s++) acc += a[(size_t)s * o->n + d] * (1.0f / (1.0f + expf(-cc[(size_t)s * o->n + d])));
+          bb[d] = acc * o->escale;
+        }
+        if (qo) cpu_quant_q8(bb, qo, o->n / 32u);
+        break;
+      case OP_HC_COMBINE: {
+        const float *inj = (const float *)((const char *)BUF(B, o->gt) + o->gtoff);
+        for (u32 s = 0; s < o->nh; s++) {
+          const float ws = 2.0f / (1.0f + expf(-(inj[s] * o->escale)));
+          for (u32 d = 0; d < o->n; d++) bb[(size_t)s * o->n + d] = a[(size_t)s * o->n + d] + cc[d] * ws;
+        }
+        break;
+      }
+      case OP_SHEXP_GATE: {
+        float dot = 0.0f;
+        for (u32 j = 0; j < o->n; j++) dot += cc[j] * o->v->f[j];
+        const float sg = 1.0f / (1.0f + expf(-dot));
+        for (u32 j = 0; j < o->n; j++) bb[j] = a[j] * sg;
+        break;
+      }
+      case OP_PLE_GATE: {
+        const float *val = (const float *)BUF(B, o->gt);
+        const float inv_sd = 1.0f / sqrtf((float)o->n);
+        for (u32 s = 0; s < o->nh; s++) {
+          float dot = 0.0f;
+          for (u32 d = 0; d < o->n; d++) dot += a[(size_t)s * o->n + d] * cc[(size_t)s * o->n + d];
+          dot *= inv_sd;
+          const float ad = fabsf(dot);
+          const float mag = sqrtf(ad > 1e-6f ? ad : 1e-6f);
+          const float sg = 1.0f / (1.0f + expf(-(dot > 0.0f ? mag : dot < 0.0f ? -mag : 0.0f)));
+          for (u32 d = 0; d < o->n; d++) bb[(size_t)s * o->n + d] = val[d] * sg;
+        }
+        break;
+      }
+      case OP_PLE_CONV: {
+        const u32 dil = o->nh;
+        float *pring = B->ple_ring + (size_t)o->scoff * 32u * o->n;
+        for (u32 c = 0; c < o->n; c++) {
+          float acc = 0.0f;
+          for (u32 k = 0; k < 4u; k++) {
+            const u32 lag = (3u - k) * dil;
+            const float xv = lag == 0u ? a[c] : (pos >= lag ? pring[((pos - lag) & 31u) * o->n + c] : 0.0f);
+            acc += xv * o->v->f[(size_t)c * 4u + k];
+          }
+          bb[c] = res[c] + cc[c] + silu(acc);
+        }
+        memcpy(pring + (size_t)(pos & 31u) * o->n, a, (size_t)o->n * 4u);
+        break;
+      }
+      case OP_HC_MEAN: {
+        const float inv = 1.0f / (float)o->nh;
+        for (u32 d = 0; d < o->n; d++) {
+          float s = 0.0f;
+          for (u32 h = 0; h < o->nh; h++) s += a[(size_t)h * o->n + d];
+          bb[d] = s * inv;
+        }
+        break;
+      }
       case OP_ARGMAX: {
         u32 best = 0;
         for (u32 j = 1; j < o->n; j++)
@@ -961,5 +1217,262 @@ static uint32_t cpu_step(backend *bk, uint32_t tok, uint32_t pos, float *logits,
   clock_gettime(CLOCK_MONOTONIC, &t1);
   if (ms) *ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
   return *(u32 *)BUF(B, g->argmax);
+}
+
+/* CPU reference DFlash2 runner (sec == 2 context ingest, sec == 3 block sequential or batched multi-branch). */
+void cpu_df_run(backend *bk, int sec, const uint32_t *toks, uint32_t T, uint32_t pos, int last_only,
+                uint32_t *out, float *prob) {
+  cpu_backend *B = (cpu_backend *)bk;
+  const model *m = B->m;
+  const graph *g = B->g;
+  const dflash *d = m->df;
+  (void)out;
+  (void)prob;
+  if (!d || g->df_feat < 0 || !B->dfk || !B->dfv) ie_die("cpu_df_run: no DFlash graph");
+  if (sec != 2 && sec != 3) ie_die("cpu_df_run: unsupported sec %d", sec);
+  if (T == 0u || T > g->T) ie_die("cpu_df_run: invalid T=%u (g->T=%u)", T, g->T);
+
+  const int batched = (sec == 3 && B->df_batch_n_br >= 2u);
+  u32 df_s0[16] = {0}, df_s1[16] = {0};
+  u32 kv_end = pos;
+  if (batched) {
+    u32 off = 0u, max_blen = 0u;
+    for (u32 br = 0u; br < B->df_batch_n_br; br++) {
+      const u32 bl = B->df_batch_len[br];
+      if (bl > max_blen) max_blen = bl;
+      for (u32 s = 0u; s < bl; s++) {
+        df_s0[off + s] = off;
+        df_s1[off + s] = off + bl;
+      }
+      off += bl;
+    }
+    if (off != T) ie_die("cpu_df_run: batched sum(br_len)=%u != T=%u", off, T);
+    if (pos + max_blen > g->n_ctx) ie_die("cpu_df_run: pos=%u + max_blen=%u > n_ctx=%u", pos, max_blen, g->n_ctx);
+    kv_end = B->df_batch_kv_end;
+    /* One-shot auto-clear for the next sec == 3 call. */
+    B->df_batch_n_br = 0u;
+    B->df_batch_kv_end = 0u;
+  } else {
+    if (pos + T > g->n_ctx) ie_die("cpu_df_run: pos=%u + T=%u > n_ctx=%u", pos, T, g->n_ctx);
+  }
+
+  const u32 i0 = (sec == 2) ? g->i_dfc : g->i_dfb;
+  u32 i1 = (sec == 2) ? g->i_dfb : g->n_ops;
+  if (sec == 3 && last_only && g->df_sel >= 0 && i1 > g->i_dfb && g->ops[i1 - 1u].b == g->df_sel) i1--;
+
+  const u32 kvd = d->n_kv * d->hd;
+  const u32 ring = B->df_ring;
+  float attn_sc[4112];
+
+  for (u32 i = i0; i < i1; i++) {
+    const op *o = &g->ops[i];
+    switch (o->kind) {
+      case OP_EMBED:
+        for (u32 t = 0u; t < T; t++) {
+          if (toks[t] >= m->vocab) ie_die("cpu_df_run: token %u >= vocab %u", toks[t], m->vocab);
+          float *dst = (float *)((char *)BUF_T(B, o->a, t) + o->aoff);
+          mat_row(o->w ? o->w : &m->tok, toks[t], dst);
+          if (o->escale != 0.0f)
+            for (u32 j = 0u; j < o->n; j++) dst[j] *= o->escale;
+        }
+        break;
+      case OP_RMSNORM:
+        for (u32 t = 0u; t < T; t++) {
+          const float *a = (const float *)((const char *)BUF_T(B, o->a, t) + o->aoff);
+          float *bb = (float *)((char *)BUF_T(B, o->b, t) + o->boff);
+          rmsnorm(a, o->v->f, bb, o->n, m->eps);
+          if (o->qo >= 0) cpu_quant_q8(bb, (uint8_t *)BUF_T(B, o->qo, t), o->n / 32u);
+        }
+        break;
+      case OP_QUANT:
+        for (u32 t = 0u; t < T; t++) {
+          const float *a = (const float *)((const char *)BUF_T(B, o->a, t) + o->aoff);
+          uint8_t *bb = (uint8_t *)((char *)BUF_T(B, o->b, t) + o->boff);
+          cpu_quant_q8(a, bb, o->n / 32u);
+        }
+        break;
+      case OP_COPY:
+        for (u32 t = 0u; t < T; t++) {
+          const float *a = (const float *)((const char *)BUF_T(B, o->a, t) + o->aoff);
+          float *bb = (float *)((char *)BUF_T(B, o->b, t) + o->boff);
+          memcpy(bb, a, (size_t)o->n * 4u);
+        }
+        break;
+      case OP_GEMV_Q4:
+      case OP_GEMV_IQ4NL:
+      case OP_GEMV_Q4K:
+      case OP_GEMV_Q5K:
+      case OP_GEMV_Q6K:
+      case OP_GEMV_Q8:
+      case OP_GEMV_IQ4XS:
+      case OP_GEMV_RAW:
+      case OP_GEMV_F32:
+        for (u32 t = 0u; t < T; t++) {
+          const void *a = (const char *)BUF_T(B, o->a, t) + o->aoff;
+          float *bb = (float *)((char *)BUF_T(B, o->b, t) + o->boff);
+          const float *res = o->res >= 0 ? (const float *)BUF_T(B, o->res, t) : NULL;
+          cpu_gemv_any(o->w, a, bb);
+          for (u32 j = 0u; j < o->w->rows; j++) {
+            float y = bb[j];
+            if (o->v) y = y + o->v->f[j];
+            if (res) y = res[j] + y;
+            bb[j] = y;
+          }
+          if (o->nv) {
+            float *ny = (float *)BUF_T(B, o->nout, t);
+            rmsnorm(bb, o->nv->f, ny, o->w->rows, m->eps);
+            if (o->nq >= 0) cpu_quant_q8(ny, (uint8_t *)BUF_T(B, o->nq, t), o->w->rows / 32u);
+          }
+        }
+        break;
+      case OP_SWIGLU:
+        for (u32 t = 0u; t < T; t++) {
+          float *a = (float *)((char *)BUF_T(B, o->a, t) + o->aoff);
+          const float *bb = (const float *)((const char *)BUF_T(B, o->b, t) + o->boff);
+          for (u32 j = 0u; j < o->n; j++) {
+            float gv = a[j], uv = bb[j];
+            if (o->clamp > 0.0f) {
+              if (gv > o->clamp) gv = o->clamp;
+              if (uv > o->clamp) uv = o->clamp;
+              else if (uv < -o->clamp) uv = -o->clamp;
+            }
+            a[j] = gv / (1.0f + expf(-gv)) * uv;
+          }
+          if (o->qo >= 0) cpu_quant_q8(a, (uint8_t *)BUF_T(B, o->qo, t), o->n / 32u);
+        }
+        break;
+      case OP_DF_CONV: {
+        const u32 n = o->n, which = o->nh, gs = d->group, ng = n / gs;
+        const float *base = o->v->f;
+        for (u32 t = 0u; t < T; t++) {
+          const u32 s_loc = batched ? (t - df_s0[t]) : t;
+          const float *dyn = (const float *)((const char *)BUF_T(B, o->c, t) + o->coff);
+          const float *res = o->res >= 0 ? (const float *)BUF_T(B, o->res, t) : NULL;
+          float *bb = (float *)((char *)BUF_T(B, o->b, t) + o->boff);
+          for (u32 c = 0u; c < n; c++) {
+            float acc = 0.0f;
+            for (u32 tap = 0u; tap < 2u && tap <= s_loc; tap++) {
+              const float *at = (const float *)((const char *)BUF_T(B, o->a, t - tap) + o->aoff);
+              const float xv = at[c];
+              acc += base[(which * 2u + tap) * n + c] * xv;
+              acc += dyn[(which * 2u + tap) * ng + c / gs] * xv;
+            }
+            bb[c] = res ? res[c] + acc : acc;
+          }
+        }
+        break;
+      }
+      case OP_DF_QKV: {
+        const u32 nh = o->nh, nkv = d->n_kv, hd = d->hd, half = hd / 2u;
+        const float eps_d = d->eps, rbase = d->rope_base;
+        const float *qw = o->v ? o->v->f : NULL;
+        const float *kw = o->nv ? o->nv->f : NULL;
+        float *kc_l = B->dfk + (size_t)o->layer * ring * kvd;
+        float *vc_l = B->dfv + (size_t)o->layer * ring * kvd;
+        float *kc_b = B->dfk_br + (size_t)o->layer * 16u * kvd;
+        float *vc_b = B->dfv_br + (size_t)o->layer * 16u * kvd;
+        float tmp[256];
+        for (u32 t = 0u; t < T; t++) {
+          const u32 s_loc = batched ? (t - df_s0[t]) : t;
+          const u32 p = pos + s_loc;
+          const u32 row = p % ring;
+          float *xt = (float *)((char *)BUF_T(B, o->a, t) + o->aoff);
+          /* Q heads (in-place) and K heads */
+          for (u32 h = 0u; h < nh + nkv; h++) {
+            float *v = xt + (size_t)h * hd;
+            const float *wt = (h < nh) ? qw : kw;
+            double ss = 0.0;
+            for (u32 j = 0u; j < hd; j++) ss += (double)v[j] * (double)v[j];
+            const float r = 1.0f / sqrtf((float)(ss / (double)hd) + eps_d);
+            for (u32 j = 0u; j < hd; j++) tmp[j] = v[j] * r * wt[j];
+            float *dst = (h < nh)
+                             ? v
+                             : ((batched ? kc_b + (size_t)t * kvd : kc_l + (size_t)row * kvd) + (size_t)(h - nh) * hd);
+            for (u32 j = 0u; j < half; j++) {
+              const float th = (float)p * powf(rbase, -2.0f * (float)j / (float)hd);
+              const float cs = cosf(th), sn = sinf(th);
+              const float y0 = tmp[j], y1 = tmp[j + half];
+              dst[j] = y0 * cs - y1 * sn;
+              dst[j + half] = y1 * cs + y0 * sn;
+            }
+          }
+          /* V heads */
+          const float *vsrc = xt + (size_t)nh * hd + kvd;
+          float *vdst = batched ? (vc_b + (size_t)t * kvd) : (vc_l + (size_t)row * kvd);
+          memcpy(vdst, vsrc, (size_t)kvd * 4u);
+        }
+        break;
+      }
+      case OP_DF_ATTN: {
+        const u32 nh = o->nh, nkv = d->n_kv, hd = d->hd, grp = nh / nkv;
+        const u32 win = d->window;
+        const int causal = d->is_causal;
+        const float scale = 1.0f / sqrtf((float)hd);
+        const float *kc_l = B->dfk + (size_t)o->layer * ring * kvd;
+        const float *vc_l = B->dfv + (size_t)o->layer * ring * kvd;
+        const float *kc_b = B->dfk_br + (size_t)o->layer * 16u * kvd;
+        const float *vc_b = B->dfv_br + (size_t)o->layer * 16u * kvd;
+        const u32 k_ring_hi = batched ? (kv_end < pos ? kv_end : pos) : 0xFFFFFFFFu;
+        for (u32 t = 0u; t < T; t++) {
+          const u32 s0 = batched ? df_s0[t] : 0u;
+          const u32 blen = batched ? (df_s1[t] - s0) : T;
+          const u32 s_loc = batched ? (t - s0) : t;
+          const u32 p = pos + s_loc;
+          const u32 hi = causal ? (p + 1u) : (pos + blen);
+          u32 lo = (p + 1u > win) ? (p + 1u - win) : 0u;
+          if (hi > lo && hi - lo > 4112u) lo = hi - 4112u;
+          const u32 nk = hi > lo ? (hi - lo) : 0u;
+          const float *qt = (const float *)((const char *)BUF_T(B, o->a, t) + o->aoff);
+          float *ot = (float *)((char *)BUF_T(B, o->b, t) + o->boff);
+          for (u32 h = 0u; h < nh; h++) {
+            const u32 kh = h / grp;
+            const float *qh = qt + (size_t)h * hd;
+            float M = -INFINITY;
+            for (u32 j = 0u; j < nk; j++) {
+              const u32 kp = lo + j;
+              const float *kr = NULL;
+              if (!batched || kp < k_ring_hi) {
+                kr = kc_l + (size_t)(kp % ring) * kvd + (size_t)kh * hd;
+              } else if (kp >= pos) {
+                const u32 tk = s0 + (kp - pos);
+                kr = kc_b + (size_t)tk * kvd + (size_t)kh * hd;
+              }
+              if (!kr) {
+                attn_sc[j] = -INFINITY;
+                continue;
+              }
+              float dot = 0.0f;
+              for (u32 e = 0u; e < hd; e++) dot += qh[e] * kr[e];
+              const float sv = dot * scale;
+              attn_sc[j] = sv;
+              if (sv > M) M = sv;
+            }
+            float L = 0.0f;
+            for (u32 j = 0u; j < nk; j++) {
+              const float ev = isfinite(attn_sc[j]) ? expf(attn_sc[j] - M) : 0.0f;
+              attn_sc[j] = ev;
+              L += ev;
+            }
+            const float inv_l = L > 0.0f ? (1.0f / L) : 0.0f;
+            float *oh = ot + (size_t)h * hd;
+            for (u32 e = 0u; e < hd; e++) oh[e] = 0.0f;
+            for (u32 j = 0u; j < nk; j++) {
+              const float w = attn_sc[j];
+              if (w == 0.0f) continue;
+              const u32 kp = lo + j;
+              const float *vr = (!batched || kp < k_ring_hi)
+                                    ? (vc_l + (size_t)(kp % ring) * kvd + (size_t)kh * hd)
+                                    : (vc_b + (size_t)(s0 + (kp - pos)) * kvd + (size_t)kh * hd);
+              for (u32 e = 0u; e < hd; e++) oh[e] += w * vr[e];
+            }
+            for (u32 e = 0u; e < hd; e++) oh[e] *= inv_l;
+          }
+        }
+        break;
+      }
+      default:
+        ie_die("cpu_df_run: unsupported op kind %d", o->kind);
+    }
+  }
 }
 

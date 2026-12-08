@@ -24,19 +24,19 @@ int main(int argc, char **argv) {
     }
 
   /* Run CPU first (before GPU init) */
-  vision_ctx *v_cpu = vision_open(mmproj, NULL, 5120);
+  vision_ctx *v_cpu = vision_open(mmproj, NULL, 0);
   vision_emb e_cpu = {0};
   double t0 = now_ms();
   if (!vision_encode_f32(v_cpu, cb, W, H, &e_cpu)) {
     fprintf(stderr, "FAIL cpu vision_encode_f32\n");
     return 1;
   }
-  printf("CPU cb64: n_tok=%u (%ux%u) in %.1f ms\n", e_cpu.n_tok, e_cpu.nx, e_cpu.ny, now_ms() - t0);
+  printf("CPU cb64: n_tok=%u (%ux%u, dim=%u) in %.1f ms\n", e_cpu.n_tok, e_cpu.nx, e_cpu.ny, e_cpu.proj_dim, now_ms() - t0);
   vision_close(v_cpu);
 
   /* Now init GPU and run GPU ViT */
   gpu_stream_init();
-  vision_ctx *v_gpu = vision_open(mmproj, hsaco, 5120);
+  vision_ctx *v_gpu = vision_open(mmproj, hsaco, e_cpu.proj_dim);
   vision_emb e_gpu = {0};
   t0 = now_ms();
   if (!vision_encode_f32(v_gpu, cb, W, H, &e_gpu)) {
@@ -56,19 +56,22 @@ int main(int argc, char **argv) {
   }
   const double cos_sim = dot / (sqrt(n1) * sqrt(n2));
   printf("GPU vs CPU: max_abs_diff=%.6g cos_sim=%.9f sum=%.6f\n", max_diff, cos_sim, sum_g);
+  const uint32_t pd = e_gpu.proj_dim;
   printf("GPU row0 [:3] = [%.4f, %.4f, %.4f]  [-3:] = [%.4f, %.4f, %.4f]\n",
          e_gpu.embd[0], e_gpu.embd[1], e_gpu.embd[2],
-         e_gpu.embd[5117], e_gpu.embd[5118], e_gpu.embd[5119]);
-  printf("REF row0 [:3] = [-0.2808, -0.6624, -0.3748]  [-3:] = [0.0420, 0.2329, -0.0807]\n");
+         e_gpu.embd[pd - 3u], e_gpu.embd[pd - 2u], e_gpu.embd[pd - 1u]);
 
   int fail = 0;
   if (max_diff > 1e-3 || cos_sim < 0.999999) {
     fprintf(stderr, "FAIL GPU vs CPU mismatch!\n");
     fail = 1;
   }
-  if (fabsf(e_gpu.embd[0] - (-0.2859f)) > 0.01f || fabsf(e_gpu.embd[1] - (-0.6618f)) > 0.01f) {
-    fprintf(stderr, "FAIL GPU vs mtmd-debug reference!\n");
-    fail = 1;
+  if (pd == 5120u) {
+    printf("REF row0 [:3] = [-0.2808, -0.6624, -0.3748]  [-3:] = [0.0420, 0.2329, -0.0807]\n");
+    if (fabsf(e_gpu.embd[0] - (-0.2859f)) > 0.01f || fabsf(e_gpu.embd[1] - (-0.6618f)) > 0.01f) {
+      fprintf(stderr, "FAIL GPU vs mtmd-debug reference!\n");
+      fail = 1;
+    }
   }
 
   /* 2. Time GPU on a full-HD 1344x768 screenshot (1008 merged image tokens = 4032 patches!) */
