@@ -33,7 +33,7 @@
 #define PL_VS PL_NB /* halves per V^T row in LDS (XOR-swizzled: 16 KiB total across 2 buffers; 32 KiB total = 4 WGs/WGP) */
 #define PL_D 3u /* blocks in flight per producer thread (3 * 37 = 111 VGPRs -> 0 spills at 8 waves/SIMD = 4 WGs/WGP) */
 #ifdef IE_KV_Q8
-#define PL_ATTR __attribute__((amdgpu_waves_per_eu(8, 8)))
+#define PL_ATTR IE_WPE(8, 8)
 #else
 #define PL_ATTR
 #endif

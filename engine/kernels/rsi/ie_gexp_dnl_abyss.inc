@@ -120,7 +120,7 @@ static inline __attribute__((always_inline)) void gexp_dnl_abyss_body(
   }
 }
 
-__attribute__((amdgpu_flat_work_group_size(128, 128)))
+IE_FWGS(128, 128)
 KERNEL ie_gexp_dnl_abyss(const G u32 *qw, const G u16 *qs, const G u8 *X, G float *out,
                          u32 rows, u32 nb, const G u32 *route, const G float *res, const G float *sg_vec,
                          u32 K, u32 qwn, u32 qsn, u32 xs) {

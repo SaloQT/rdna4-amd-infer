@@ -50,7 +50,7 @@ CC_WIN=${CC:-$(w "$(command -v gcc)")}
 GPU_CFLAGS="-x c -std=c11 -Wall -Wextra --target=amdgcn-amd-amdhsa -mcpu=$ARCH -nogpulib -O3"
 # The attribute amdgpu_flat_work_group_size cannot be written in C, so the IR
 # gets it (Makefile): every kernel runs with 256 threads.
-SED_ATTR='/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/'
+SED_ATTR='/amdgpu-flat-work-group-size/! { /^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/; }'
 # -mno-avx: GCC 16 mingw with -march=native (Zen 5) copies the 40-byte Plan
 # struct with vmovdqu/vmovdqa into a 16-byte-aligned stack slot and faults with
 # an access violation in ie_plan_check on any model with more than a few

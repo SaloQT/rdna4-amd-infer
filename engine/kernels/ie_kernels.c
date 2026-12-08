@@ -20,6 +20,11 @@
 #define LDSP __attribute__((address_space(3))) /* LDS pointer targets */
 #ifndef KERNEL
 #define KERNEL __attribute__((amdgpu_kernel, visibility("protected"))) void
+#define IE_WPE(lo, hi) __attribute__((amdgpu_waves_per_eu(lo, hi)))
+#define IE_FWGS(lo, hi) __attribute__((amdgpu_flat_work_group_size(lo, hi)))
+#else
+#define IE_WPE(lo, hi)
+#define IE_FWGS(lo, hi)
 #endif
 /* the multi-token GEMVs (measured: as functions of their own in the
  * megakernel (noinline) MTP drops 94 -> 71 tokens/s; they stay inlined) */
@@ -1201,11 +1206,12 @@ KERNEL ie_gemv_q8q8_x(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float 
   }
   /* the tree: lanes L and L + 16 (and for GX_R = 4 then L and L + 8) are in one physical lane */
   float v;
-  if (GX_R == 1u) v = wave_tree_f(acc[0]);
-  else {
-    v = GX_R == 2u ? acc[0] + acc[GX_R - 1u] : (acc[0] + acc[GX_R / 2u]) + (acc[1] + acc[GX_R - 1u]);
-    for (u32 m = lpr >> 1; m >= 1u; m >>= 1) v += gx_xor(v, m);
-  }
+#if GX_R == 1u
+  v = wave_tree_f(acc[0]);
+#else
+  v = GX_R == 2u ? acc[0] + acc[GX_R - 1u] : (acc[0] + acc[GX_R / 2u]) + (acc[1] + acc[GX_R - 1u]);
+  for (u32 m = lpr >> 1; m >= 1u; m >>= 1) v += gx_xor(v, m);
+#endif
   if (p == 0u && r < rows) y[r] = epilogue(v, r, bias, res);
   }
 }
@@ -7098,7 +7104,7 @@ KERNEL ie_rope_fill(const G double *inv_freq, G float *rcos, G float *rsin, u32 
  * exact av_msum + al_final with sigmoid gate, fused Q8_0 quant, and dead-B elision).
  * Tile-innermost grid (tile, kh, sg) keeps all ntile query tiles on the SAME KV slice in L2/MALL!
  * ISA (gfx1151): 237 VGPRs, 53 SGPRs, 0 spills, 0 scratch, 40,964 B LDS, w=6. */
-#if defined(__GFX11__) && !defined(IE_KV_QUANT)
+#if defined(__GFX11__) && !defined(IE_KV_QUANT) && !defined(IE_MEGA)
 typedef _Float16 fsk_h4 __attribute__((ext_vector_type(4)));
 static LDS union {
   f16 k[32][264];            /* 16,896 B (32 keys x 256 dims, 16B aligned stride 264) */
@@ -7460,7 +7466,7 @@ KERNEL ie_qsa_qk_proj_bf16(const G float *cur, const G u16 *wqk, G float *q_raw,
   }
 }
 
-#if defined(__GFX11__)
+#if defined(__GFX11__) && !defined(IE_MEGA)
 /* Patch 4 (QSA v3): 128x64x32 double-buffered BF16 WMMA Q/K indexer projection (T >= 32).
  * Exact 5x128 = 640 output rows (rows 0..511 -> q_raw F32, rows 512..639 -> k_raw BF16),
  * reusing gf64_w/gf64_x (30,720 B LDS = 2 WGs/CU), 0 spills, 0 scratch, 0 -O3 allocas. */
@@ -7732,7 +7738,7 @@ KERNEL ie_qsa_kpool_norm_rope_i8(const G u16 *k_raw, const G float *k_norm, cons
   if (l == 0u) k_pool_s[b] = amax * (1.0f / 127.0f);
 }
 
-#if defined(__GFX11__) && !defined(IE_KV_QUANT)
+#if defined(__GFX11__) && !defined(IE_KV_QUANT) && !defined(IE_MEGA)
 /* Kernel 2A: T=1 QSA Scoring + Fused 2048-bin Radix-11 Histogram (59v, 10 KB LDS, w=16). */
 static LDS float qsa_sq[4][128] __attribute__((aligned(16))); /* 2,048 B */
 static LDS u32 qsa_shist[2048];                               /* 8,192 B */
@@ -10060,6 +10066,8 @@ static LDS float gd1_v[128], gd1_p[2][128];
 KERNEL ie_gdn1_t1(const G float *in, G float *out, G u8 *oq, G float *ring, G float *S, const G float *cw, const G float *dtb,
                   const G float *sa, const G float *nw, u32 pos, u32 cd, u32 nk, u32 nv, float eps, u32 is, u32 os,
                   u32 qs, u32 c, u32 rw) {
+  (void)os;
+  (void)qs;
   const u32 h = wgid(), t0 = tid(), j = t0 & 127u, half = t0 >> 7, kh = h % nk, w = t0 >> 5, inner = nv * 128u;
   const unsigned long slot = (unsigned long)nv * 16384u, own = (unsigned long)h * 16384u + half * 64u * 128u + j;
   const u32 ca = half ? nk * 128u + kh * 128u + j : kh * 128u + j, cv = 2u * nk * 128u + h * 128u + j;
@@ -10125,6 +10133,8 @@ static inline __attribute__((always_inline)) void gdn1_t1_v4_body(
     const G float *in, G float *out, G u8 *oq, G float *ring, G float *S, const G float *cw, const G float *dtb,
     const G float *sa, const G float *nw, u32 pos, u32 cd, u32 nk, u32 nv, float eps, u32 is, u32 os,
     u32 qs, u32 c, u32 rw, int nt_store, int dbl_buf) {
+  (void)os;
+  (void)qs;
   const u32 h = wgid(), t0 = tid(), j = t0 & 127u, half = t0 >> 7, kh = h % nk, w = t0 >> 5, inner = nv * 128u;
   const u32 jc4 = t0 & 31u, jc = jc4 * 4u, rbase = w * 16u;
   const unsigned long slot = (unsigned long)nv * 16384u;
@@ -10224,6 +10234,8 @@ static inline __attribute__((always_inline)) void gdn1_t1_v6_body(
     const G float *in, G float *out, G u8 *oq, G float *ring, G float *S, const G float *cw, const G float *dtb,
     const G float *sa, const G float *nw, u32 pos, u32 cd, u32 nk, u32 nv, float eps, u32 is, u32 os, u32 qs, u32 c,
     u32 rw) {
+  (void)os;
+  (void)qs;
   const u32 h = wgid(), t0 = tid(), j = t0 & 127u, half = t0 >> 7, kh = h % nk, w = t0 >> 5, inner = nv * 128u;
   const u32 jc4 = t0 & 31u, jc = jc4 * 4u, rbase = w * 16u;
   const unsigned long slot = (unsigned long)nv * 16384u;
@@ -10324,6 +10336,8 @@ static inline __attribute__((always_inline)) void gdn1_t1_v6_f16r_body(
     const G float *in, G float *out, G u8 *oq, G float *ring, G float *S, const G float *cw, const G float *dtb,
     const G float *sa, const G float *nw, u32 pos, u32 cd, u32 nk, u32 nv, float eps, u32 is, u32 os, u32 qs, u32 c,
     u32 rw, const int nt) {
+  (void)os;
+  (void)qs;
   const u32 h = wgid(), t0 = tid(), j = t0 & 127u, half = t0 >> 7, kh = h % nk, w = t0 >> 5, inner = nv * 128u;
   const u32 jc4 = t0 & 31u, jc = jc4 * 4u, rbase = w * 16u;
   const unsigned long slot = (unsigned long)nv * 16384u;
@@ -11004,7 +11018,8 @@ static inline __attribute__((always_inline)) void gdn1p_v2_body(
   }
 }
 
-KERNEL __attribute__((amdgpu_waves_per_eu(8, 16))) ie_gdn1p_nt(const G float *in, G float *out, G u8 *oq, G float *ring, G float *S, const G float *cw, const G float *dtb,
+IE_WPE(8, 16)
+KERNEL ie_gdn1p_nt(const G float *in, G float *out, G u8 *oq, G float *ring, G float *S, const G float *cw, const G float *dtb,
                    const G float *sa, const G float *nw, u32 pos, u32 cd, u32 nk, u32 nv, float eps, u32 T, u32 is, u32 os,
                    u32 qs, u32 c, u32 wfrom, u32 rw, u32 ns, G float *rec, const G u8 *tr,
                    const G float *lazy_rec, u32 lazy_mask, unsigned long rls, u32 r_idx) {
@@ -11012,7 +11027,8 @@ KERNEL __attribute__((amdgpu_waves_per_eu(8, 16))) ie_gdn1p_nt(const G float *in
                 lazy_rec, lazy_mask, rls, r_idx, 0, 1);
 }
 
-KERNEL __attribute__((amdgpu_waves_per_eu(8, 16))) ie_gdn1p_f16(const G float *in, G float *out, G u8 *oq, G float *ring, G float *S, const G float *cw, const G float *dtb,
+IE_WPE(8, 16)
+KERNEL ie_gdn1p_f16(const G float *in, G float *out, G u8 *oq, G float *ring, G float *S, const G float *cw, const G float *dtb,
                     const G float *sa, const G float *nw, u32 pos, u32 cd, u32 nk, u32 nv, float eps, u32 T, u32 is, u32 os,
                     u32 qs, u32 c, u32 wfrom, u32 rw, u32 ns, G float *rec, const G u8 *tr,
                     const G float *lazy_rec, u32 lazy_mask, unsigned long rls, u32 r_idx) {
@@ -11020,6 +11036,7 @@ KERNEL __attribute__((amdgpu_waves_per_eu(8, 16))) ie_gdn1p_f16(const G float *i
                 lazy_rec, lazy_mask, rls, r_idx, 1, 1);
 }
 
+#if defined(__GFX11__)
 /* r3_decode/gdn1p_f16_wy: Parallel Tree-WY FP16-state GDN verify (unified linear + tree, T=2..16, rec!=NULL, wfrom==0).
  * 0 branch state reloads, 0 ancestor state replays, 4-pass FP16 WMMA S_0^T@[K|Q], <= 32 KB LDS, 0 spills/scratch. */
 static LDS float gwy_v[16][128];   /* 8,192 B: v[t] -> overwritten in-place by delta[t] in Step C */
@@ -11404,6 +11421,7 @@ KERNEL ie_gdn1p_f16_wy(const G float *in, G float *out, G u8 *oq, G float *ring,
     }
   }
 }
+#endif /* __GFX11__ */
 
 #endif /* !IE_MEGA */
 
@@ -21620,11 +21638,12 @@ KERNEL ie_hc_norm_down(const G float *a, const G float *c, const G float *inj, f
         }
       }
       float v;
-      if (GX_R == 1u) v = wave_tree_f(acc[0]);
-      else {
-        v = GX_R == 2u ? acc[0] + acc[GX_R - 1u] : (acc[0] + acc[GX_R / 2u]) + (acc[1] + acc[GX_R - 1u]);
-        for (u32 m = lpr >> 1; m >= 1u; m >>= 1) v += gx_xor(v, m);
-      }
+#if GX_R == 1u
+      v = wave_tree_f(acc[0]);
+#else
+      v = GX_R == 2u ? acc[0] + acc[GX_R - 1u] : (acc[0] + acc[GX_R / 2u]) + (acc[1] + acc[GX_R - 1u]);
+      for (u32 m = lpr >> 1; m >= 1u; m >>= 1) v += gx_xor(v, m);
+#endif
       if (p == 0u && r < rows) y[r] = v;
     }
   }
@@ -21779,11 +21798,12 @@ KERNEL ie_hc_norm_down_x(const G float *a, const G float *c, const G float *inj,
         }
       }
       float v;
-      if (GX_R == 1u) v = wave_tree_f(acc[0]);
-      else {
-        v = GX_R == 2u ? acc[0] + acc[GX_R - 1u] : (acc[0] + acc[GX_R / 2u]) + (acc[1] + acc[GX_R - 1u]);
-        for (u32 m = lpr >> 1; m >= 1u; m >>= 1) v += gx_xor(v, m);
-      }
+#if GX_R == 1u
+      v = wave_tree_f(acc[0]);
+#else
+      v = GX_R == 2u ? acc[0] + acc[GX_R - 1u] : (acc[0] + acc[GX_R / 2u]) + (acc[1] + acc[GX_R - 1u]);
+      for (u32 m = lpr >> 1; m >= 1u; m >>= 1) v += gx_xor(v, m);
+#endif
       if (p == 0u && r < rows) y[r] = v;
     }
     for (u32 wv = has_pre ? wv0 + wstep : wv0; wv * GX_R < rows; wv += wstep) {
@@ -21816,11 +21836,12 @@ KERNEL ie_hc_norm_down_x(const G float *a, const G float *c, const G float *inj,
         }
       }
       float v;
-      if (GX_R == 1u) v = wave_tree_f(acc[0]);
-      else {
-        v = GX_R == 2u ? acc[0] + acc[GX_R - 1u] : (acc[0] + acc[GX_R / 2u]) + (acc[1] + acc[GX_R - 1u]);
-        for (u32 m = lpr >> 1; m >= 1u; m >>= 1) v += gx_xor(v, m);
-      }
+#if GX_R == 1u
+      v = wave_tree_f(acc[0]);
+#else
+      v = GX_R == 2u ? acc[0] + acc[GX_R - 1u] : (acc[0] + acc[GX_R / 2u]) + (acc[1] + acc[GX_R - 1u]);
+      for (u32 m = lpr >> 1; m >= 1u; m >>= 1) v += gx_xor(v, m);
+#endif
       if (p == 0u && r < rows) y[r] = v;
     }
   }
@@ -24522,28 +24543,28 @@ static inline __attribute__((always_inline)) void hc_upmix_rn_bf16_v3_body(
   }
 }
 
-__attribute__((amdgpu_waves_per_eu(16, 16)))
+IE_WPE(16, 16)
 KERNEL ie_hc_upmix_rn_bf16_v3(const G u32 *qw, const G f16 *qs, const G u8 *xq, u32 xs, const G u16 *rn, u32 rns_h,
                               const G float *nw, const G float *rs_inv, u32 rsis, G float *out, u32 bs, G u8 *qo, u32 qstr,
                               u32 n, float escale, u32 T) {
   hc_upmix_rn_bf16_v3_body(qw, qs, xq, xs, (const G float *)0, 0u, 0.0f, rn, rns_h, nw, rs_inv, rsis, out, bs, qo, qstr, n, escale, T, 0, 0);
 }
 
-__attribute__((amdgpu_waves_per_eu(16, 16)))
+IE_WPE(16, 16)
 KERNEL ie_hc_upmix_rn_bf16_v3_nt(const G u32 *qw, const G f16 *qs, const G u8 *xq, u32 xs, const G u16 *rn, u32 rns_h,
                                  const G float *nw, const G float *rs_inv, u32 rsis, G float *out, u32 bs, G u8 *qo, u32 qstr,
                                  u32 n, float escale, u32 T) {
   hc_upmix_rn_bf16_v3_body(qw, qs, xq, xs, (const G float *)0, 0u, 0.0f, rn, rns_h, nw, rs_inv, rsis, out, bs, qo, qstr, n, escale, T, 0, 1);
 }
 
-__attribute__((amdgpu_waves_per_eu(16, 16)))
+IE_WPE(16, 16)
 KERNEL ie_hc_upmix_rn_bf16_v3f(const G float *lo, u32 los, float sescale, const G u32 *qw, const G f16 *qs,
                                const G u16 *rn, u32 rns_h, const G float *nw, const G float *rs_inv, u32 rsis,
                                G float *out, u32 bs, G u8 *qo, u32 qstr, u32 n, float escale, u32 T) {
   hc_upmix_rn_bf16_v3_body(qw, qs, (const G u8 *)0, 0u, lo, los, sescale, rn, rns_h, nw, rs_inv, rsis, out, bs, qo, qstr, n, escale, T, 1, 0);
 }
 
-__attribute__((amdgpu_waves_per_eu(16, 16)))
+IE_WPE(16, 16)
 KERNEL ie_hc_upmix_rn_bf16_v3f_nt(const G float *lo, u32 los, float sescale, const G u32 *qw, const G f16 *qs,
                                   const G u16 *rn, u32 rns_h, const G float *nw, const G float *rs_inv, u32 rsis,
                                   G float *out, u32 bs, G u8 *qo, u32 qstr, u32 n, float escale, u32 T) {
@@ -24751,14 +24772,14 @@ static inline __attribute__((always_inline)) void hc_upmix_rn_bf16_v4a_body(
     tp3_u4_epilogue_phase(tp3_u4a_lds.y, a03, a13, nw, rn, rns_h, rs_inv, rsis, out, bs, qo, qstr, n, d0, p0, np, 48u, escale, nt_out);
 }
 
-__attribute__((amdgpu_waves_per_eu(12, 12)))
+IE_WPE(12, 12)
 KERNEL ie_hc_upmix_rn_bf16_v4a(const G u32 *qw, const G f16 *qs, const G u8 *xq, u32 xs,
                                const G u16 *rn, u32 rns_h, const G float *nw, const G float *rs_inv, u32 rsis,
                                G float *out, u32 bs, G u8 *qo, u32 qstr, u32 n, float escale, u32 T) {
   hc_upmix_rn_bf16_v4a_body(qw, qs, xq, xs, rn, rns_h, nw, rs_inv, rsis, out, bs, qo, qstr, n, escale, T, 0);
 }
 
-__attribute__((amdgpu_waves_per_eu(12, 12)))
+IE_WPE(12, 12)
 KERNEL ie_hc_upmix_rn_bf16_v4a_nt(const G u32 *qw, const G f16 *qs, const G u8 *xq, u32 xs,
                                   const G u16 *rn, u32 rns_h, const G float *nw, const G float *rs_inv, u32 rsis,
                                   G float *out, u32 bs, G u8 *qo, u32 qstr, u32 n, float escale, u32 T) {
@@ -24820,14 +24841,14 @@ static inline __attribute__((always_inline)) void hc_upmix_rn_bf16_v4b_body(
     tp3_u4_epilogue_phase(tp2_u3_lds.y, a01, a11, nw, rn, rns_h, rs_inv, rsis, out, bs, qo, qstr, n, d0, p0, np, 16u, escale, nt_out);
 }
 
-__attribute__((amdgpu_waves_per_eu(16, 16)))
+IE_WPE(16, 16)
 KERNEL ie_hc_upmix_rn_bf16_v4b(const G u32 *qw, const G f16 *qs, const G u8 *xq, u32 xs,
                                const G u16 *rn, u32 rns_h, const G float *nw, const G float *rs_inv, u32 rsis,
                                G float *out, u32 bs, G u8 *qo, u32 qstr, u32 n, float escale, u32 T) {
   hc_upmix_rn_bf16_v4b_body(qw, qs, xq, xs, rn, rns_h, nw, rs_inv, rsis, out, bs, qo, qstr, n, escale, T, 0);
 }
 
-__attribute__((amdgpu_waves_per_eu(16, 16)))
+IE_WPE(16, 16)
 KERNEL ie_hc_upmix_rn_bf16_v4b_nt(const G u32 *qw, const G f16 *qs, const G u8 *xq, u32 xs,
                                   const G u16 *rn, u32 rns_h, const G float *nw, const G float *rs_inv, u32 rsis,
                                   G float *out, u32 bs, G u8 *qo, u32 qstr, u32 n, float escale, u32 T) {
@@ -25150,7 +25171,6 @@ KERNEL ie_topk_max_v2(const G float *x, u32 n, u32 xs, u32 cs, G float *smax, G 
   }
 }
 
-#endif /* !IE_MEGA */
 #if defined(__GFX11__)
 /* === Patch 17B/17C/17D: moe_sum_f16v8_nt + hc_norm_rn_h2h_bf16_v2 + TTFT MoE === */
 
@@ -28147,7 +28167,7 @@ static inline __attribute__((always_inline)) void hc_upmix_rn_bf16_v5_body(
 }
 
 #if defined(__AMDGCN__) && !defined(IE_CPU_SIM)
-__attribute__((amdgpu_waves_per_eu(12, 12)))
+IE_WPE(12, 12)
 #endif
 KERNEL ie_hc_upmix_rn_bf16_v5(const G u32 *qw, const G f16 *qs, const G u8 *xq, u32 xs,
                               const G u16 *rn, u32 rns_h, const G float *nw, const G float *rs_inv, u32 rsis,
@@ -28156,13 +28176,14 @@ KERNEL ie_hc_upmix_rn_bf16_v5(const G u32 *qw, const G f16 *qs, const G u8 *xq, 
 }
 
 #if defined(__AMDGCN__) && !defined(IE_CPU_SIM)
-__attribute__((amdgpu_waves_per_eu(12, 12)))
+IE_WPE(12, 12)
 #endif
 KERNEL ie_hc_upmix_rn_bf16_v5_nt(const G u32 *qw, const G f16 *qs, const G u8 *xq, u32 xs,
                                  const G u16 *rn, u32 rns_h, const G float *nw, const G float *rs_inv, u32 rsis,
                                  G float *out, u32 bs, G u8 *qo, u32 qstr, u32 n, float escale, u32 T) {
   hc_upmix_rn_bf16_v5_body(qw, qs, xq, xs, rn, rns_h, nw, rs_inv, rsis, out, bs, qo, qstr, n, escale, T, 1);
 }
+#endif /* __GFX11__ || IE_CPU_SIM */
 
 #include "rsi_includes.inc"
-#endif
+#endif /* !IE_MEGA */

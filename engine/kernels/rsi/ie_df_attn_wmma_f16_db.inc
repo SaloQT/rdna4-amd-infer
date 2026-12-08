@@ -6,6 +6,7 @@
  * overlaps tile t's WMMA compute instead of stalling at tile t+1's head.
  * Dispatch uses the same ns_df computation as the baseline branch it
  * precedes; stage 2 (ie_df_attn_red_q8) unchanged. */
+#if defined(__GFX11__) && !defined(IE_MEGA)
 KERNEL ie_df_attn_wmma_f16_db(const G float *q, u32 qs, const G f16 *kc, const G f16 *vc, G float *part,
                            u32 pos, u32 T, u32 nh, u32 nkv, u32 win, u32 ring, u32 ns_df) {
   const u32 kh = __builtin_amdgcn_readfirstlane(wgid() % nkv);
@@ -241,3 +242,4 @@ KERNEL ie_df_attn_wmma_f16_db(const G float *q, u32 qs, const G f16 *kc, const G
     }
   }
 }
+#endif /* __GFX11__ && !IE_MEGA */

@@ -82,12 +82,12 @@ $(B)/ie_kernels.o: $(B)/ie_kernels.ll
 $(B)/ie_kernels.hsaco: $(B)/ie_kernels.o
 	$(GPU_LD) -shared -o $@ $<
 
-$(B)/ie_kernels_q8.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) $(wildcard kernels/*.h) core/ie_core.h | $(B)
+$(B)/ie_kernels_q8.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) $(wildcard kernels/rsi/*.inc) $(wildcard kernels/*.h) core/ie_core.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -DIE_KV_Q8 -I$(B) -S -emit-llvm -o $@.tmp $<
 	sed -E '/amdgpu-flat-work-group-size/! { /^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/; }' $@.tmp > $@
 	rm -f $@.tmp
 
-$(B)/ie_kernels_q4.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) $(wildcard kernels/*.h) core/ie_core.h | $(B)
+$(B)/ie_kernels_q4.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) $(wildcard kernels/rsi/*.inc) $(wildcard kernels/*.h) core/ie_core.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -DIE_KV_Q4 -I$(B) -S -emit-llvm -o $@.tmp $<
 	sed -E '/amdgpu-flat-work-group-size/! { /^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/; }' $@.tmp > $@
 	rm -f $@.tmp
