@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ie-serve · live</title>
+<style>
+  :root{
+    --bg:#08090a; --panel:#121316; --panel2:#0d0e10; --line:#232428;
+    --fg:#f2f3f5; --dim:#8d9096; --red:#ed1c24; --orange:#f26522;
+    --cyan:#00c2de; --teal:#008094; --green:#34d399; --amber:#fbbf24;
+    --grad:linear-gradient(90deg,#ed1c24,#f26522);
+  }
+  *{box-sizing:border-box}
+  body{margin:0;color:var(--fg);font:14px/1.45 ui-sans-serif,system-ui,"Segoe UI",sans-serif;
+       background:
+         radial-gradient(900px 420px at 88% -12%, rgba(237,28,36,.16), transparent 62%),
+         radial-gradient(700px 360px at 0% 0%, rgba(0,194,222,.07), transparent 60%),
+         var(--bg);}
+  body::before{content:"";position:fixed;top:0;left:0;right:0;height:3px;background:linear-gradient(90deg,#ed1c24,#f26522 52%,#00c2de);z-index:9}
+  .wrap{max-width:1180px;margin:0 auto;padding:26px 22px 18px}
+  header{display:flex;flex-wrap:wrap;align-items:center;gap:14px;margin-bottom:18px}
+  .mark{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;border-radius:10px;
+        background:var(--grad);color:#fff;font-weight:800;font-size:15px;letter-spacing:-.6px;
+        box-shadow:0 0 26px rgba(237,28,36,.38)}
+  h1{font-size:19px;margin:0;letter-spacing:.2px;font-weight:600;line-height:1.2}
+  h1 .tag{display:block;font-size:10.5px;letter-spacing:1.4px;text-transform:uppercase;color:var(--dim);font-weight:500;margin-top:3px}
+  .badges{display:flex;gap:8px;flex-wrap:wrap;margin-left:auto}
+  .zoom{display:flex;align-items:center;gap:3px;margin-left:10px}
+  .zoom button{background:var(--panel2);color:var(--dim);border:1px solid var(--line);border-radius:7px;
+               font:600 11px/1 inherit;padding:6px 8px;cursor:pointer;font-variant-numeric:tabular-nums}
+  .zoom button:hover{color:var(--fg);border-color:#3a3c42}
+  .zoom #z-reset{min-width:46px;color:var(--fg)}
+  .badge{font-size:11px;padding:4px 10px;border-radius:999px;border:1px solid var(--line);color:var(--dim);background:var(--panel2);letter-spacing:.2px}
+  .badge.on{color:var(--orange);border-color:rgba(242,101,34,.42);background:rgba(242,101,34,.08)}
+  #b-vision.on{color:var(--cyan);border-color:rgba(0,194,222,.4);background:rgba(0,194,222,.07)}
+  .hero{display:grid;grid-template-columns:1.25fr 1fr 1fr;gap:12px}
+  @media(max-width:900px){.hero{grid-template-columns:1fr}}
+  .col{position:relative;background:linear-gradient(180deg,#141518,#101114);border:1px solid var(--line);border-radius:12px;padding:15px 16px;overflow:hidden}
+  .col::before{content:"";position:absolute;left:0;top:0;bottom:0;width:2px;background:var(--grad);opacity:.6}
+  .col.pre::before{background:linear-gradient(180deg,#00c2de,#008094);opacity:.55}
+  .col.spec::before{background:linear-gradient(180deg,#f26522,#ed1c24);opacity:.4}
+  .k{font-size:10.5px;text-transform:uppercase;letter-spacing:1.2px;color:var(--dim);margin-bottom:7px}
+  .k span{float:right;text-transform:none;letter-spacing:0;color:#6b6f76}
+  .big{font-size:46px;font-weight:750;line-height:1;letter-spacing:-1.4px;font-variant-numeric:tabular-nums}
+  .mid{font-size:30px;font-weight:700;line-height:1.05;letter-spacing:-.8px;font-variant-numeric:tabular-nums}
+  .big small,.mid small{font-size:12px;color:var(--dim);font-weight:500;margin-left:4px;letter-spacing:0}
+  .hot{background:linear-gradient(90deg,#ff4b3e,#f26522);-webkit-background-clip:text;background-clip:text;color:transparent}
+  .sub{font-size:12px;color:var(--dim);margin-top:6px;font-variant-numeric:tabular-nums}
+  canvas{width:100%;height:74px;display:block;margin-top:12px}
+  .bar{height:6px;border-radius:99px;background:#1c1d21;overflow:hidden;margin-top:9px}
+  .bar i{display:block;height:100%;width:0;border-radius:99px;background:var(--grad);transition:width .4s ease}
+  .bar.cyan i{background:linear-gradient(90deg,#008094,#00c2de)}
+  .panel{background:linear-gradient(180deg,#121316,#0d0e10);border:1px solid var(--line);border-radius:12px;margin-top:12px;overflow:hidden}
+  .tabs{display:flex;align-items:center;gap:4px;padding:8px 12px 0;border-bottom:1px solid var(--line)}
+  .tabs button{background:none;border:0;color:var(--dim);font:600 12px/1 inherit;letter-spacing:.3px;padding:9px 12px 11px;cursor:pointer;border-bottom:2px solid transparent}
+  .tabs button:hover{color:var(--fg)}
+  .tabs button.on{color:var(--fg);border-bottom-color:var(--orange)}
+  .grow{flex:1}
+  .tabs .meta{font-size:11.5px;color:var(--dim);padding-bottom:8px}
+  .pane{padding:6px 14px 12px;max-height:330px;overflow:auto}
+  table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:12.5px}
+  th{position:sticky;top:0;background:#0f1013;font-size:10.5px;text-transform:uppercase;letter-spacing:1px;color:var(--dim);text-align:right;padding:9px 8px;border-bottom:1px solid var(--line);font-weight:600;z-index:1}
+  th:first-child,td:first-child{text-align:left}
+  td{padding:7px 8px;text-align:right;border-bottom:1px solid #17181c;color:#d3d6db}
+  tr:last-child td{border-bottom:0}
+  dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:9px 22px;margin:12px 0 4px}
+  dl div{display:flex;justify-content:space-between;gap:12px;border-bottom:1px solid #17181c;padding-bottom:6px}
+  dt{color:var(--dim);font-size:12px}
+  dd{margin:0;font-size:12.5px;font-variant-numeric:tabular-nums}
+  .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#4b4f57;margin:0 7px 1px 0;vertical-align:1px}
+  .dot.live{background:var(--orange);box-shadow:0 0 10px rgba(242,101,34,.9)}
+  .ok{color:var(--green)} .warn{color:var(--amber)} .bad{color:var(--red)}
+  footer{display:flex;align-items:center;gap:14px;margin-top:12px;font-size:11.5px;color:#5f636a}
+  footer .tick{color:#9aa0a8;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  footer a{color:var(--cyan);text-decoration:none}
+  footer a:hover{color:#6fe3f5}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <span class="mark">ie</span>
+    <h1><span class="dot" id="dot"></span><span id="model">ie-serve</span> <span id="ctx" style="color:var(--dim);font-weight:400"></span>
+      <span class="tag">RDNA4 · gfx1201</span></h1>
+    <div class="badges">
+      <span class="badge" id="b-backend">backend</span>
+      <span class="badge" id="b-dspark">DSpark</span>
+      <span class="badge" id="b-vision">vision</span>
+      <span class="badge" id="b-uptime">up 0s</span>
+    </div>
+    <div class="zoom" role="group" aria-label="Zoom">
+      <button type="button" id="z-out" title="Smaller">A−</button>
+      <button type="button" id="z-reset" title="Reset to 100%">100%</button>
+      <button type="button" id="z-in" title="Larger">A+</button>
+    </div>
+  </header>
+
+  <section class="hero" aria-label="Speed">
+    <div class="col dec">
+      <div class="k">Decode <span id="dec-mode">last request</span></div>
+      <div class="big" id="dec-v">–<small>tok/s</small></div>
+      <div class="sub" id="dec-sub">no request yet</div>
+      <canvas id="c-dec"></canvas>
+    </div>
+    <div class="col pre">
+      <div class="k">Prefill · TTFT</div>
+      <div class="mid" id="pre-v">–<small>tok/s</small></div>
+      <div class="sub" id="pre-sub">TTFT –</div>
+      <canvas id="c-pre"></canvas>
+    </div>
+    <div class="col spec">
+      <div class="k">Speculation</div>
+      <div class="mid" id="spec-v">–<small>tok/step</small></div>
+      <div class="sub" id="spec-sub">draft acceptance –</div>
+      <div class="bar"><i id="acc-bar"></i></div>
+      <div class="k" style="margin-top:15px">VRAM</div>
+      <div class="mid" id="vram-v">–<small>MB free</small></div>
+      <div class="sub" id="vram-sub">of –</div>
+      <div class="bar cyan"><i id="vram-bar"></i></div>
+    </div>
+  </section>
+
+  <section class="panel" aria-label="Details">
+    <nav class="tabs" role="tablist">
+      <button type="button" data-tab="req" class="on">Requests</button>
+      <button type="button" data-tab="srv">Server</button>
+      <span class="grow"></span>
+      <span class="meta" id="avg">avg decode –</span>
+    </nav>
+    <div class="pane" id="p-req">
+      <table>
+        <thead><tr><th>time</th><th>prompt</th><th>out</th><th>TTFT</th><th>tok/s</th><th>tok/step</th><th>finish</th></tr></thead>
+        <tbody id="rows"><tr><td colspan="7" style="color:#5f636a;text-align:center;padding:18px">waiting for the first request…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="pane" id="p-srv" hidden>
+      <dl>
+        <div><dt>model</dt><dd id="s-model">–</dd></div>
+        <div><dt>backend</dt><dd id="s-backend">–</dd></div>
+        <div><dt>context</dt><dd id="s-ctx">–</dd></div>
+        <div><dt>uptime</dt><dd id="s-up">–</dd></div>
+        <div><dt>requests</dt><dd id="s-reqs">–</dd></div>
+        <div><dt>queued / active</dt><dd id="s-queue">–</dd></div>
+        <div><dt>prompt tokens</dt><dd id="s-tin">–</dd></div>
+        <div><dt>output tokens</dt><dd id="s-tout">–</dd></div>
+        <div><dt>prefill avg (≥128 tok)</dt><dd id="s-preavg">–</dd></div>
+        <div><dt>avg decode</dt><dd id="s-avg">–</dd></div>
+        <div><dt>VRAM free</dt><dd id="s-vram">–</dd></div>
+        <div><dt>DSpark</dt><dd id="s-dspark">–</dd></div>
+        <div><dt>vision</dt><dd id="s-vision">–</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <footer>
+    <span class="tick" id="ticker">no request yet</span>
+    <span class="grow"></span>
+    <span id="totals">0 requests · 0 tokens</span>
+    <a href="/stats" title="raw JSON">/stats</a>
+  </footer>
+</div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const fmt1 = (x) => (x == null || !isFinite(x)) ? "–" : (x >= 100 ? x.toFixed(0) : x.toFixed(1));
+const fmtInt = (x) => (x == null ? "–" : Math.round(x).toLocaleString("en-US"));
+const fmtUp = (s) => { s = Math.round(s || 0); const h = Math.floor(s/3600), m = Math.floor(s%3600/60); return h ? h+"h "+m+"m" : m ? m+"m "+(s%60)+"s" : s+"s"; };
+
+function draw(cv, vals, color, maxEl) {
+  const dpr = (window.devicePixelRatio || 1) * ZOOM;
+  const w = cv.clientWidth, h = cv.clientHeight;
+  if (!w || !h) return;
+  cv.width = Math.round(w*dpr); cv.height = Math.round(h*dpr);
+  const g = cv.getContext("2d");
+  g.setTransform(dpr,0,0,dpr,0,0);
+  g.clearRect(0,0,w,h);
+  const max = Math.max(1, ...vals);
+  if (maxEl) maxEl.textContent = "peak " + fmt1(max);
+  g.strokeStyle = "#1b1c20"; g.lineWidth = 1;
+  for (let i = 0; i <= 2; i++) { const y = 5 + (h-10)*i/2; g.beginPath(); g.moveTo(0,y); g.lineTo(w,y); g.stroke(); }
+  if (!vals.length) return;
+  const X = (i) => vals.length === 1 ? w/2 : (i/(vals.length-1))*(w-2)+1;
+  const Y = (v) => h-5 - (v/max)*(h-10);
+  g.beginPath(); g.moveTo(X(0), Y(vals[0]));
+  for (let i = 1; i < vals.length; i++) g.lineTo(X(i), Y(vals[i]));
+  g.save();
+  g.shadowColor = color; g.shadowBlur = 9;
+  g.strokeStyle = color; g.lineWidth = 2; g.lineJoin = "round"; g.stroke();
+  g.restore();
+  g.lineTo(X(vals.length-1), h-5); g.lineTo(X(0), h-5); g.closePath();
+  const grad = g.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0, color + "33"); grad.addColorStop(1, color + "00");
+  g.fillStyle = grad; g.fill();
+  const lx = X(vals.length-1), ly = Y(vals[vals.length-1]);
+  g.beginPath(); g.arc(lx, ly, 3, 0, 7); g.fillStyle = color; g.fill();
+}
+
+document.querySelectorAll(".tabs button[data-tab]").forEach(b => b.addEventListener("click", () => {
+  document.querySelectorAll(".tabs button[data-tab]").forEach(x => x.classList.toggle("on", x === b));
+  $("p-req").hidden = b.dataset.tab !== "req";
+  $("p-srv").hidden = b.dataset.tab !== "srv";
+}));
+
+let last = null;
+/* API key: opening /dashboard?key=KEY stores it for the /stats poll. */
+let DASH_KEY = "";
+try { DASH_KEY = sessionStorage.getItem("ie-dash-key") || ""; } catch (e) {}
+{
+  const u = new URL(location.href);
+  const k = u.searchParams.get("key");
+  if (k) {
+    DASH_KEY = k;
+    try { sessionStorage.setItem("ie-dash-key", k); } catch (e) {}
+    u.searchParams.delete("key");
+    history.replaceState(null, "", u.pathname + (u.search ? u.search : ""));
+  }
+}
+/* Zoom: CSS zoom on .wrap with the max-width divided by it, so the layout
+ * reflows like browser zoom (no horizontal scroll) and the canvases stay
+ * crisp because draw() multiplies the pixel ratio by ZOOM. Persisted in
+ * localStorage; ?zoom=130 selects a level directly. */
+const ZOOMS = [1, 1.15, 1.3, 1.5];
+let ZOOM = 1, zi = 0;
+function redraw() {
+  if (!last) return;
+  const reqs = last.recent || [];
+  draw($("c-dec"), reqs.map(r => r.tok_s || 0), "#f26522");
+  draw($("c-pre"), reqs.map(r => r.ttft_ms || 0), "#00c2de");
+}
+function applyZoom() {
+  ZOOM = ZOOMS[zi];
+  const wrap = document.querySelector(".wrap");
+  wrap.style.zoom = ZOOM;
+  wrap.style.maxWidth = (1180 / ZOOM) + "px";
+  $("z-reset").textContent = Math.round(ZOOM * 100) + "%";
+  try { localStorage.setItem("ie-dash-zoom", String(zi)); } catch (e) {}
+  requestAnimationFrame(redraw);
+}
+{ /* restore the saved level, or ?zoom=130 */
+  let saved = NaN;
+  try { saved = Number(localStorage.getItem("ie-dash-zoom")); } catch (e) {}
+  if (Number.isInteger(saved) && saved >= 0 && saved < ZOOMS.length) zi = saved;
+  const q = Number(new URLSearchParams(location.search).get("zoom"));
+  if (!Number.isNaN(q)) {
+    const k = ZOOMS.findIndex(v => Math.abs(v * 100 - q) < 0.5);
+    if (k >= 0) zi = k;
+  }
+  $("z-out").addEventListener("click", () => { if (zi > 0) { zi--; applyZoom(); } });
+  $("z-in").addEventListener("click", () => { if (zi < ZOOMS.length - 1) { zi++; applyZoom(); } });
+  $("z-reset").addEventListener("click", () => { zi = 0; applyZoom(); });
+  applyZoom();
+}
+
+async function tick() {
+  let s;
+  try {
+    const r = await fetch("/stats", {cache: "no-store", headers: DASH_KEY ? {Authorization: "Bearer " + DASH_KEY} : {}});
+    if (r.status === 401) {
+      $("dot").className = "dot bad";
+      $("b-uptime").textContent = "API key";
+      $("dec-sub").textContent = "open /dashboard?key=KEY";
+      return;
+    }
+    if (!r.ok) throw new Error(r.status);
+    s = await r.json();
+  } catch (e) {
+    $("dot").className = "dot bad";
+    $("b-uptime").textContent = "offline";
+    return;
+  }
+  last = s;
+  const reqs = s.recent || [];
+  const lastR = reqs.length ? reqs[reqs.length-1] : null;
+  const live = s.live || {active:0};
+  const liveOn = !!live.active;
+  const active = (s.requests.active || 0) + (s.requests.queued || 0);
+
+  $("dot").className = "dot" + (active ? " live" : "");
+  $("model").textContent = s.model;
+  $("ctx").textContent = s.ctx ? "· " + fmtInt(s.ctx) + " ctx" : "";
+  $("b-backend").textContent = s.backend;
+  $("b-uptime").textContent = "up " + fmtUp(s.uptime_s);
+  $("b-dspark").className = "badge" + (s.dspark ? " on" : "");
+  $("b-dspark").textContent = s.dspark ? "DSpark" : "plain";
+  $("b-vision").className = "badge" + (s.vision ? " on" : "");
+  $("b-vision").textContent = s.vision ? "vision" : "no vision";
+
+  const decRate = liveOn ? (live.tok_s || (live.ttft_ms ? 0 : null)) : (lastR ? lastR.tok_s : null);
+  const decEl = $("dec-v");
+  decEl.classList.toggle("hot", !!(liveOn && decRate));
+  decEl.innerHTML = (decRate == null ? "–" : fmt1(decRate)) + "<small>tok/s</small>";
+  $("dec-mode").textContent = liveOn ? "live" : "last request";
+  $("dec-sub").textContent = liveOn
+    ? ("streaming · " + fmtInt(live.out) + " tokens · " + fmt1(live.elapsed_s) + " s")
+    : (lastR ? (fmtInt(lastR.out) + " tokens in " + fmt1(lastR.gen_ms/1000) + " s") : "no request yet");
+
+  const preOk = !!(lastR && lastR.in >= 128 && lastR.pre_tok_s > 0);
+  $("pre-v").innerHTML = (preOk ? fmt1(lastR.pre_tok_s) : "–") + "<small>tok/s</small>";
+  const ttft = liveOn ? (live.ttft_ms || null) : (lastR ? lastR.ttft_ms : null);
+  $("pre-sub").textContent = liveOn
+    ? (ttft ? ("TTFT " + fmtInt(ttft) + " ms · prompt " + fmtInt(live.prompt) + " tok") : ("prefilling " + fmtInt(live.prompt) + " tok…"))
+    : (lastR ? ((preOk ? "" : "short prompt · ") + "TTFT " + fmtInt(lastR.ttft_ms) + " ms · " + fmtInt(lastR.in) + " prompt tok") : "TTFT –");
+
+  const tps = lastR && lastR.tps ? lastR.tps : null;
+  const acc = lastR && lastR.acc ? lastR.acc : null;
+  $("spec-v").innerHTML = (tps == null ? "–" : fmt1(tps)) + "<small>tok/step</small>";
+  $("spec-sub").textContent = acc == null ? "draft acceptance –" : ("draft acceptance " + fmt1(acc) + " %");
+  $("acc-bar").style.width = (acc == null ? 0 : Math.max(0, Math.min(100, acc))) + "%";
+
+  $("vram-v").innerHTML = (s.vram_total_mb ? fmtInt(s.vram_free_mb) : "–") + "<small>MB free</small>";
+  $("vram-sub").textContent = s.vram_total_mb ? ("of " + fmtInt(s.vram_total_mb) + " MB") : "not a GPU backend";
+  $("vram-bar").style.width = s.vram_total_mb ? (100 * s.vram_free_mb / s.vram_total_mb).toFixed(1) + "%" : "0%";
+
+  $("avg").textContent = "avg decode " + fmt1(s.avg_tok_s) + " tok/s";
+  $("totals").textContent = fmtInt(s.requests.total) + " requests · " + fmtInt(s.tokens.completion) + " tokens";
+
+  $("s-model").textContent = s.model;
+  $("s-backend").textContent = s.backend;
+  $("s-ctx").textContent = fmtInt(s.ctx) + " tokens";
+  $("s-up").textContent = fmtUp(s.uptime_s);
+  $("s-reqs").textContent = fmtInt(s.requests.total);
+  $("s-queue").textContent = (s.requests.queued|0) + " / " + (s.requests.active|0);
+  $("s-tin").textContent = fmtInt(s.tokens.prompt);
+  $("s-tout").textContent = fmtInt(s.tokens.completion);
+  $("s-avg").textContent = fmt1(s.avg_tok_s) + " tok/s";
+  const big = reqs.filter(r => r.in >= 128 && r.pre_tok_s > 0);
+  $("s-preavg").textContent = big.length ? (fmt1(big.reduce((a, r) => a + r.pre_tok_s, 0) / big.length) + " tok/s (" + big.length + ")") : "no long prompt yet";
+  $("s-vram").textContent = s.vram_total_mb ? (fmtInt(s.vram_free_mb) + " / " + fmtInt(s.vram_total_mb) + " MB") : "–";
+  $("s-dspark").textContent = s.dspark ? ("on (draft " + (s.draft || 0) + ")") : "off";
+  $("s-vision").textContent = s.vision ? "on" : "off";
+
+  const decVals = reqs.map(r => r.tok_s || 0);
+  const ttftVals = reqs.map(r => r.ttft_ms || 0);
+  if (liveOn) { decVals.push(live.tok_s || 0); }
+  draw($("c-dec"), decVals, "#f26522");
+  draw($("c-pre"), ttftVals, "#00c2de");
+
+  const rows = reqs.slice(-12).reverse();
+  if (rows.length) {
+    $("rows").innerHTML = rows.map(r => {
+      const fin = r.finish === 1 ? '<span class="ok">stop</span>' : r.finish === 2 ? '<span class="bad">gone</span>' : '<span class="warn">length</span>';
+      return "<tr><td>" + fmtUp(r.t) + "</td><td>" + fmtInt(r.in) + "</td><td>" + fmtInt(r.out) + "</td><td>" +
+        fmtInt(r.ttft_ms) + " ms</td><td>" + fmt1(r.tok_s) + "</td><td>" + (r.tps ? fmt1(r.tps) : "–") + "</td><td>" + fin + "</td></tr>";
+    }).join("");
+  }
+  $("ticker").textContent = liveOn
+    ? ("live · " + fmtInt(live.out) + " tokens at " + fmt1(live.tok_s) + " tok/s")
+    : (lastR ? (fmtUp(Math.max(0, s.uptime_s - lastR.t)) + " ago · " + fmtInt(lastR.in) + "→" + fmtInt(lastR.out) + " tokens · " + fmt1(lastR.tok_s) + " tok/s · " + fmtInt(lastR.ttft_ms) + " ms TTFT") : "no request yet");
+}
+
+addEventListener("resize", redraw);
+tick();
+setInterval(tick, 1000);
+</script>
+</body>
+</html>
