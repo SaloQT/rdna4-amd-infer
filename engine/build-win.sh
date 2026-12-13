@@ -210,6 +210,10 @@ echo "== dry_test (the loop penalty: --dry-multiplier, made-up histories)"
 "$GCC" $HOST_CFLAGS -o "$B/dry_test.exe" tests/dry_test.c src/common.c src/gguf.c src/model.c src/plan.c src/cpu.c src/hip.c src/gen.c prof/sm_profiler.c -lm
 "$(w "$ROOT/$B/dry_test.exe")"
 
+echo "== reasoning_budget_test (Inkling-2: a natural end disarms, an exhausted budget forces two tokens)"
+"$GCC" $HOST_CFLAGS -o "$B/reasoning_budget_test.exe" tests/reasoning_budget_test.c src/common.c src/gguf.c src/model.c src/plan.c src/cpu.c src/hip.c src/gen.c prof/sm_profiler.c -lm
+"$(w "$ROOT/$B/reasoning_budget_test.exe")"
+
 for m in qwen2 llama llama-k flint; do
   case $m in
     qwen2)   toks=5,200,17,42,299,256; n=10; med=1e-5; rel=2e-3 ;;
