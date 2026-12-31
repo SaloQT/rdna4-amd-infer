@@ -28186,4 +28186,5 @@ KERNEL ie_hc_upmix_rn_bf16_v5_nt(const G u32 *qw, const G f16 *qs, const G u8 *x
 #endif /* __GFX11__ || IE_CPU_SIM */
 
 #include "rsi_includes.inc"
+#include "ie_f32tile.inc" /* ie_gemv_f32_tw, 16 tokens per weight load */
 #endif /* !IE_MEGA */

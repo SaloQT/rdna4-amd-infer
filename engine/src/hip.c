@@ -516,6 +516,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
 #define IE_RSI_KERNEL(e, s, inc) e,
 #include "../kernels/rsi_registry.inc"
 #undef IE_RSI_KERNEL
+       K_GEMV_F32_TW16, /* kernels/ie_f32tile.inc; after K_INK_END: may be missing */
        K_N };
 static const char *kname[] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "ie_quant_q8", "ie_gemv_q4q8", "ie_gemv_q8q8",
                                  "ie_gemv_f32", "ie_bias",      "ie_add",     "ie_swiglu",   "ie_rope",
@@ -732,6 +733,7 @@ static const char *kname[] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "ie_q
 #define IE_RSI_KERNEL(e, s, inc) , s
 #include "../kernels/rsi_registry.inc"
 #undef IE_RSI_KERNEL
+               , "ie_gemv_f32_tw16"
 };
 _Static_assert(sizeof(kname) / sizeof(kname[0]) == (size_t)K_N, "enum K_* / kname[] length mismatch");
 static const uint8_t ink_bit[K_INK_END - K_INK_REL_ATTN_PF] = {
@@ -8323,7 +8325,19 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           } else if (wave32 && b->k[K_SALUKI_LORA_B] && !mk.rec && cols == 32u && rows >= 5120u && T >= 3u && R && !bias) {
             void *la[] = {&w0, &A, &B, &R, &rows, &T, &xs, &ys, &rs};
             launch_t(b, K_SALUKI_LORA_B, gemv_groups(rows), (T + 3u) / 4u, la);
-          } else if (narrow || (int)T >= gmin) launch_t(b, K_GEMV_F32_TW, gemv_groups(rows), T, ta); /* one row per wave */
+          } else if (narrow || (int)T >= gmin) {
+            static int tile = -1; /* IE_F32_PROMPT_TILE=1: a Qwen4 prompt chunk's PLE projections on ie_gemv_f32_tw16 */
+            { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; tile = -1; } }
+            if (tile < 0) tile = getenv("IE_F32_PROMPT_TILE") && !strcmp(getenv("IE_F32_PROMPT_TILE"), "1");
+            if (tile && !narrow && b->m->arch == ARCH_QWEN4 && o->layer >= 0 &&
+                (o->w == &b->m->l[o->layer].ple_key || o->w == &b->m->l[o->layer].ple_val) && cols % 256u == 0u &&
+                (((uintptr_t)w0 | (uintptr_t)A) & 15u) == 0u && !mk.rec && b->k[K_GEMV_F32_TW16]) {
+              u32 TT = T;
+              void *sa[] = {&w0, &A, &B, &rows, &cols, &bias, &R, &xs, &ys, &rs, &TT};
+              launch_t(b, K_GEMV_F32_TW16, gemv_groups(rows), (T + 15u) / 16u, sa); /* bit for bit ie_gemv_f32_tw */
+            } else
+              launch_t(b, K_GEMV_F32_TW, gemv_groups(rows), T, ta); /* one row per wave */
+          }
           else if (b->k[K_SALUKI_LORA_A_V4] && !mk.rec && rows == 32u && !bias && !R && T >= 2u) {
             u32 TT = T;
             void *va[] = {&w0, &A, &B, &rows, &cols, &xs, &ys, &TT};
