@@ -302,7 +302,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_RMSNORM_MT, K_MTP_PRENORM_Q8,
        K_GEMV_RAW_Q2K_TR16, K_GEMV_RAW_IQ2XXS_TR16, K_GEMV_RAW_IQ2XS_TR16, K_GEMV_RAW_IQ3XXS_TR16, K_GEMV_RAW_IQ1S_TR16, K_GEMV_RAW_IQ2S_TR16, K_GEMV_RAW_IQ1M_TR16, K_GEMV_RAW_IQ3S_TR16,
        K_GEMV_RAW_TR16_M, K_GEMV_RAW_SWIGLU_TR16, K_ATTN_LONG_MP, K_Q_SCALE_F16, K_GEMV_Q4K_SWIGLU,
-       K_GEMV_IQ4NL, K_GEMV_IQ4NL_TR, K_GEXP_RAW, K_GEXP_RAW_T, K_GEMM_RQ_EXP_IQ3XXS, K_ADD_T, K_KV_T,
+       K_GEMV_IQ4NL, K_GEMV_IQ4NL_TR, K_GEXP_RAW, K_GEXP_RAW_T, K_GEMM_RQ_EXP_IQ3XXS, K_GEMM_RQ_EXP_IQ2S, K_GEMM_RQ_EXP_IQ3S, K_ADD_T, K_KV_T,
        K_VCLIP, K_ATTN_RES, K_LOOP_GATE, K_SCONV, K_SCONV_RING, K_REL_ATTN, K_REL_ATTN_PF, K_SITU, K_LOGIT_CAP,
        K_GEMV_RAW_Q2_0, K_GEMV_RAW_Q2_0_TR, /* Q2_0: its own pair, outside the raw families' ranges and offsets */
        K_HADQ, /* OP_HADQ: the rotated Q8 input of Hadamard-folded weights */
@@ -537,7 +537,7 @@ static const char *kname[] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "ie_q
                "ie_rmsnorm_mt", "ie_mtp_prenorm_q8",
                "ie_gemv_raw_q2k_tr16", "ie_gemv_raw_iq2xxs_tr16", "ie_gemv_raw_iq2xs_tr16", "ie_gemv_raw_iq3xxs_tr16", "ie_gemv_raw_iq1s_tr16", "ie_gemv_raw_iq2s_tr16", "ie_gemv_raw_iq1m_tr16", "ie_gemv_raw_iq3s_tr16",
                "ie_gemv_raw_tr16_m", "ie_gemv_raw_swiglu_tr16", "ie_attn_long_mp", "ie_q_scale_f16", "ie_gemv_q4k_swiglu",
-               "ie_gemv_iq4nlq8", "ie_gemv_iq4nlq8_tr", "ie_gexp_raw", "ie_gexp_raw_t", "ie_gemm_rq_exp_iq3xxs",
+               "ie_gemv_iq4nlq8", "ie_gemv_iq4nlq8_tr", "ie_gexp_raw", "ie_gexp_raw_t", "ie_gemm_rq_exp_iq3xxs", "ie_gemm_rq_exp_iq2s", "ie_gemm_rq_exp_iq3s",
                "ie_add_t", "ie_kv_store_t", "ie_vclip", "ie_attn_res", "ie_loop_gate", "ie_sconv",
                "ie_sconv_ring_store", "ie_rel_attn", "ie_rel_attn_pf", "ie_situ", "ie_logit_cap",
                "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
@@ -8708,6 +8708,9 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             static int rq_exp_min = -1;
             { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; rq_exp_min = -1; } }
             if (rq_exp_min < 0) rq_exp_min = getenv("IE_GEMM_RQ_EXP_MIN") ? atoi(getenv("IE_GEMM_RQ_EXP_MIN")) : 32;
+            static int rq_exp_s_on = -1; /* IE_GEMM_RQ_EXP_S=1: the WMMA path for Qwen4 IQ2_S / IQ3_S experts (default off) */
+            { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; rq_exp_s_on = -1; } }
+            if (rq_exp_s_on < 0) rq_exp_s_on = getenv("IE_GEMM_RQ_EXP_S") ? atoi(getenv("IE_GEMM_RQ_EXP_S")) != 0 : 0;
             const u32 mp_a = T * K, mp_b = m->n_exp + (T * K) / 4u;
             const u32 max_packs = mp_a < mp_b ? mp_a : mp_b;
             if (type == 18u /* GGML_IQ3_XXS */ && (int)T >= rq_exp_min && rows % 32u == 0u && nb >= 8u && (nb & 7u) == 0u &&
@@ -8720,6 +8723,14 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
                                        : (b->k[K_INK_GEMM_RQ_EXP_IQ3XXS] && !mk.rec && rows > 0u) ? K_INK_GEMM_RQ_EXP_IQ3XXS
                                                                                                   : K_GEMM_RQ_EXP_IQ3XXS;
               launch_t(b, kk, (rows + 127u) / 128u, m->n_exp, ta);
+            } else if (rq_exp_s_on && m->arch == ARCH_QWEN4 && (int)T >= rq_exp_min && rows % 128u == 0u && xdiv != 0u && (q_bytes & 15u) == 0u &&
+                       (((uintptr_t)w1) & 15u) == 0u &&
+                       ((type == 22u /* GGML_IQ2_S */ && (nb == 32u || nb == 64u)) || (type == 21u /* GGML_IQ3_S */ && (nb == 16u || nb == 32u))) &&
+                       !getenv("IE_GEMM_RQ_EXP_NO") && b->k[type == 22u ? K_GEMM_RQ_EXP_IQ2S : K_GEMM_RQ_EXP_IQ3S]) {
+              /* Qwen4 UD-IQ2_S experts: exact grouped WMMA prefill GEMM (bit-identical to ie_gexp_raw_t) for IQ2_S gate/up and IQ3_S down;
+               * the kernels return silently outside this host contract, hence the explicit alignment and nb tests */
+              void *ta[] = {&w1, &A, &B, &rows, &nb, &b->ms_list, &b->ms_offs, &zero, &q_bytes, &xs, &bs, &xdiv, &nul, &zero};
+              launch_t(b, type == 22u ? K_GEMM_RQ_EXP_IQ2S : K_GEMM_RQ_EXP_IQ3S, (rows + 127u) / 128u, m->n_exp, ta);
             } else if (T >= 2u && T <= 16u && T <= ink_moe_slot_max(b) &&
                        b->k[K_INK_GEXP_RAW_IQ3XXS_SLOT_R6] && mk_ok_k(K_INK_GEXP_RAW_IQ3XXS_SLOT_R6) &&
                        type == 18u && rows > 0u && nb >= 8u && (nb & 7u) == 0u) {

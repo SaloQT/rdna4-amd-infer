@@ -20379,6 +20379,8 @@ KERNEL ie_gemm_rq_exp_iq3xxs(const G u8 *qw, const G u8 *X, G float *Y, u32 rows
   }
 }
 
+#include "ie_gemm_rq_exp_s.inc" /* IQ2_S gate/up and IQ3_S down experts of Qwen4 UD-IQ2_S */
+
 /* Inkling2 per-head L2 clip (+ optional scale v + optional tau log-scaling) when clamp > 0,
  * or unweighted per-head RMSNorm (+ optional scale v) when clamp == 0. One wave per head, 8 heads/WG, grid y = T. */
 KERNEL ie_vclip(const G float *a, G float *b, const G float *v, u32 nh, u32 hd, float clamp, u32 norope, float escale,
